@@ -176,7 +176,8 @@ public sealed class AspNetEntryPointDetector : IEntryPointDetector
 {
     private static readonly HashSet<string> ControllerTypeAttributes = new(StringComparer.OrdinalIgnoreCase)
     {
-        "ApiController", "Controller", "Route", "McpServerToolType"
+        "ApiController", "Controller", "Route",
+        "McpServerToolType", "McpServerPromptType", "McpServerResourceType"
     };
 
     private static readonly HashSet<string> EndpointMethodAttributes = new(StringComparer.OrdinalIgnoreCase)
@@ -308,13 +309,15 @@ public sealed class EfCoreAndFrameworkEntryPointDetector : IEntryPointDetector
                    EntryPointDetectors.HasMetadataFlag(node, "isJsonSerializerContext") ||
                    EntryPointDetectors.HasMetadataFlag(node, "referencedByAssemblyAttribute") ||
                    EntryPointDetectors.HasMetadataFlag(node, "referencedByRazorView") ||
+                   EntryPointDetectors.HasMetadataFlag(node, "calledByGeneratedCode") ||
                    EntryPointDetectors.HasAnyAttribute(node, FrameworkTypeAttributes) ||
                    EntryPointDetectors.HasAnyBaseTypeContaining(node, FrameworkBaseTypes);
         }
 
         if (node.Kind == NodeKind.Method)
         {
-            if (EntryPointDetectors.HasMetadataFlag(node, "referencedByRazorView"))
+            if (EntryPointDetectors.HasMetadataFlag(node, "referencedByRazorView") ||
+                EntryPointDetectors.HasMetadataFlag(node, "calledByGeneratedCode"))
             {
                 return true;
             }
@@ -378,7 +381,9 @@ public sealed class TestFrameworkEntryPointDetector : IEntryPointDetector
     {
         "Fact", "Theory", "Test", "TestCase", "TestCaseSource", "TestMethod", "DataTestMethod",
         "SetUp", "TearDown", "OneTimeSetUp", "OneTimeTearDown", "TestInitialize", "TestCleanup",
-        "ClassInitialize", "ClassCleanup", "AssemblyInitialize", "AssemblyCleanup"
+        "ClassInitialize", "ClassCleanup", "AssemblyInitialize", "AssemblyCleanup",
+        "Benchmark", "GlobalSetup", "GlobalCleanup", "IterationSetup", "IterationCleanup",
+        "Arguments", "ArgumentsSource"
     };
 
     private static readonly HashSet<string> TestTypeAttributes = new(StringComparer.OrdinalIgnoreCase)
@@ -411,6 +416,7 @@ public sealed class TestFrameworkEntryPointDetector : IEntryPointDetector
         if (node.Kind == NodeKind.Type)
         {
             if (EntryPointDetectors.HasMetadataFlag(node, "hasTestMethods") ||
+                EntryPointDetectors.HasMetadataFlag(node, "hasBenchmarkMethods") ||
                 EntryPointDetectors.HasAnyAttribute(node, TestTypeAttributes))
             {
                 return true;
@@ -514,6 +520,13 @@ public sealed class TestSupportProjectEntryPointDetector : IEntryPointDetector
         if (EntryPointDetectors.HasMetadataFlag(node, "isTestSupportProject"))
         {
             return true;
+        }
+
+        var relPath = (node.Location?.FilePath ?? string.Empty).Replace('\\', '/');
+        if (relPath.StartsWith("src/", StringComparison.OrdinalIgnoreCase) ||
+            relPath.Contains("/src/", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
         }
 
         var proj = node.ProjectName;

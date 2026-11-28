@@ -250,6 +250,78 @@ public sealed class FeedbackTests
         Assert.Null(http.DefaultRequestHeaders.Authorization);
     }
 
+    [Fact]
+    public void Sanitizer_StripsZeroWidthCharactersBeforeRedaction()
+    {
+        var obfuscated = "token ghp_\u200B1234567890abcdefghij1234567890abcdef at /home/\u200Balice/repo";
+        var cleaned = FeedbackSanitizer.Prepare(obfuscated, 500);
+
+        Assert.DoesNotContain("ghp_", cleaned, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("/home/alice", cleaned, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("<redacted-token>", cleaned, StringComparison.Ordinal);
+        Assert.Contains("~/repo", cleaned, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task HttpFeedbackSender_ReSanitizesOutboxPayloadBeforeSending()
+    {
+        using var fixture = new FeedbackFixture(token: null, endpoint: "https://example.invalid/api/feedback");
+        string? capturedBody = null;
+        using var http = new HttpClient(new CaptureHandler(req =>
+        {
+            capturedBody = req.Content?.ReadAsStringAsync().GetAwaiter().GetResult();
+            return new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StringContent("{\"url\":\"https://example.invalid/2\"}") };
+        }));
+        var sender = new HttpFeedbackSender(fixture.Options, http);
+        var rawReport = fixture.CreateReport("Crash with ghp_1234567890abcdefghij1234567890abcdef") with
+        {
+            Details = "Path /home/secretuser/work and <!-- comment -->"
+        };
+
+        var res = await sender.SendAsync(rawReport, CancellationToken.None);
+
+        Assert.True(res.Delivered);
+        Assert.NotNull(capturedBody);
+        Assert.DoesNotContain("ghp_1234567890", capturedBody!, StringComparison.Ordinal);
+        Assert.DoesNotContain("/home/secretuser", capturedBody!, StringComparison.Ordinal);
+        Assert.DoesNotContain("<!--", capturedBody!, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Outbox_GracefullyHandlesDirectoryCollisionWithoutThrowing()
+    {
+        var baseDir = Path.Combine(Path.GetTempPath(), "archlens-feedback-tests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(baseDir);
+        var blockingFile = Path.Combine(baseDir, "outbox-file");
+        File.WriteAllText(blockingFile, "not a directory");
+        try
+        {
+            var opts = new FeedbackOptions(
+                FeedbackMode.Outbox,
+                FeedbackOptions.DefaultRepository,
+                null,
+                FeedbackOptions.DefaultEndpoint,
+                5,
+                blockingFile);
+            var outbox = new FeedbackOutbox(opts);
+            var report = new FeedbackReport(
+                Guid.NewGuid(), "bug", "low", "test", null, "cli", "cli", "0.14.2", ".NET 10.0",
+                DateTimeOffset.UnixEpoch, FeedbackReport.ComputeFingerprint("bug", "cli", "test"));
+
+            var ex = Record.Exception(() =>
+            {
+                Assert.False(outbox.Enqueue(report));
+                Assert.Empty(outbox.ReadAll());
+                Assert.False(outbox.Contains(report.Fingerprint));
+            });
+            Assert.Null(ex);
+        }
+        finally
+        {
+            Directory.Delete(baseDir, recursive: true);
+        }
+    }
+
     private sealed class CaptureHandler(Func<HttpRequestMessage, HttpResponseMessage> onSend) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>

@@ -40,7 +40,7 @@ public static class GraphVisualizer
         if (nodes.Count == 0 && !string.IsNullOrWhiteSpace(filterPattern))
         {
             sb.Append("  %% No ").Append(scope.ToString().ToLowerInvariant())
-              .Append(" nodes matched filter '").Append(filterPattern).AppendLine("'");
+              .Append(" nodes matched filter '").Append(SanitizeComment(filterPattern)).AppendLine("'");
         }
         else if (totalMatching > nodes.Count)
         {
@@ -94,7 +94,7 @@ public static class GraphVisualizer
         if (nodes.Count == 0 && !string.IsNullOrWhiteSpace(filterPattern))
         {
             sb.Append("  // No ").Append(scope.ToString().ToLowerInvariant())
-              .Append(" nodes matched filter '").Append(filterPattern).AppendLine("'");
+              .Append(" nodes matched filter '").Append(SanitizeComment(filterPattern)).AppendLine("'");
         }
         else if (totalMatching > nodes.Count)
         {
@@ -140,7 +140,7 @@ public static class GraphVisualizer
         if (nodes.Count == 0 && !string.IsNullOrWhiteSpace(filterPattern))
         {
             sb.Append("  // No ").Append(scope.ToString().ToLowerInvariant())
-              .Append(" nodes matched filter '").Append(filterPattern).AppendLine("'");
+              .Append(" nodes matched filter '").Append(SanitizeComment(filterPattern)).AppendLine("'");
         }
         else if (totalMatching > nodes.Count)
         {
@@ -305,4 +305,7 @@ public static class GraphVisualizer
 
     private static string EscapeStructurizr(string text) =>
         text.Replace("\"", "'").Replace("\r", " ").Replace("\n", " ");
+
+    private static string SanitizeComment(string text) =>
+        text.Replace("\r", " ").Replace("\n", " ").Replace("\u0085", " ").Replace("\u2028", " ").Replace("\u2029", " ");
 }

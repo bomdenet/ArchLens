@@ -27,22 +27,29 @@ public sealed class FeedbackOutbox(FeedbackOptions options)
 
     public string DirectoryPath => _options.OutboxDirectory;
 
-    /// <summary>Adds a report unless an identical fingerprint is already pending. Returns false when deduplicated.</summary>
+    /// <summary>Adds a report unless an identical fingerprint is already pending. Returns false when deduplicated or unwritable.</summary>
     public bool Enqueue(FeedbackReport report, string? lastError = null)
     {
         lock (_gate)
         {
-            Directory.CreateDirectory(DirectoryPath);
-            if (FindByFingerprint(report.Fingerprint) is not null)
+            try
+            {
+                Directory.CreateDirectory(DirectoryPath);
+                if (FindByFingerprint(report.Fingerprint) is not null)
+                {
+                    return false;
+                }
+
+                var fileName = string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"{report.CreatedAtUtc:yyyyMMddTHHmmssfff}-{report.Fingerprint}.json");
+                Write(Path.Combine(DirectoryPath, fileName), new PendingFeedback(report, 0, lastError));
+                return true;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 return false;
             }
-
-            var fileName = string.Create(
-                CultureInfo.InvariantCulture,
-                $"{report.CreatedAtUtc:yyyyMMddTHHmmssfff}-{report.Fingerprint}.json");
-            Write(Path.Combine(DirectoryPath, fileName), new PendingFeedback(report, 0, lastError));
-            return true;
         }
     }
 
@@ -65,12 +72,19 @@ public sealed class FeedbackOutbox(FeedbackOptions options)
             }
 
             var items = new List<(string, PendingFeedback)>();
-            foreach (var path in Directory.EnumerateFiles(DirectoryPath, "*.json"))
+            try
             {
-                if (TryRead(path) is { } pending)
+                foreach (var path in Directory.EnumerateFiles(DirectoryPath, "*.json"))
                 {
-                    items.Add((path, pending));
+                    if (TryRead(path) is { } pending)
+                    {
+                        items.Add((path, pending));
+                    }
                 }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                return items;
             }
 
             return items;
@@ -108,9 +122,16 @@ public sealed class FeedbackOutbox(FeedbackOptions options)
             return null;
         }
 
-        foreach (var path in Directory.EnumerateFiles(DirectoryPath, $"*-{fingerprint}.json"))
+        try
         {
-            return path;
+            foreach (var path in Directory.EnumerateFiles(DirectoryPath, $"*-{fingerprint}.json"))
+            {
+                return path;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
         }
 
         return null;

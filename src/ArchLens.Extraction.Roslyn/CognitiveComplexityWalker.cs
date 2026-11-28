@@ -226,7 +226,9 @@ public sealed class CognitiveComplexityWalker : CSharpSyntaxWalker
                 var invokedSym = _semanticModel.GetSymbolInfo(node).Symbol as IMethodSymbol;
                 if (invokedSym is not null)
                 {
-                    if (SymbolEqualityComparer.Default.Equals(invokedSym.OriginalDefinition, _enclosingMethod))
+                    var normalizedInvoked = invokedSym.OriginalDefinition.PartialDefinitionPart ?? invokedSym.OriginalDefinition;
+                    var normalizedEnclosing = _enclosingMethod.PartialDefinitionPart ?? _enclosingMethod;
+                    if (SymbolEqualityComparer.Default.Equals(normalizedInvoked, normalizedEnclosing))
                     {
                         Complexity += 1;
                         _countedRecursion = true;

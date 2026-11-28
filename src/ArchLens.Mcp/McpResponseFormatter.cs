@@ -925,8 +925,8 @@ internal static class McpResponseFormatter
                 instability = m.Instability,
                 maxMethodComplexity = m.MaxMethodComplexity,
                 totalCyclomaticComplexity = m.CyclomaticComplexity,
-                maxMethodCognitive = m.MaxMethodCognitiveComplexity,
-                totalCognitiveComplexity = m.CognitiveComplexity,
+                maxMethodCognitive = loadStatus?.Approximate == true ? (int?)null : m.MaxMethodCognitiveComplexity,
+                totalCognitiveComplexity = loadStatus?.Approximate == true ? (int?)null : m.CognitiveComplexity,
                 lcom4 = node.Kind == NodeKind.Method ? (int?)null : m.Lcom4,
                 customMetrics = m.CustomMetrics
             },

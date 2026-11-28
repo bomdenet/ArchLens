@@ -5896,6 +5896,397 @@ public sealed class EvaluationFixesTests
         }
     }
 
+    [Fact]
+    public async Task AuditCycle2Fixes_AnalysisGraphVisualizerImpactDeadCodeCyclesAndMcpGuards()
+    {
+        var tempDir = CreateTempDir();
+        try
+        {
+            var analyzer = new ArchitectureAnalyzerService();
+
+            // 1. GraphVisualizer sanitizes newlines from filterPattern comments
+            var smallGraph = new CodeGraph(tempDir, [
+                new CodeNode("Demo.A", "A", "Demo.A", NodeKind.Type, "Demo", "Demo", TypeKind.Class)
+            ], []);
+            var maliciousFilter = "NoMatch\n  A --> B\r\n%%injected";
+            var mermaid = GraphVisualizer.Export(smallGraph, "mermaid", NodeKind.Namespace, maliciousFilter);
+            var dot = GraphVisualizer.Export(smallGraph, "dot", NodeKind.Namespace, maliciousFilter);
+            var dsl = GraphVisualizer.Export(smallGraph, "structurizr", NodeKind.Namespace, maliciousFilter);
+            Assert.DoesNotContain("\n  A --> B", mermaid, StringComparison.Ordinal);
+            Assert.DoesNotContain("\n  A --> B", dot, StringComparison.Ordinal);
+            Assert.DoesNotContain("\n  A --> B", dsl, StringComparison.Ordinal);
+
+            // 2. ImpactAnalyzer does NOT leak sibling subclasses via shared base class
+            var hierNodes = new List<CodeNode>
+            {
+                new("P.BaseStrat", "BaseStrat", "P.BaseStrat", NodeKind.Type, "P", "P", TypeKind.Class, IsAbstract: true),
+                new("P.RetryStrat", "RetryStrat", "P.RetryStrat", NodeKind.Type, "P", "P", TypeKind.Class),
+                new("P.TimeoutStrat", "TimeoutStrat", "P.TimeoutStrat", NodeKind.Type, "P", "P", TypeKind.Class),
+                new("P.Caller", "Caller", "P.Caller", NodeKind.Type, "P", "P", TypeKind.Class)
+            };
+            var hierEdges = new List<DependencyEdge>
+            {
+                new("P.RetryStrat", "P.BaseStrat", DependencyKind.Inherits),
+                new("P.RetryStrat", "P.BaseStrat", DependencyKind.MethodCall),
+                new("P.TimeoutStrat", "P.BaseStrat", DependencyKind.Inherits),
+                new("P.TimeoutStrat", "P.BaseStrat", DependencyKind.MethodCall),
+                new("P.Caller", "P.BaseStrat", DependencyKind.MethodCall)
+            };
+            var hierGraph = new CodeGraph(tempDir, hierNodes, hierEdges);
+            var impact = analyzer.AnalyzeImpact(hierGraph, "P.RetryStrat");
+            Assert.NotNull(impact);
+            Assert.Contains(impact!.ImpactedNodes, n => n.NodeId == "P.Caller");
+            Assert.DoesNotContain(impact.ImpactedNodes, n => n.NodeId == "P.TimeoutStrat");
+
+            // 3. DeadCodeAnalyzer: --filter preserves reachability from external acknowledge roots,
+            //    excludePatterns excluded from TotalEvaluated/EntryPointCount, and paired operators propagate
+            var dcNodes = new List<CodeNode>
+            {
+                new("App.Root.Entry", "Entry", "App.Root.Entry", NodeKind.Type, "App", "App.Root", TypeKind.Class),
+                new("App.Feature.LiveTarget", "LiveTarget", "App.Feature.LiveTarget", NodeKind.Type, "App", "App.Feature", TypeKind.Class),
+                new("App.Feature.DeadTarget", "DeadTarget", "App.Feature.DeadTarget", NodeKind.Type, "App", "App.Feature", TypeKind.Class),
+                new("App.Excluded.SkippedEntry", "SkippedEntry", "App.Excluded.SkippedEntry", NodeKind.Type, "App", "App.Excluded", TypeKind.Class,
+                    Metadata: new Dictionary<string, string> { ["attributes"] = "ApiController" }),
+                new("App.Feature.Val", "Val", "App.Feature.Val", NodeKind.Type, "App", "App.Feature", TypeKind.Struct),
+                new("App.Feature.Val.op_Equality(Val, Val)", "op_Equality", "App.Feature.Val.op_Equality(Val, Val)", NodeKind.Method, "App", "App.Feature", TypeKind.Unknown, AccessibilityKind.Public, IsStatic: true, ContainingTypeId: "App.Feature.Val"),
+                new("App.Feature.Val.op_Inequality(Val, Val)", "op_Inequality", "App.Feature.Val.op_Inequality(Val, Val)", NodeKind.Method, "App", "App.Feature", TypeKind.Unknown, AccessibilityKind.Public, IsStatic: true, ContainingTypeId: "App.Feature.Val"),
+                new("App.Feature.Program.Main()", "Main", "App.Feature.Program.Main()", NodeKind.Method, "App", "App.Feature", TypeKind.Unknown, AccessibilityKind.Public, IsStatic: true, ContainingTypeId: "App.Feature.LiveTarget")
+            };
+            var dcEdges = new List<DependencyEdge>
+            {
+                new("App.Root.Entry", "App.Feature.LiveTarget", DependencyKind.MethodCall),
+                new("App.Feature.Program.Main()", "App.Feature.Val.op_Equality(Val, Val)", DependencyKind.MethodCall)
+            };
+            var dcGraph = new CodeGraph(tempDir, dcNodes, dcEdges, methodsIncluded: true);
+            var filteredDc = analyzer.AnalyzeDeadCode(
+                dcGraph, NodeKind.Type, profile: "app",
+                filterPattern: "App.Feature.*",
+                excludePatterns: ["App.Excluded.*"],
+                acknowledged: [new DeadCodeAcknowledgement("App.Root.Entry", "test")]);
+            Assert.DoesNotContain(filteredDc.Candidates, c => c.NodeId == "App.Feature.LiveTarget");
+            Assert.Contains(filteredDc.Candidates, c => c.NodeId == "App.Feature.DeadTarget");
+
+            var excludedDc = analyzer.AnalyzeDeadCode(dcGraph, NodeKind.Type, profile: "app", excludePatterns: ["App.Excluded.*"]);
+            Assert.Equal(4, excludedDc.TotalEvaluated);
+            Assert.Equal(0, excludedDc.EntryPointCount);
+
+            var methodDc = analyzer.AnalyzeDeadCode(dcGraph, NodeKind.Method, profile: "app");
+            Assert.DoesNotContain(methodDc.Candidates, c => c.NodeId.Contains("op_Inequality", StringComparison.Ordinal));
+
+            // 4. CycleDetector isolates (global) per project and top-level Program
+            var globalNodes = new List<CodeNode>
+            {
+                new("ProjA::Program", "Program", "Program", NodeKind.Type, "ProjA", "(global)", TypeKind.Class),
+                new("ProjB::Program", "Program", "Program", NodeKind.Type, "ProjB", "(global)", TypeKind.Class),
+                new("ProjA.Web.Ctrl", "Ctrl", "ProjA.Web.Ctrl", NodeKind.Type, "ProjA", "ProjA.Web", TypeKind.Class)
+            };
+            var globalEdges = new List<DependencyEdge>
+            {
+                new("ProjA::Program", "ProjA.Web.Ctrl", DependencyKind.MethodCall),
+                new("ProjA.Web.Ctrl", "ProjB::Program", DependencyKind.TypeReference)
+            };
+            var globalCycles = CycleDetector.FindCycles(new CodeGraph(tempDir, globalNodes, globalEdges), NodeKind.Namespace);
+            Assert.Empty(globalCycles);
+
+            // 5. FileChangeTracker watches .cshtml files
+            var trackerType = typeof(RoslynCodeGraphExtractor).Assembly.GetType("ArchLens.Extraction.Roslyn.FileChangeTracker");
+            Assert.NotNull(trackerType);
+            var watchedField = trackerType!.GetField("WatchedExtensions", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static);
+            var watchedExts = Assert.IsAssignableFrom<IEnumerable<string>>(watchedField!.GetValue(null));
+            Assert.Contains(".cshtml", watchedExts);
+
+            // 6. MCP diff(resetBaseline: true) ignores disk baseline with methodsIncluded: true;
+            //    MCP analyzers blocks degraded workspaces
+            var cleanGraph = new CodeGraph(tempDir, smallGraph.Nodes, smallGraph.Edges,
+                loadStatus: new GraphLoadStatus("roslyn", 1, 1, 0, Degraded: false, Approximate: false), methodsIncluded: false);
+            var diskBaseline = new ArchitectureSnapshot("disk-base", tempDir, DateTimeOffset.UtcNow,
+                new CodeGraph(tempDir, smallGraph.Nodes, smallGraph.Edges, methodsIncluded: true));
+            BaselineStore.Save(Path.Combine(tempDir, ".archlens-baseline.json"), diskBaseline);
+
+            using var cleanSessions = new WorkspaceSessionManager([new StubGraphExtractor(cleanGraph)]);
+            var cleanTools = new ArchLensTools(cleanSessions, analyzer, new GraphSqlQueryEngine(), [new YamlRuleSetProvider()]);
+            var resetRes = await cleanTools.DiffAgainstBaselineAsync(tempDir, resetBaseline: true);
+            Assert.NotEqual(true, resetRes.IsError);
+            var resetJson = ((ModelContextProtocol.Protocol.TextContentBlock)resetRes.Content[0]).Text;
+            Assert.Contains("\"status\":\"baseline_set\"", resetJson, StringComparison.Ordinal);
+
+            var followUpDiff = await cleanTools.DiffAgainstBaselineAsync(tempDir);
+            Assert.NotEqual(true, followUpDiff.IsError);
+            var followUpJson = ((ModelContextProtocol.Protocol.TextContentBlock)followUpDiff.Content[0]).Text;
+            Assert.DoesNotContain("disk-base", followUpJson, StringComparison.Ordinal);
+            Assert.DoesNotContain("includeMethods", followUpJson, StringComparison.OrdinalIgnoreCase);
+
+            var degradedStatus = new GraphLoadStatus("roslyn", 2, 1, 1, Degraded: true, Approximate: false, Note: "failed");
+            var degradedGraph = new CodeGraph(tempDir, smallGraph.Nodes, smallGraph.Edges, loadStatus: degradedStatus, methodsIncluded: false);
+            using var degradedSessions = new WorkspaceSessionManager([new StubGraphExtractor(degradedGraph, "Roslyn")]);
+            var degradedTools = new ArchLensTools(degradedSessions, analyzer, new GraphSqlQueryEngine(), [new YamlRuleSetProvider()]);
+            var azRes = await degradedTools.GetAnalyzerDiagnosticsAsync(tempDir);
+            Assert.True(azRes.IsError);
+            var azJson = ((ModelContextProtocol.Protocol.TextContentBlock)azRes.Content[0]).Text;
+            Assert.Contains("degraded_workspace", azJson, StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            TryDeleteDir(tempDir);
+        }
+    }
+
+    [Fact]
+    public async Task AuditCycle2Fixes_RoslynCSharp14ExtensionPartialRecursionForeachDebuggerDisplayAndArtifactsOutput()
+    {
+        var tempDir = CreateTempDir();
+        try
+        {
+            WriteFile(tempDir, "Directory.Build.props", """
+                <Project>
+                  <PropertyGroup>
+                    <UseArtifactsOutput>true</UseArtifactsOutput>
+                  </PropertyGroup>
+                </Project>
+                """);
+            WriteFile(tempDir, "Imported.props", "<Project><PropertyGroup><DefineConstants>$(DefineConstants);EXTRA</DefineConstants></PropertyGroup></Project>");
+            WriteFile(tempDir, "src/App/App.csproj", """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <Import Project="..\..\Imported.props" />
+                  <PropertyGroup>
+                    <OutputType>Exe</OutputType>
+                    <TargetFramework>net10.0</TargetFramework>
+                    <LangVersion>14.0</LangVersion>
+                    <ImplicitUsings>enable</ImplicitUsings>
+                    <Nullable>enable</Nullable>
+                  </PropertyGroup>
+                </Project>
+                """);
+            WriteFile(tempDir, "src/App/Program.cs", """
+                using System.Diagnostics;
+                using App;
+
+                var stack = new CustomStack();
+                foreach (var item in stack) { System.Console.WriteLine(item); }
+                var extLen = "hello".ExtenLen;
+                System.Console.WriteLine("hello".ExtenCall() + extLen);
+                var rec = new PartialRec();
+                System.Console.WriteLine(rec.CountDown(3));
+                var dbg = new DebuggedModel();
+                System.Console.WriteLine(dbg);
+
+                namespace App
+                {
+                    public sealed class ExtTarget { public static int Calc(int n) => n > 0 ? n : 0; }
+
+                    public static class StringExt14
+                    {
+                        extension(string value)
+                        {
+                            public int ExtenLen => value.Length > 0 ? ExtTarget.Calc(value.Length) : 0;
+                            public int ExtenCall() => value.Length > 1 ? ExtTarget.Calc(value.Length) : 0;
+                        }
+                    }
+
+                    public interface IContract
+                    {
+                        void EmptySig();
+                    }
+
+                    public partial class PartialRec
+                    {
+                        public partial int CountDown(int n);
+                        partial void BodylessPartial();
+                    }
+
+                    public partial class PartialRec
+                    {
+                        public partial int CountDown(int n) => n <= 0 ? 0 : CountDown(n - 1);
+                    }
+
+                    public sealed class CustomStack
+                    {
+                        public Enumerator GetEnumerator() => new();
+                        public struct Enumerator
+                        {
+                            public int Current => 1;
+                            public bool MoveNext() => false;
+                        }
+                    }
+
+                    [DebuggerDisplay("{FormatDebug()}")]
+                    public sealed class DebuggedModel
+                    {
+                        private string FormatDebug() => "dbg";
+                    }
+
+                    file sealed class LocalHelper { public static int One() => 1; }
+                    public sealed class LocalUser { public int Use() => LocalHelper.One(); }
+                }
+                """);
+
+            var buildProc = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = "dotnet",
+                Arguments = $"build \"{Path.Combine(tempDir, "src", "App", "App.csproj")}\" -nologo -v q",
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            })!;
+            await buildProc.WaitForExitAsync();
+            Assert.Equal(0, buildProc.ExitCode);
+
+            using var roslyn = new RoslynCodeGraphExtractor(keepWorkspacesWarm: false);
+            var snap = await roslyn.ExtractAsync(Path.Combine(tempDir, "src", "App", "App.csproj"), new ExtractionOptions(IncludeMethods: true));
+
+            // 1. UseArtifactsOutput + backslash <Import> load cleanly (not degraded)
+            Assert.False(snap.Graph.LoadStatus?.Degraded ?? false);
+
+            // 2. C# 14 extension(...) body emits dependency edge to ExtTarget and non-zero complexity
+            Assert.Contains(snap.Graph.Edges, e => e.FromId == "App.StringExt14" && e.ToId == "App.ExtTarget");
+            var extNode = snap.Graph.FindNode("App.StringExt14");
+            Assert.NotNull(extNode);
+            Assert.True(extNode!.CyclomaticComplexity > 0);
+            Assert.Contains(snap.Graph.Edges, e => e.ToId.Contains("get_ExtenLen", StringComparison.Ordinal));
+
+            // 3. Bodyless interface method has CC = 0
+            var contractNode = snap.Graph.FindNode("App.IContract");
+            Assert.NotNull(contractNode);
+            Assert.Equal(0, contractNode!.CyclomaticComplexity);
+
+            // 4. Partial method direct recursion counted in CognitiveComplexity
+            var countDown = snap.Graph.GetNodes(NodeKind.Method).FirstOrDefault(m => m.Id.Contains("PartialRec.CountDown", StringComparison.Ordinal));
+            Assert.NotNull(countDown);
+            Assert.True(countDown!.CognitiveComplexity >= 2);
+
+            // 5. Duck-typed foreach GetEnumerator() and [DebuggerDisplay] method are not flagged dead
+            var analyzer = new ArchitectureAnalyzerService();
+            var deadMethods = analyzer.AnalyzeDeadCode(snap.Graph, NodeKind.Method, profile: "app");
+            Assert.DoesNotContain(deadMethods.Candidates, c => c.NodeId.Contains("CustomStack.GetEnumerator", StringComparison.Ordinal));
+            Assert.DoesNotContain(deadMethods.Candidates, c => c.NodeId.Contains("DebuggedModel.FormatDebug", StringComparison.Ordinal));
+
+            // 6. Machine-independent file-local type ID matches IL extractor on the same artifacts/bin DLL
+            var il = new MetadataCodeGraphExtractor();
+            var ilSnap = await il.ExtractAsync(Path.Combine(tempDir, "src", "App", "App.csproj"), new ExtractionOptions(IncludeMethods: true));
+            Assert.False(ilSnap.Graph.LoadStatus?.Degraded ?? false);
+            var roslynLocal = snap.Graph.GetNodes(NodeKind.Type).Single(n => n.Name == "LocalHelper");
+            var ilLocal = ilSnap.Graph.GetNodes(NodeKind.Type).Single(n => n.Name == "LocalHelper");
+            Assert.Equal(roslynLocal.Id, ilLocal.Id);
+            Assert.Contains(ilSnap.Graph.Edges, e => e.FromId == "App.LocalUser" && e.ToId == ilLocal.Id);
+        }
+        finally
+        {
+            TryDeleteDir(tempDir);
+        }
+    }
+
+    [Fact]
+    public async Task AuditCycle2Fixes_IlParityGenericAttrsUserPartialGeneratedCodeDelegatesGenericArityAndNestedTypes()
+    {
+        var tempDir = CreateTempDir();
+        try
+        {
+            WriteFile(tempDir, "IlEdge/IlEdge.csproj", """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup>
+                    <TargetFramework>net10.0</TargetFramework>
+                    <ImplicitUsings>enable</ImplicitUsings>
+                    <Nullable>enable</Nullable>
+                  </PropertyGroup>
+                </Project>
+                """);
+            WriteFile(tempDir, "IlEdge/Types.cs", """
+                using System;
+                using System.CodeDom.Compiler;
+
+                namespace IlEdge;
+
+                public sealed class AttrTarget { }
+                [AttributeUsage(AttributeTargets.Class)]
+                public sealed class MarkerAttribute<T> : Attribute { }
+
+                [Marker<AttrTarget>]
+                public sealed class Decorated { }
+
+                public delegate int CalcDelegate(int x);
+
+                public sealed class OuterBox
+                {
+                    public sealed class InnerItem { }
+                }
+
+                public sealed class NestedConsumer
+                {
+                    public OuterBox.InnerItem Make() => new();
+                }
+
+                public sealed class GenericOverloads
+                {
+                    public int Build() => 1;
+                    public int Build<TArgs>() => 2;
+                    public int Run() => Build<string>();
+                }
+
+                public partial struct UserValueId
+                {
+                    public int CustomHelper() => 42;
+                }
+                """);
+            WriteFile(tempDir, "IlEdge/Types.g.cs", """
+                using System.CodeDom.Compiler;
+
+                namespace IlEdge;
+
+                [GeneratedCode("Vogen", "1.0")]
+                public partial struct UserValueId
+                {
+                    public int Value { get; }
+                }
+                """);
+
+            var buildProc = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = "dotnet",
+                Arguments = $"build \"{Path.Combine(tempDir, "IlEdge", "IlEdge.csproj")}\" -nologo -v q",
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            })!;
+            await buildProc.WaitForExitAsync();
+            Assert.Equal(0, buildProc.ExitCode);
+
+            var il = new MetadataCodeGraphExtractor();
+            var ilSnap = await il.ExtractAsync(Path.Combine(tempDir, "IlEdge", "IlEdge.csproj"), new ExtractionOptions(IncludeMethods: true));
+
+            // 1. Generic attribute type argument edge
+            Assert.Contains(ilSnap.Graph.Edges, e => e.FromId == "IlEdge.Decorated" && e.ToId == "IlEdge.MarkerAttribute<T>" && e.Kind == DependencyKind.Attribute);
+            Assert.Contains(ilSnap.Graph.Edges, e => e.FromId == "IlEdge.Decorated" && e.ToId == "IlEdge.AttrTarget" && e.Kind == DependencyKind.GenericArgument);
+
+            // 2. User partial type carrying [GeneratedCode] on its generated part is preserved
+            Assert.NotNull(ilSnap.Graph.FindNode("IlEdge.UserValueId"));
+
+            // 3. Delegate runtime-synthesized methods are excluded
+            Assert.DoesNotContain(ilSnap.Graph.GetNodes(NodeKind.Method), m =>
+                m.ContainingTypeId == "IlEdge.CalcDelegate" && (m.Name == "BeginInvoke" || m.Name == "EndInvoke" || m.Name == ".ctor"));
+
+            // 4. Nested type reference emits TypeReference edge to enclosing outer type
+            Assert.Contains(ilSnap.Graph.Edges, e => e.FromId == "IlEdge.NestedConsumer" && e.ToId == "IlEdge.OuterBox" && e.Kind == DependencyKind.TypeReference);
+
+            // 5. Generic method overload arity disambiguates Build<TArgs>() from Build()
+            var runMethod = ilSnap.Graph.GetNodes(NodeKind.Method).Single(m => m.Id.Contains("GenericOverloads.Run", StringComparison.Ordinal));
+            var genericBuild = ilSnap.Graph.GetNodes(NodeKind.Method).Single(m => m.Id.Contains("GenericOverloads.Build<", StringComparison.Ordinal));
+            var nonGenericBuild = ilSnap.Graph.GetNodes(NodeKind.Method).Single(m => m.Id.EndsWith("GenericOverloads.Build()", StringComparison.Ordinal));
+            Assert.Contains(ilSnap.Graph.Edges, e => e.FromId == runMethod.Id && e.ToId == genericBuild.Id);
+            Assert.DoesNotContain(ilSnap.Graph.Edges, e => e.FromId == runMethod.Id && e.ToId == nonGenericBuild.Id);
+
+            // 6. MCP inspect_symbol returns null (not 0) for IL cognitive complexity
+            var analyzer = new ArchitectureAnalyzerService();
+            using var sessions = new WorkspaceSessionManager([new StubGraphExtractor(ilSnap.Graph)]);
+            var tools = new ArchLensTools(sessions, analyzer, new GraphSqlQueryEngine(), [new YamlRuleSetProvider()]);
+            var inspectRes = await tools.InspectSymbolAsync(Path.Combine(tempDir, "IlEdge", "IlEdge.csproj"), "IlEdge.GenericOverloads");
+            Assert.NotEqual(true, inspectRes.IsError);
+            var inspectJson = ((ModelContextProtocol.Protocol.TextContentBlock)inspectRes.Content[0]).Text;
+            Assert.DoesNotContain("\"totalCognitiveComplexity\":0", inspectJson, StringComparison.Ordinal);
+        }
+        finally
+        {
+            TryDeleteDir(tempDir);
+        }
+    }
+
     private sealed class FixedMethodCustomMetricCalculator : ICustomMetricCalculator
     {
         public string MetricName => "custom_score";
@@ -5904,9 +6295,9 @@ public sealed class EvaluationFixesTests
             graph.GetNodes(NodeKind.Method).ToDictionary(m => m.Id, _ => 42.0, StringComparer.Ordinal);
     }
 
-    private sealed class StubGraphExtractor(CodeGraph graph) : ICodeGraphExtractor
+    private sealed class StubGraphExtractor(CodeGraph graph, string name = "Stub") : ICodeGraphExtractor
     {
-        public string Name => "Stub";
+        public string Name => name;
         public bool CanHandle(string targetPath) => true;
         public Task<ArchitectureSnapshot> ExtractAsync(string targetPath, ExtractionOptions? options = null, CancellationToken cancellationToken = default) =>
             Task.FromResult(new ArchitectureSnapshot("stub-snap", targetPath, DateTimeOffset.UtcNow, graph));

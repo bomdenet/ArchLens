@@ -110,6 +110,9 @@ internal static class SymbolDependencyExtractor
         return raw;
     }
 
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string?> ProjectRootByDirectoryCache =
+        new(StringComparer.OrdinalIgnoreCase);
+
     private static string? GetFileLocalTag(INamedTypeSymbol type)
     {
         for (var cur = type; cur is not null; cur = cur.ContainingType)
@@ -119,16 +122,72 @@ internal static class SymbolDependencyExtractor
                 var fp = cur.DeclaringSyntaxReferences.FirstOrDefault()?.SyntaxTree.FilePath;
                 if (!string.IsNullOrWhiteSpace(fp))
                 {
-                    var name = Path.GetFileNameWithoutExtension(fp);
-                    var hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
-                        System.Text.Encoding.UTF8.GetBytes(Path.GetFullPath(fp).ToLowerInvariant())))[..6];
-                    return $"{name}:{hash}";
+                    return ComputeFileLocalTag(fp, cur.ContainingAssembly?.Name);
                 }
                 return "file";
             }
         }
         return null;
     }
+
+    internal static string ComputeFileLocalTag(string filePath, string? projectOrAssemblyName)
+    {
+        var name = Path.GetFileNameWithoutExtension(filePath);
+        var normalized = filePath.Replace('\\', '/');
+        string relKey;
+
+        var projRoot = FindNearestProjectDirectory(filePath);
+        if (projRoot is not null)
+        {
+            relKey = Path.GetRelativePath(projRoot, filePath).Replace('\\', '/');
+        }
+        else if (!string.IsNullOrWhiteSpace(projectOrAssemblyName))
+        {
+            var marker = "/" + projectOrAssemblyName + "/";
+            var idx = normalized.LastIndexOf(marker, StringComparison.OrdinalIgnoreCase);
+            relKey = idx >= 0 ? normalized[(idx + marker.Length)..] : Path.GetFileName(normalized);
+        }
+        else
+        {
+            relKey = Path.GetFileName(normalized);
+        }
+
+        var hashInput = $"{projectOrAssemblyName ?? string.Empty}:{relKey}".ToLowerInvariant();
+        var hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes(hashInput)))[..6];
+        return $"{name}:{hash}";
+    }
+
+    private static string? FindNearestProjectDirectory(string filePath)
+    {
+        try
+        {
+            var dir = Path.GetDirectoryName(Path.GetFullPath(filePath));
+            if (string.IsNullOrEmpty(dir)) return null;
+            return ProjectRootByDirectoryCache.GetOrAdd(dir, static startDir =>
+            {
+                var cur = startDir;
+                for (var depth = 0; depth < 12 && !string.IsNullOrEmpty(cur); depth++)
+                {
+                    if (Directory.Exists(cur) && Directory.EnumerateFiles(cur, "*.csproj").Any())
+                    {
+                        return cur;
+                    }
+                    cur = Path.GetDirectoryName(cur);
+                }
+                return null;
+            });
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static bool ShouldDescendIntoNode(SyntaxNode root, SyntaxNode candidate) =>
+        ReferenceEquals(candidate, root) ||
+        candidate is ExtensionBlockDeclarationSyntax ||
+        candidate is not BaseTypeDeclarationSyntax;
 
     public static IMethodSymbol ResolveImplementation(IMethodSymbol method) =>
         method.PartialImplementationPart ?? method;
@@ -230,8 +289,9 @@ internal static class SymbolDependencyExtractor
             // Do not descend into nested type declarations so their complexity is not double-counted.
             // Skip bodyless auto-property accessors (get; set; / get; init;) so plain DTOs/records are not inflated.
             var executables = syntax
-                .DescendantNodes(descendIntoChildren: n => ReferenceEquals(n, syntax) || n is not BaseTypeDeclarationSyntax)
-                .Where(n => n is BaseMethodDeclarationSyntax
+                .DescendantNodes(descendIntoChildren: n => ShouldDescendIntoNode(syntax, n))
+                .Where(n => n is BaseMethodDeclarationSyntax { Body: not null }
+                         or BaseMethodDeclarationSyntax { ExpressionBody: not null }
                          or AccessorDeclarationSyntax { Body: not null }
                          or AccessorDeclarationSyntax { ExpressionBody: not null }
                          or PropertyDeclarationSyntax { ExpressionBody: not null }
@@ -478,7 +538,7 @@ internal static class SymbolDependencyExtractor
             foreach (var nRoot in nameofRoots)
             {
                 foreach (var nameofInv in nRoot.DescendantNodes(descendIntoChildren: n =>
-                             ReferenceEquals(n, nRoot) || n is not BaseTypeDeclarationSyntax)
+                             ShouldDescendIntoNode(nRoot, n))
                              .OfType<InvocationExpressionSyntax>()
                              .Where(IsNameofInvocation))
                 {
@@ -505,7 +565,12 @@ internal static class SymbolDependencyExtractor
                 continue;
             }
 
-            foreach (var member in typeDecl.Members)
+            var flatMembers = typeDecl.Members.SelectMany(m =>
+                m is ExtensionBlockDeclarationSyntax extBlock
+                    ? (IEnumerable<MemberDeclarationSyntax>)extBlock.Members
+                    : [m]);
+
+            foreach (var member in flatMembers)
             {
                 IEnumerable<SyntaxNode> roots = member switch
                 {
@@ -520,8 +585,34 @@ internal static class SymbolDependencyExtractor
                 foreach (var root in roots)
                 {
                     foreach (var node in root.DescendantNodes(descendIntoChildren: n =>
-                                 n is not BaseTypeDeclarationSyntax && !IsNameofInvocation(n)))
+                                 ShouldDescendIntoNode(root, n) && !IsNameofInvocation(n)))
                     {
+                        if (node is ForEachStatementSyntax fe)
+                        {
+                            var feInfo = semanticModel.GetForEachStatementInfo(fe);
+                            foreach (var m in new[] { feInfo.GetEnumeratorMethod, feInfo.MoveNextMethod, feInfo.CurrentProperty?.GetMethod, feInfo.DisposeMethod })
+                            {
+                                if (m is not null)
+                                {
+                                    var id = GetMethodId(m);
+                                    if (knownMethodIds.Contains(id)) called.Add(id);
+                                }
+                            }
+                            continue;
+                        }
+
+                        if (node is SimpleNameSyntax extPropName && !IsDirectInvocationCallee(extPropName) &&
+                            semanticModel.GetSymbolInfo(extPropName).Symbol is IPropertySymbol extProp &&
+                            extProp.ContainingType is { IsExtension: true })
+                        {
+                            foreach (var acc in GetAccessedExtensionPropertyMethods(extPropName, extProp))
+                            {
+                                var id = GetMethodId(acc);
+                                if (knownMethodIds.Contains(id)) called.Add(id);
+                            }
+                            continue;
+                        }
+
                         IMethodSymbol? target = node switch
                         {
                             InvocationExpressionSyntax inv when !IsNameofInvocation(inv) =>
@@ -547,6 +638,41 @@ internal static class SymbolDependencyExtractor
         }
 
         return called;
+    }
+
+    private static IEnumerable<IMethodSymbol> GetAccessedExtensionPropertyMethods(SimpleNameSyntax name, IPropertySymbol prop)
+    {
+        SyntaxNode accessExpr = name.Parent is MemberAccessExpressionSyntax ma && ma.Name == name
+            ? ma
+            : name.Parent is MemberBindingExpressionSyntax mb && mb.Name == name
+                ? mb
+                : name;
+
+        if (accessExpr.Parent is AssignmentExpressionSyntax assign && assign.Left == accessExpr)
+        {
+            if (assign.Kind() == SyntaxKind.SimpleAssignmentExpression)
+            {
+                if (prop.SetMethod is not null) yield return prop.SetMethod;
+                yield break;
+            }
+            if (prop.GetMethod is not null) yield return prop.GetMethod;
+            if (prop.SetMethod is not null) yield return prop.SetMethod;
+            yield break;
+        }
+
+        if (accessExpr.Parent is PrefixUnaryExpressionSyntax or PostfixUnaryExpressionSyntax &&
+            accessExpr.Parent.Kind() is SyntaxKind.PreIncrementExpression or SyntaxKind.PreDecrementExpression or
+                                         SyntaxKind.PostIncrementExpression or SyntaxKind.PostDecrementExpression)
+        {
+            if (prop.GetMethod is not null) yield return prop.GetMethod;
+            if (prop.SetMethod is not null) yield return prop.SetMethod;
+            yield break;
+        }
+
+        if (prop.GetMethod is not null)
+        {
+            yield return prop.GetMethod;
+        }
     }
 
     private static IEnumerable<SyntaxNode> GetPrimaryConstructorNodes(TypeDeclarationSyntax typeDecl)
@@ -593,7 +719,7 @@ internal static class SymbolDependencyExtractor
         IReadOnlyDictionary<string, string>? projectNameByAssemblyName = null)
     {
         foreach (var node in root.DescendantNodesAndSelf(descendIntoChildren: n =>
-                     (ReferenceEquals(n, root) || n is not BaseTypeDeclarationSyntax) && !IsNameofInvocation(n)))
+                     ShouldDescendIntoNode(root, n) && !IsNameofInvocation(n)))
         {
             switch (node)
             {
@@ -608,6 +734,19 @@ internal static class SymbolDependencyExtractor
                             invLoc, knownMethodIds, aggregator, projectNameByAssemblyName);
                         TryRecordReflectedMethodTarget(invocation, invoked, sourceMethodId, invLoc, semanticModel, knownMethodIds, aggregator, projectNameByAssemblyName);
                     }
+                    break;
+
+                case ForEachStatementSyntax forEach:
+                    var feInfo = semanticModel.GetForEachStatementInfo(forEach);
+                    var feLoc = ToSourceLocation(forEach.GetLocation(), rootDir);
+                    if (feInfo.GetEnumeratorMethod is { } getEnum)
+                        RecordMethodTarget(sourceMethodId, getEnum, DependencyKind.MethodCall, feLoc, knownMethodIds, aggregator, projectNameByAssemblyName);
+                    if (feInfo.MoveNextMethod is { } moveNext)
+                        RecordMethodTarget(sourceMethodId, moveNext, DependencyKind.MethodCall, feLoc, knownMethodIds, aggregator, projectNameByAssemblyName);
+                    if (feInfo.CurrentProperty?.GetMethod is { } currentGet)
+                        RecordMethodTarget(sourceMethodId, currentGet, DependencyKind.MethodCall, feLoc, knownMethodIds, aggregator, projectNameByAssemblyName);
+                    if (feInfo.DisposeMethod is { } dispose)
+                        RecordMethodTarget(sourceMethodId, dispose, DependencyKind.MethodCall, feLoc, knownMethodIds, aggregator, projectNameByAssemblyName);
                     break;
 
                 case BinaryExpressionSyntax binExpr:
@@ -679,10 +818,20 @@ internal static class SymbolDependencyExtractor
                     break;
 
                 case SimpleNameSyntax simpleName when !IsDirectInvocationCallee(simpleName):
-                    if (semanticModel.GetSymbolInfo(simpleName).Symbol is IMethodSymbol methodGroup)
+                    var nameSym = semanticModel.GetSymbolInfo(simpleName).Symbol;
+                    if (nameSym is IMethodSymbol methodGroup)
                     {
                         RecordMethodTarget(sourceMethodId, methodGroup, DependencyKind.MethodCall,
                             ToSourceLocation(simpleName.GetLocation(), rootDir), knownMethodIds, aggregator, projectNameByAssemblyName);
+                    }
+                    else if (nameSym is IPropertySymbol extProp && extProp.ContainingType is { IsExtension: true })
+                    {
+                        var propLoc = ToSourceLocation(simpleName.GetLocation(), rootDir);
+                        foreach (var acc in GetAccessedExtensionPropertyMethods(simpleName, extProp))
+                        {
+                            RecordMethodTarget(sourceMethodId, acc, DependencyKind.MethodCall,
+                                propLoc, knownMethodIds, aggregator, projectNameByAssemblyName);
+                        }
                     }
                     break;
 
@@ -954,7 +1103,7 @@ internal static class SymbolDependencyExtractor
             var semanticModel = getSemanticModel(syntaxRef.SyntaxTree);
 
             foreach (var node in declSyntax.DescendantNodes(descendIntoChildren: n =>
-                         ReferenceEquals(n, declSyntax) || n is not BaseTypeDeclarationSyntax))
+                         ShouldDescendIntoNode(declSyntax, n)))
             {
                 switch (node)
                 {
@@ -1265,5 +1414,114 @@ internal static class SymbolDependencyExtractor
         {
             return path.Replace('\\', '/');
         }
+    }
+
+    public static HashSet<string> CollectDebuggerDisplayMethodNames(INamedTypeSymbol type)
+    {
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var attr in type.GetAttributes())
+        {
+            var attrName = attr.AttributeClass?.Name;
+            if (!string.Equals(attrName, "DebuggerDisplayAttribute", StringComparison.Ordinal) &&
+                !string.Equals(attrName, "DebuggerDisplay", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            if (attr.ConstructorArguments.Length > 0 &&
+                attr.ConstructorArguments[0].Value is string fmt &&
+                !string.IsNullOrEmpty(fmt))
+            {
+                foreach (System.Text.RegularExpressions.Match m in
+                         System.Text.RegularExpressions.Regex.Matches(fmt, @"\{(?:[^\{\}]*?\.)?([A-Za-z_][A-Za-z0-9_]*)\s*\("))
+                {
+                    names.Add(m.Groups[1].Value);
+                }
+            }
+        }
+        return names;
+    }
+
+    /// <summary>
+    /// Scans source-generated syntax trees (excluding NuGet contentFiles) for calls/instantiations targeting
+    /// user-authored methods and types so dead-code analysis preserves reachability from source generators
+    /// (e.g., Zomp.SyncMethodGenerator, Vogen) without polluting metrics or node counts with generated nodes.
+    /// </summary>
+    public static (HashSet<string> MethodIds, HashSet<string> TypeIds) CollectUserTargetsCalledFromGeneratedTrees(
+        Compilation compilation,
+        Func<SyntaxTree, SemanticModel> getSemanticModel,
+        HashSet<string> knownTypeIds,
+        HashSet<string> knownMethodIds,
+        IReadOnlyDictionary<string, string>? projectNameByAssemblyName = null)
+    {
+        var calledMethods = new HashSet<string>(StringComparer.Ordinal);
+        var referencedTypes = new HashSet<string>(StringComparer.Ordinal);
+
+        foreach (var tree in compilation.SyntaxTrees)
+        {
+            if (GeneratedCodeClassifier.IsNuGetContentFilePath(tree.FilePath))
+            {
+                continue;
+            }
+
+            if (!GeneratedCodeClassifier.IsGeneratedSyntaxTree(tree))
+            {
+                continue;
+            }
+
+            // Razor generated trees are already handled separately.
+            if (GeneratedCodeClassifier.IsRazorGeneratedFilePath(tree.FilePath))
+            {
+                continue;
+            }
+
+            var root = tree.GetRoot();
+            SemanticModel? semModel = null;
+            SemanticModel GetModel() => semModel ??= getSemanticModel(tree);
+
+            void RecordMethod(IMethodSymbol? sym)
+            {
+                if (sym is null) return;
+                if (knownMethodIds.Count > 0)
+                {
+                    var id = ResolveKnownMethodId(sym, knownMethodIds, projectNameByAssemblyName);
+                    if (id is not null) calledMethods.Add(id);
+                }
+                if (sym.ContainingType is { } ct)
+                {
+                    var tid = GetTypeId(ct);
+                    if (knownTypeIds.Contains(tid)) referencedTypes.Add(tid);
+                }
+            }
+
+            foreach (var node in root.DescendantNodes())
+            {
+                switch (node)
+                {
+                    case InvocationExpressionSyntax inv when !IsNameofInvocation(inv):
+                        var info = GetModel().GetSymbolInfo(inv);
+                        RecordMethod(info.Symbol as IMethodSymbol
+                            ?? info.CandidateSymbols.OfType<IMethodSymbol>().FirstOrDefault());
+                        break;
+
+                    case ObjectCreationExpressionSyntax creation:
+                        RecordMethod(GetModel().GetSymbolInfo(creation).Symbol as IMethodSymbol);
+                        break;
+
+                    case ImplicitObjectCreationExpressionSyntax implCreation:
+                        RecordMethod(GetModel().GetSymbolInfo(implCreation).Symbol as IMethodSymbol);
+                        break;
+
+                    case SimpleNameSyntax simpleName when !IsDirectInvocationCallee(simpleName):
+                        if (GetModel().GetSymbolInfo(simpleName).Symbol is IMethodSymbol methodGroup)
+                        {
+                            RecordMethod(methodGroup);
+                        }
+                        break;
+                }
+            }
+        }
+
+        return (calledMethods, referencedTypes);
     }
 }

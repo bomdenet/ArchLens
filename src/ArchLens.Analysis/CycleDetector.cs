@@ -12,7 +12,7 @@ public static class CycleDetector
 
     public static IReadOnlyList<CycleInfo> FindCycles(CodeGraph graph, NodeKind scope)
     {
-        var adjacency = graph.BuildAdjacency(scope);
+        var adjacency = BuildCycleAdjacency(graph, scope);
         var index = 0;
         var stack = new Stack<string>();
         var onStack = new HashSet<string>(StringComparer.Ordinal);
@@ -67,7 +67,14 @@ public static class CycleDetector
                     var cyclePath = FindShortestDirectedCyclePath(component, memberSet, adjacency);
                     var sampleEdges = FindRepresentativeCycleEdges(graph, scope, cyclePath);
 
-                    cycles.Add(new CycleInfo(scope, component, internalEdges, cyclePath, sampleEdges));
+                    var normalizedComponent = component
+                        .Select(NormalizeCycleNamespaceDisplay)
+                        .Distinct(StringComparer.Ordinal)
+                        .OrderBy(n => n, StringComparer.Ordinal)
+                        .ToList();
+                    var normalizedPath = cyclePath?.Select(NormalizeCycleNamespaceDisplay).ToList();
+
+                    cycles.Add(new CycleInfo(scope, normalizedComponent, internalEdges, normalizedPath, sampleEdges));
                 }
             }
         }
@@ -85,6 +92,69 @@ public static class CycleDetector
             .ThenBy(c => c.Nodes[0], StringComparer.Ordinal)
             .ToList();
     }
+
+    private static Dictionary<string, HashSet<string>> BuildCycleAdjacency(CodeGraph graph, NodeKind scope)
+    {
+        if (scope != NodeKind.Namespace)
+        {
+            return graph.BuildAdjacency(scope);
+        }
+
+        var adjacency = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        foreach (var type in graph.GetNodes(NodeKind.Type))
+        {
+            if (!string.IsNullOrWhiteSpace(type.Namespace))
+            {
+                adjacency.TryAdd(GetCycleNamespaceBucket(type), new HashSet<string>(StringComparer.Ordinal));
+            }
+        }
+
+        foreach (var edge in graph.Edges)
+        {
+            var from = graph.FindNode(edge.FromId);
+            var to = graph.FindNode(edge.ToId);
+            if (from is null || to is null ||
+                string.IsNullOrWhiteSpace(from.Namespace) ||
+                string.IsNullOrWhiteSpace(to.Namespace))
+            {
+                continue;
+            }
+
+            var fromBucket = GetCycleNamespaceBucket(from);
+            var toBucket = GetCycleNamespaceBucket(to);
+            if (string.Equals(fromBucket, toBucket, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            adjacency.TryAdd(fromBucket, new HashSet<string>(StringComparer.Ordinal));
+            adjacency.TryAdd(toBucket, new HashSet<string>(StringComparer.Ordinal));
+            adjacency[fromBucket].Add(toBucket);
+        }
+
+        return adjacency;
+    }
+
+    private static string GetCycleNamespaceBucket(CodeNode node)
+    {
+        if (!string.Equals(node.Namespace, "(global)", StringComparison.Ordinal))
+        {
+            return node.Namespace!;
+        }
+
+        if (string.Equals(node.Name, "Program", StringComparison.Ordinal) &&
+            EntryPointDetectors.HasMetadataFlag(node, "isEntryPointMain"))
+        {
+            return $"(global)::Program::{node.ProjectName}";
+        }
+
+        return string.IsNullOrWhiteSpace(node.ProjectName)
+            ? "(global)"
+            : $"(global)::{node.ProjectName}";
+    }
+
+    private static string NormalizeCycleNamespaceDisplay(string bucket) =>
+        bucket.StartsWith("(global)::", StringComparison.Ordinal) ? "(global)" : bucket;
 
     private static List<string>? FindShortestDirectedCyclePath(
         List<string> sortedComponent,
@@ -174,7 +244,8 @@ public static class CycleDetector
                         (fromNode.Kind == NodeKind.Type && toNode.Kind == NodeKind.Type && fromNode.ProjectName == fromBucket && toNode.ProjectName == toBucket),
                     NodeKind.Namespace =>
                         fromNode.Kind == NodeKind.Type && toNode.Kind == NodeKind.Type &&
-                        fromNode.Namespace == fromBucket && toNode.Namespace == toBucket,
+                        !string.IsNullOrWhiteSpace(fromNode.Namespace) && !string.IsNullOrWhiteSpace(toNode.Namespace) &&
+                        GetCycleNamespaceBucket(fromNode) == fromBucket && GetCycleNamespaceBucket(toNode) == toBucket,
                     _ =>
                         fromNode.Id == fromBucket && toNode.Id == toBucket
                 };

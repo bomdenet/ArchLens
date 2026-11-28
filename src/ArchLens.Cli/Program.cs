@@ -487,7 +487,12 @@ try
     var presetOption = options.GetValueOrDefault("preset");
     var rootNamespaceOption = options.GetValueOrDefault("root-namespace");
 
-    if (command is "check" or "diff" or "report" or "batch")
+    var batchNeedsRules = command == "batch" && (
+        options.ContainsKey("rules") ||
+        options.ContainsKey("preset") ||
+        BatchNeedsAutoDiscoveredRules(options));
+
+    if (command is "check" or "diff" or "report" || batchNeedsRules)
     {
         var loadedRules = new List<IArchitectureRule>();
         var ruleSources = new List<string>();
@@ -1043,7 +1048,8 @@ try
             if (jsonOutput)
             {
                 var isGodClassSort = sortBy.Trim().ToLowerInvariant() is "god_class" or "godclass";
-                object itemsPayload = isGodClassSort
+                var isApprox = snapshot.Graph.LoadStatus?.Approximate == true;
+                object itemsPayload = isGodClassSort || isApprox
                     ? report.Items.Select(item => new
                     {
                         item.NodeId,
@@ -1059,11 +1065,11 @@ try
                         item.LineCount,
                         item.ConstructorParameterCount,
                         item.Location,
-                        item.CognitiveComplexity,
-                        item.MaxMethodCognitiveComplexity,
+                        cognitiveComplexity = isApprox ? (int?)null : item.CognitiveComplexity,
+                        maxMethodCognitiveComplexity = isApprox ? (int?)null : item.MaxMethodCognitiveComplexity,
                         item.Lcom4,
                         item.CustomMetrics,
-                        godClassScore = ArchitectureAnalyzerService.ComputeGodClassScore(item)
+                        godClassScore = isGodClassSort ? (double?)ArchitectureAnalyzerService.ComputeGodClassScore(item) : null
                     }).ToList()
                     : report.Items;
 
@@ -1166,8 +1172,10 @@ try
 
             var workspaceWarnings = CollectWorkspaceSelectionWarnings(snapshot.Graph);
             var ackRulesFile = options.GetValueOrDefault("rules")?.Trim()
-                ?? YamlRuleSetProvider.DiscoverConfigFile(targetPath)
-                ?? YamlRuleSetProvider.DiscoverConfigFile(snapshot.Graph.RootPath);
+                ?? (options.ContainsKey("preset")
+                    ? null
+                    : (YamlRuleSetProvider.DiscoverConfigFile(targetPath)
+                       ?? YamlRuleSetProvider.DiscoverConfigFile(snapshot.Graph.RootPath)));
             if (!string.IsNullOrWhiteSpace(ackRulesFile) && yamlProvider.CanLoad(ackRulesFile) &&
                 !rules.OfType<NoDeadCodeRule>().Any() &&
                 yamlProvider.LoadDeadCodeAcknowledgements(ackRulesFile).Count > 0)
@@ -1632,6 +1640,14 @@ try
                     }
                 }, outputFile);
             }
+            if (snapshot.Graph.LoadStatus is { Degraded: true } degDi && !includeDegraded)
+            {
+                var degradedNames = degDi.DegradedProjects is { Count: > 0 }
+                    ? $"; degraded: {string.Join(", ", degDi.DegradedProjects)}"
+                    : "";
+                Console.Error.WriteLine($"Error: Degraded Roslyn workspace ({degDi.ProjectsLoaded}/{degDi.ProjectsExpected} projects loaded cleanly{degradedNames}); DI registrations may be incomplete. Fix restore/compile errors or pass --include-degraded to allow partial results.");
+                return 2;
+            }
             if (options.ContainsKey("fail-on-captive"))
             {
                 if (snapshot.Graph.Projects.Count == 0 && !snapshot.Graph.GetNodes(NodeKind.Type).Any())
@@ -1639,11 +1655,6 @@ try
                     Console.Error.WriteLine(snapshot.Graph.ExcludedTestProjectCount > 0
                         ? $"Error: 0 non-test projects were loaded ({snapshot.Graph.ExcludedTestProjectCount} test project(s) excluded). Pass --include-tests to include test projects."
                         : "Error: 0 projects were loaded in this workspace (nothing to check with --fail-on-captive).");
-                    return 2;
-                }
-                if (snapshot.Graph.LoadStatus is { Degraded: true } degDi && !includeDegraded)
-                {
-                    Console.Error.WriteLine($"Error: Workspace load was degraded ({degDi.ProjectsLoaded}/{degDi.ProjectsExpected} projects loaded cleanly). Fix build/restore errors or pass --include-degraded to allow --fail-on-captive on partial results.");
                     return 2;
                 }
                 if (matchedCaptives.Count > 0)
@@ -1775,9 +1786,7 @@ try
             var scopeWarning = BaselineStore.GetScopeMismatchWarning(baseline, snapshot);
             var diffRules = CombineAndValidateCliRules(preloadedRules!, plugins.Rules);
             var extraDetectors = plugins.EntryPointDetectors.Count > 0 ? plugins.EntryPointDetectors : null;
-            var isBuiltInDefaultRules = string.Equals(preloadedRulesSource, "built-in", StringComparison.OrdinalIgnoreCase) ||
-                                        (preloadedRulesSource?.StartsWith("built-in (", StringComparison.OrdinalIgnoreCase) ?? false);
-            var usesDefaultCycleDiff = isBuiltInDefaultRules || !diffRules.OfType<NoCyclesRule>().Any();
+            var usesDefaultCycleDiff = !diffRules.OfType<NoCyclesRule>().Any();
             var diff = analyzer.DiffSnapshots(
                 baseline, snapshot with { RuleConfigurationFingerprint = ruleConfigurationFingerprint },
                 diffRules, plugins.MetricCalculators, extraDetectors,
@@ -1788,7 +1797,7 @@ try
             if (sarifOutput)
             {
                 var sarifViolations = new List<RuleViolation>(diff.NewViolations);
-                if (!diffRules.OfType<NoCyclesRule>().Any())
+                if (usesDefaultCycleDiff)
                 {
                     foreach (var c in diff.AddedCycles)
                     {
@@ -1943,9 +1952,9 @@ try
             }
             var hasNewErrors = diff.NewViolations.Any(v => v.Severity == RuleSeverity.Error) ||
                                (usesDefaultCycleDiff && diff.AddedCycles.Count > 0);
-            var hasNewWarnings = diff.NewViolations.Any(v => v.Severity == RuleSeverity.Warning);
+            var hasNewWarningsOrErrors = hasNewErrors || diff.NewViolations.Any(v => v.Severity == RuleSeverity.Warning);
             return (options.ContainsKey("fail-on-new-errors") && hasNewErrors) ||
-                   (options.ContainsKey("fail-on-new-warnings") && hasNewWarnings) ? 1 : 0;
+                   (options.ContainsKey("fail-on-new-warnings") && hasNewWarningsOrErrors) ? 1 : 0;
         }
 
         case "query":
@@ -2034,8 +2043,10 @@ try
             var reportAck = new List<DeadCodeAcknowledgement>();
             var reportExcl = new List<string>();
             var reportRulesFile = options.GetValueOrDefault("rules")?.Trim()
-                ?? YamlRuleSetProvider.DiscoverConfigFile(targetPath)
-                ?? YamlRuleSetProvider.DiscoverConfigFile(snapshot.Graph.RootPath);
+                ?? (options.ContainsKey("preset")
+                    ? null
+                    : (YamlRuleSetProvider.DiscoverConfigFile(targetPath)
+                       ?? YamlRuleSetProvider.DiscoverConfigFile(snapshot.Graph.RootPath)));
             if (!string.IsNullOrWhiteSpace(reportRulesFile) && yamlProvider.CanLoad(reportRulesFile))
             {
                 reportAck.AddRange(yamlProvider.LoadDeadCodeAcknowledgements(reportRulesFile));
@@ -2128,11 +2139,35 @@ try
 
             if (jsonOutput)
             {
-                object payload = snapshot.Graph.LoadStatus is { } inspLs && (inspLs.Degraded || inspLs.Approximate)
+                var inspLs = snapshot.Graph.LoadStatus;
+                var isApproxInsp = inspLs?.Approximate == true;
+                object? metricsPayload = report.Metrics is not null && isApproxInsp
+                    ? new
+                    {
+                        report.Metrics.NodeId,
+                        report.Metrics.Name,
+                        report.Metrics.Kind,
+                        report.Metrics.AfferentCoupling,
+                        report.Metrics.EfferentCoupling,
+                        report.Metrics.Instability,
+                        report.Metrics.Abstractness,
+                        report.Metrics.DistanceFromMainSequence,
+                        report.Metrics.CyclomaticComplexity,
+                        report.Metrics.MaxMethodComplexity,
+                        report.Metrics.LineCount,
+                        report.Metrics.ConstructorParameterCount,
+                        report.Metrics.Location,
+                        cognitiveComplexity = (int?)null,
+                        maxMethodCognitiveComplexity = (int?)null,
+                        report.Metrics.Lcom4,
+                        report.Metrics.CustomMetrics
+                    }
+                    : report.Metrics;
+                object payload = inspLs is not null && (inspLs.Degraded || inspLs.Approximate)
                     ? new
                     {
                         report.Node,
-                        report.Metrics,
+                        metrics = metricsPayload,
                         report.OutgoingDependencies,
                         report.IncomingDependents,
                         loadStatus = inspLs
@@ -2273,7 +2308,11 @@ try
             var subCommands = SplitBatchCommands(rawCommands);
 
             var batchResults = new Dictionary<string, object?>(StringComparer.Ordinal);
-            var defaultRules = plugins.Rules.Count > 0 ? [.. preloadedRules!, .. plugins.Rules] : preloadedRules!;
+            IReadOnlyList<IArchitectureRule> basePreloaded = preloadedRules ?? [
+                new NoCyclesRule("BUILTIN-001", "No project cycles", "Projects must form a DAG.", RuleSeverity.Error, NodeKind.Project),
+                new NoCyclesRule("BUILTIN-002", "No namespace cycles", "Namespaces must form a DAG.", RuleSeverity.Warning, NodeKind.Namespace)
+            ];
+            var defaultRules = plugins.Rules.Count > 0 ? [.. basePreloaded, .. plugins.Rules] : basePreloaded;
             var extraDetectors = plugins.EntryPointDetectors.Count > 0 ? plugins.EntryPointDetectors : null;
             var batchExitCode = 0;
 
@@ -2320,14 +2359,26 @@ try
                                 };
                             }
                             batchResults[resultKey] = subOpts.ContainsKey("summary-only")
-                                ? new { ov.SnapshotId, ov.ProjectCount, ov.NamespaceCount, ov.TypeCount, ov.DependencyEdgeCount, ov.ProjectCycleCount, ov.NamespaceCycleCount, ov.LoadStatus }
+                                ? new
+                                {
+                                    ov.SnapshotId,
+                                    ov.ProjectCount,
+                                    ov.NamespaceCount,
+                                    ov.TypeCount,
+                                    ov.DependencyEdgeCount,
+                                    ov.ProjectCycleCount,
+                                    ov.NamespaceCycleCount,
+                                    ov.NamespaceCycleCountRaw,
+                                    ov.SuppressedNamespaceCycles,
+                                    ov.LoadStatus
+                                }
                                 : ov;
                             break;
                         }
                         case "hotspots":
                         {
                             var sb = subOpts.GetValueOrDefault("by", "complexity").Trim();
-                            var tn = subOpts.TryGetValue("top", out var topRaw) ? int.Parse(topRaw, CultureInfo.InvariantCulture) : 10;
+                            var tn = subOpts.TryGetValue("top", out var topRaw) ? int.Parse(topRaw, CultureInfo.InvariantCulture) : 15;
                             var sc = subOpts.GetValueOrDefault("scope", "type").Trim().ToLowerInvariant() switch
                             {
                                 "namespace" => NodeKind.Namespace,
@@ -2335,7 +2386,45 @@ try
                                 _ => NodeKind.Type
                             };
                             var flt = subOpts.GetValueOrDefault("filter");
-                            batchResults[resultKey] = analyzer.GetHotspots(snapshot.Graph, sb, flt, sc, tn, plugins.MetricCalculators);
+                            var hsReport = analyzer.GetHotspots(snapshot.Graph, sb, flt, sc, tn, plugins.MetricCalculators);
+                            var isGodClassSort = sb.ToLowerInvariant() is "god_class" or "godclass";
+                            var isApprox = snapshot.Graph.LoadStatus?.Approximate == true;
+                            if (isGodClassSort || isApprox)
+                            {
+                                batchResults[resultKey] = new
+                                {
+                                    hsReport.Scope,
+                                    hsReport.SortBy,
+                                    hsReport.TotalEvaluated,
+                                    matchedCount = hsReport.MatchedCount,
+                                    note = hsReport.Note,
+                                    items = hsReport.Items.Select(item => new
+                                    {
+                                        item.NodeId,
+                                        item.Name,
+                                        item.Kind,
+                                        item.AfferentCoupling,
+                                        item.EfferentCoupling,
+                                        item.Instability,
+                                        item.Abstractness,
+                                        item.DistanceFromMainSequence,
+                                        item.CyclomaticComplexity,
+                                        item.MaxMethodComplexity,
+                                        item.LineCount,
+                                        item.ConstructorParameterCount,
+                                        item.Location,
+                                        cognitiveComplexity = isApprox ? (int?)null : item.CognitiveComplexity,
+                                        maxMethodCognitiveComplexity = isApprox ? (int?)null : item.MaxMethodCognitiveComplexity,
+                                        item.Lcom4,
+                                        item.CustomMetrics,
+                                        godClassScore = isGodClassSort ? (double?)ArchitectureAnalyzerService.ComputeGodClassScore(item) : null
+                                    }).ToList()
+                                };
+                            }
+                            else
+                            {
+                                batchResults[resultKey] = hsReport;
+                            }
                             break;
                         }
                         case "check":
@@ -2343,6 +2432,7 @@ try
                             var subPreset = subOpts.GetValueOrDefault("preset");
                             var subRulesPath = subOpts.GetValueOrDefault("rules");
                             var explicitSubRootNs = subOpts.GetValueOrDefault("root-namespace");
+                            var isStandaloneSubPreset = !string.IsNullOrWhiteSpace(subPreset) && string.IsNullOrWhiteSpace(subRulesPath);
                             string? subYamlRootNs = null;
                             IReadOnlyList<IArchitectureRule> subRules = defaultRules;
                             if (!string.IsNullOrWhiteSpace(subPreset) || !string.IsNullOrWhiteSpace(subRulesPath))
@@ -2384,7 +2474,7 @@ try
                                         var canonicalP = ArchitecturePresets.TryResolvePresetId(pName, out var rp) ? rp : pName;
                                         if (seenSubPresets.Add(canonicalP))
                                         {
-                                            custom = ArchitecturePresets.MergeRulesById(custom, ArchitecturePresets.CreateRules(pName, explicitSubRootNs ?? effectiveRootNamespace));
+                                            custom = ArchitecturePresets.MergeRulesById(custom, ArchitecturePresets.CreateRules(pName, explicitSubRootNs ?? rootNamespaceOption));
                                         }
                                     }
                                 }
@@ -2393,9 +2483,11 @@ try
                             }
                             else
                             {
-                                subRules = CombineAndValidateCliRules(preloadedRules!, plugins.Rules);
+                                subRules = CombineAndValidateCliRules(basePreloaded, plugins.Rules);
                             }
-                            var subRootNs = explicitSubRootNs ?? rootNamespaceOption ?? subYamlRootNs ?? effectiveRootNamespace;
+                            var subRootNs = isStandaloneSubPreset
+                                ? (explicitSubRootNs ?? rootNamespaceOption)
+                                : (explicitSubRootNs ?? rootNamespaceOption ?? subYamlRootNs ?? effectiveRootNamespace);
                             var subIncludeDegraded = includeDegraded || subOpts.ContainsKey("include-degraded");
                             var subIncludeAnalyzers = topLevelIncludeAnalyzers || subOpts.ContainsKey("include-analyzers");
                             var checkRes = analyzer.CheckRules(snapshot.Graph, subRules, int.MaxValue, subIncludeAnalyzers, plugins.MetricCalculators, extraDetectors, !subIncludeDegraded, subRootNs);
@@ -2672,12 +2764,57 @@ catch (Exception ex)
 {
     var friendlyMsg = FormatFriendlyCliErrorMessage(ex);
     WriteFailureSarifIfRequested(sarifOutput, command, outputFile, friendlyMsg);
-    if (jsonOutput && !sarifOutput && IsSdkNotFoundException(ex))
+    if (jsonOutput && !sarifOutput)
     {
-        WriteOutput(JsonSerializer.Serialize(new { error = "sdk_not_found", message = friendlyMsg }, jsonOpts), outputFile);
+        var errorCode = IsSdkNotFoundException(ex)
+            ? "sdk_not_found"
+            : ex switch
+            {
+                FileNotFoundException or DirectoryNotFoundException => "path_not_found",
+                ArgumentException => "invalid_argument",
+                InvalidDataException => "invalid_data",
+                NotSupportedException => "unsupported",
+                InvalidOperationException => "invalid_operation",
+                _ => "error"
+            };
+        WriteOutput(JsonSerializer.Serialize(new { error = errorCode, message = friendlyMsg }, jsonOpts), outputFile);
     }
     WriteFriendlyCliError(ex);
     return 2;
+}
+
+static bool BatchNeedsAutoDiscoveredRules(Dictionary<string, string> options)
+{
+    try
+    {
+        var raw = options.TryGetValue("commands", out var cmdStr)
+            ? cmdStr
+            : (options.TryGetValue("file", out var filePath) && File.Exists(Path.GetFullPath(filePath))
+                ? File.ReadAllText(Path.GetFullPath(filePath))
+                : null);
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+
+        foreach (var sub in SplitBatchCommands(raw))
+        {
+            var parts = SplitBatchArgs(sub);
+            if (parts.Length == 0) continue;
+            if (!parts[0].Equals("check", StringComparison.OrdinalIgnoreCase)) continue;
+            var hasSubPresetOrRules = parts.Skip(1).Any(p =>
+                p.Equals("--preset", StringComparison.OrdinalIgnoreCase) ||
+                p.StartsWith("--preset=", StringComparison.OrdinalIgnoreCase) ||
+                p.Equals("--rules", StringComparison.OrdinalIgnoreCase) ||
+                p.StartsWith("--rules=", StringComparison.OrdinalIgnoreCase));
+            if (!hasSubPresetOrRules)
+            {
+                return true;
+            }
+        }
+    }
+    catch
+    {
+        // Let batch validation report malformed input cleanly later
+    }
+    return false;
 }
 
 static void ValidateCliOptions(string command, Dictionary<string, string> options)

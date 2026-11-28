@@ -1172,7 +1172,11 @@ internal static class DiRegistrationExtractor
         {
             "AddHostedService" => "Microsoft.Extensions.Hosting.IHostedService",
             "AddExceptionHandler" => "Microsoft.AspNetCore.Diagnostics.IExceptionHandler",
-            _ => SymbolDependencyExtractor.GetConstructedTypeId(serviceType)
+            _ => serviceType.IsGenericType && !serviceType.IsUnboundGenericType &&
+                 serviceType.Locations.Any(l => l.IsInSource) &&
+                 serviceType.TypeArguments.Any(ta => ta is ITypeParameterSymbol)
+                ? SymbolDependencyExtractor.GetTypeId(serviceType)
+                : SymbolDependencyExtractor.GetConstructedTypeId(serviceType)
         };
 
         var serviceKey = TryExtractServiceKey(invocation, methodName, typeArgs.Count > 0, semanticModel);

@@ -47,6 +47,11 @@ internal static class GeneratedCodeClassifier
             return true;
         }
 
+        if (IsNuGetContentFilePath(filePath))
+        {
+            return true;
+        }
+
         // Virtual source-generator paths emitted by Roslyn (e.g. System.Text.Json.SourceGeneration/.../Foo.g.cs),
         // avoiding false matches on hand-written source-generator projects rooted on disk.
         var isRootedOnDisk = Path.IsPathRooted(filePath);
@@ -59,6 +64,18 @@ internal static class GeneratedCodeClassifier
         }
 
         return false;
+    }
+
+    public static bool IsNuGetContentFilePath(string? filePath)
+    {
+        if (string.IsNullOrWhiteSpace(filePath))
+        {
+            return false;
+        }
+
+        var normalized = filePath.Replace('\\', '/');
+        return normalized.Contains("/.nuget/packages/", StringComparison.OrdinalIgnoreCase) ||
+               normalized.Contains("/contentfiles/", StringComparison.OrdinalIgnoreCase);
     }
 
     public static bool IsRazorGeneratedFilePath(string? filePath)

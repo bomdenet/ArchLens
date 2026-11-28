@@ -285,6 +285,13 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
             var compiledDirty = await CompileAndCollectSymbolsAsync(
                 selectedDirty, options, diagnostics, knownTypeIds, knownMethodIds, cancellationToken);
 
+            if (HasCollisionSetChanged(preservedNodes, compiledDirty))
+            {
+                return await ExtractAsync(targetPath, options, cancellationToken);
+            }
+
+            StripDirtyCrossProjectMetadata(preservedNodes, dirtyProjectNames, preservedNodeIds);
+
             var preservedDi = previousSnapshot.Graph.DiRegistrations
                 .Where(r => r.ProjectName is not null
                     ? unaffectedProjectSet.Contains(r.ProjectName)
@@ -922,9 +929,11 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
             ExtractionDiagnostic? workspaceFailure = compilerFailure;
             if (workspaceFailure is null && matchingMsBuildDiags.Count > 0)
             {
+                var compiledCleanly = compiledNames.Contains(sel.NormalizedName);
                 foreach (var msbDiag in matchingMsBuildDiags)
                 {
-                    if (IsNonFatalNuGetWarningDiagnostic(msbDiag.Message, assetsState))
+                    if (IsNonFatalNuGetWarningDiagnostic(msbDiag.Message, assetsState) ||
+                        (compiledCleanly && IsUnselectedTfmCompileTargetDiagnostic(msbDiag.Message)))
                     {
                         nonFatalWorkspaceDiagnostics.Add(msbDiag);
                         continue;
@@ -963,13 +972,22 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
             }
         }
 
+        var selectedCsprojFileNames = selectedProjects
+            .Select(s => string.IsNullOrWhiteSpace(s.Project.FilePath) ? null : Path.GetFileName(s.Project.FilePath))
+            .Where(n => !string.IsNullOrWhiteSpace(n))
+            .Select(n => n!)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
         // Also catch general MSBuild workspace failures that did not match a specific loaded project name,
-        // excluding unsupported non-C# companion projects (e.g. docker-compose.dcproj, .sqlproj, .esproj).
+        // excluding unsupported non-C# companion projects (e.g. docker-compose.dcproj, .sqlproj, .esproj)
+        // and diagnostics targeting excluded (e.g. test) .csproj files.
         var hasUnattributedFailure = degradedSet.Count == 0 && diagnostics.Any(d =>
             d.Source == "MSBuildWorkspace" &&
             d.Severity >= ExtractionDiagnosticSeverity.Warning &&
             !nonFatalWorkspaceDiagnostics.Contains(d) &&
-            !IsUnsupportedNonLanguageProjectDiagnostic(d.Message));
+            !IsUnsupportedNonLanguageProjectDiagnostic(d.Message) &&
+            !IsUnselectedTfmCompileTargetDiagnostic(d.Message) &&
+            !ReferencesExcludedCsproj(d.Message, selectedCsprojFileNames));
 
         var expected = selectedProjects.Count + missingCount;
         var degradedCount = degradedSet.Count;
@@ -1290,9 +1308,10 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
             {
                 continue;
             }
-            var resolved = Path.IsPathRooted(projAttr)
-                ? projAttr
-                : Path.GetFullPath(Path.Combine(fileDir, projAttr));
+            var normProjAttr = projAttr.Replace('\\', Path.DirectorySeparatorChar);
+            var resolved = Path.IsPathRooted(normProjAttr)
+                ? normProjAttr
+                : Path.GetFullPath(Path.Combine(fileDir, normProjAttr));
             if (!File.Exists(resolved))
             {
                 errorMessage = $"MSB4019: The imported project \"{resolved}\" was not found. Confirm that the expression in the Import declaration is correct, and that the file exists on disk. [{owningCsprojPath}]";
@@ -1305,6 +1324,27 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
         }
 
         return false;
+    }
+
+    private static bool IsUnselectedTfmCompileTargetDiagnostic(string message) =>
+        message.Contains("does not contain 'Compile' target", StringComparison.OrdinalIgnoreCase) ||
+        message.Contains("does not contain \"Compile\" target", StringComparison.OrdinalIgnoreCase);
+
+    private static bool ReferencesExcludedCsproj(string message, HashSet<string> selectedCsprojFileNames)
+    {
+        var matches = System.Text.RegularExpressions.Regex.Matches(message, @"[^/\\""'\s]+\.csproj\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        if (matches.Count == 0)
+        {
+            return false;
+        }
+        foreach (System.Text.RegularExpressions.Match m in matches)
+        {
+            if (selectedCsprojFileNames.Contains(m.Value))
+            {
+                return false;
+            }
+        }
+        return true;
     }
 
     private enum RestoreAssetsState { Unknown, Healthy, HealthyWithWarningsOnly, Missing, Failed }
@@ -1349,10 +1389,8 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
     {
         try
         {
-            var projDir = Path.GetDirectoryName(Path.GetFullPath(projectFilePath));
-            if (string.IsNullOrWhiteSpace(projDir)) return RestoreAssetsState.Unknown;
-            var assetsPath = Path.Combine(projDir, "obj", "project.assets.json");
-            if (!File.Exists(assetsPath))
+            var assetsPath = ResolveProjectAssetsPath(projectFilePath);
+            if (assetsPath is null || !File.Exists(assetsPath))
             {
                 return RestoreAssetsState.Missing;
             }
@@ -1374,6 +1412,84 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
         {
             return RestoreAssetsState.Unknown;
         }
+    }
+
+    private static string? ResolveProjectAssetsPath(string projectFilePath)
+    {
+        var fullProjPath = Path.GetFullPath(projectFilePath);
+        var projDir = Path.GetDirectoryName(fullProjPath);
+        if (string.IsNullOrWhiteSpace(projDir)) return null;
+
+        var standard = Path.Combine(projDir, "obj", "project.assets.json");
+        if (File.Exists(standard))
+        {
+            return standard;
+        }
+
+        var projName = Path.GetFileNameWithoutExtension(fullProjPath);
+
+        // Check custom BaseIntermediateOutputPath / ArtifactsPath / UseArtifactsOutput in .csproj and ancestor Directory.Build.props
+        var propsToCheck = new List<string> { fullProjPath };
+        propsToCheck.AddRange(CsprojMetadataReader.FindAncestorDirectoryBuildProps(projDir));
+        foreach (var propsFile in propsToCheck)
+        {
+            try
+            {
+                var doc = System.Xml.Linq.XDocument.Load(propsFile);
+                var propsDir = Path.GetDirectoryName(propsFile) ?? projDir;
+
+                foreach (var el in doc.Descendants())
+                {
+                    var local = el.Name.LocalName;
+                    var val = el.Value?.Trim();
+                    if (string.IsNullOrWhiteSpace(val)) continue;
+
+                    if (local.Equals("BaseIntermediateOutputPath", StringComparison.OrdinalIgnoreCase) &&
+                        !val.Contains('$', StringComparison.Ordinal))
+                    {
+                        var rel = val.Replace('\\', Path.DirectorySeparatorChar);
+                        var baseInterm = Path.IsPathRooted(rel) ? rel : Path.GetFullPath(Path.Combine(propsDir, rel));
+                        var candidate = Path.Combine(baseInterm, "project.assets.json");
+                        if (File.Exists(candidate)) return candidate;
+                    }
+                    else if (local.Equals("ArtifactsPath", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var expanded = val.Replace("$(MSBuildThisFileDirectory)", propsDir + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
+                                          .Replace('\\', Path.DirectorySeparatorChar);
+                        if (!expanded.Contains('$', StringComparison.Ordinal))
+                        {
+                            var artRoot = Path.IsPathRooted(expanded) ? expanded : Path.GetFullPath(Path.Combine(propsDir, expanded));
+                            var candidate = Path.Combine(artRoot, "obj", projName, "project.assets.json");
+                            if (File.Exists(candidate)) return candidate;
+                        }
+                    }
+                    else if (local.Equals("UseArtifactsOutput", StringComparison.OrdinalIgnoreCase) &&
+                             val.Equals("true", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var candidate = Path.Combine(propsDir, "artifacts", "obj", projName, "project.assets.json");
+                        if (File.Exists(candidate)) return candidate;
+                    }
+                }
+            }
+            catch
+            {
+                // Ignore unreadable XML
+            }
+        }
+
+        // Also walk ancestor directories up to 8 levels for standard .NET 8+ artifacts/obj/<ProjectName>/project.assets.json
+        var cur = projDir;
+        for (var depth = 0; depth < 8 && !string.IsNullOrEmpty(cur); depth++)
+        {
+            var candidate = Path.Combine(cur, "artifacts", "obj", projName, "project.assets.json");
+            if (File.Exists(candidate))
+            {
+                return candidate;
+            }
+            cur = Path.GetDirectoryName(cur);
+        }
+
+        return null;
     }
 
     private static DegradedProjectInfo ParseDegradedProjectInfo(string projectName, string message, string? projectFilePath = null)
@@ -1579,6 +1695,8 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
         var razorAddedCountByProject = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         var assemblyAttrReferencedTypes = new HashSet<string>(StringComparer.Ordinal);
         var assemblyAttrReferencedTypesByProject = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        var assemblyAttrProjectsByTarget = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        var minimalApiProjectsByTarget = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
         var allDiWiringServicesByRegistrar = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
 
         foreach (var (selected, compilation, _, _) in compiledProjects)
@@ -1589,6 +1707,15 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
             if (projAttrSet.Count > 0)
             {
                 assemblyAttrReferencedTypesByProject[selected.NormalizedName] = projAttrSet;
+                foreach (var target in projAttrSet)
+                {
+                    if (!assemblyAttrProjectsByTarget.TryGetValue(target, out var projs))
+                    {
+                        projs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        assemblyAttrProjectsByTarget[target] = projs;
+                    }
+                    projs.Add(selected.NormalizedName);
+                }
             }
         }
 
@@ -1611,6 +1738,15 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
                 compilation, selected.NormalizedName, rootDir, GetSemanticModel, options.IncludeGeneratedCode);
             diRegistrations.AddRange(projDiRegs);
             allMinimalApiHandlers.UnionWith(minimalApiHandlers);
+            foreach (var h in minimalApiHandlers)
+            {
+                if (!minimalApiProjectsByTarget.TryGetValue(h, out var projs))
+                {
+                    projs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    minimalApiProjectsByTarget[h] = projs;
+                }
+                projs.Add(selected.NormalizedName);
+            }
             foreach (var (regId, svcSet) in wiringByRegistrar)
             {
                 if (!allDiWiringServicesByRegistrar.TryGetValue(regId, out var combined))
@@ -1812,29 +1948,9 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
                 ? m
                 : new CsprojMetadata(null, [], [], []);
 
-            var projectRefNames = project.ProjectReferences
-                .Select(r => project.Solution.GetProject(r.ProjectId))
-                .Where(p => p is not null)
-                .Select(p =>
-                {
-                    if (compiledNameByProjectId.TryGetValue(p!.Id, out var mappedById))
-                    {
-                        return mappedById;
-                    }
-                    if (!string.IsNullOrWhiteSpace(p.FilePath) &&
-                        compiledNameByFullPath.TryGetValue(Path.GetFullPath(p.FilePath), out var mappedByPath))
-                    {
-                        return mappedByPath;
-                    }
-                    var refMeta = p.FilePath is not null && projectMetaByPath.TryGetValue(p.FilePath, out var rm) ? rm : null;
-                    var refTfm = CsprojMetadataReader.DetectProjectTargetFramework(p, refMeta);
-                    return CsprojMetadataReader.NormalizeProjectName(p.Name, refTfm);
-                })
-                .Distinct(StringComparer.Ordinal)
-                .ToList();
-
-            // Also merge raw <ProjectReference> entries from the .csproj XML so circular project references
-            // dropped by Roslyn's MSBuildWorkspace still appear in the project graph and fail NoCyclesRule.
+            // Collect direct <ProjectReference> declarations from the .csproj XML first so we can keep
+            // circular references dropped by MSBuild AND exclude transitive references injected by MSBuild restore.
+            var directXmlRefNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var projDirForRefs = project.FilePath is not null ? Path.GetDirectoryName(project.FilePath) : null;
             foreach (var relRef in meta.ProjectReferences)
             {
@@ -1860,10 +1976,60 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
                     }
                 }
                 if (!string.IsNullOrWhiteSpace(canonicalRef) &&
-                    !string.Equals(canonicalRef, projectName, StringComparison.OrdinalIgnoreCase) &&
-                    !projectRefNames.Contains(canonicalRef, StringComparer.OrdinalIgnoreCase))
+                    !string.Equals(canonicalRef, projectName, StringComparison.OrdinalIgnoreCase))
                 {
-                    projectRefNames.Add(canonicalRef);
+                    directXmlRefNames.Add(canonicalRef);
+                }
+            }
+
+            string ResolveProjectRefName(Project p)
+            {
+                if (compiledNameByProjectId.TryGetValue(p.Id, out var mappedById))
+                {
+                    return mappedById;
+                }
+                if (!string.IsNullOrWhiteSpace(p.FilePath) &&
+                    compiledNameByFullPath.TryGetValue(Path.GetFullPath(p.FilePath), out var mappedByPath))
+                {
+                    return mappedByPath;
+                }
+                var refMeta = p.FilePath is not null && projectMetaByPath.TryGetValue(p.FilePath, out var rm) ? rm : null;
+                var refTfm = CsprojMetadataReader.DetectProjectTargetFramework(p, refMeta);
+                return CsprojMetadataReader.NormalizeProjectName(p.Name, refTfm);
+            }
+
+            var msbuildReferencedProjects = project.ProjectReferences
+                .Select(r => project.Solution.GetProject(r.ProjectId))
+                .Where(p => p is not null)
+                .ToList();
+
+            var transitiveByPeers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (project.FilePath is not null && projectMetaByPath.ContainsKey(project.FilePath))
+            {
+                foreach (var peer in msbuildReferencedProjects)
+                {
+                    foreach (var peerRef in peer!.ProjectReferences)
+                    {
+                        var peerTarget = peer.Solution.GetProject(peerRef.ProjectId);
+                        if (peerTarget is not null)
+                        {
+                            transitiveByPeers.Add(ResolveProjectRefName(peerTarget));
+                        }
+                    }
+                }
+            }
+
+            var projectRefNames = msbuildReferencedProjects
+                .Select(p => ResolveProjectRefName(p!))
+                .Where(refName => directXmlRefNames.Contains(refName) || !transitiveByPeers.Contains(refName))
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
+
+            foreach (var xmlRef in directXmlRefNames)
+            {
+                if (!projectRefNames.Contains(xmlRef, StringComparer.OrdinalIgnoreCase))
+                {
+                    projectRefNames.Add(xmlRef);
                 }
             }
 
@@ -1942,18 +2108,128 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
             }
         }
 
-        // Tag types referenced by [assembly: ...] attributes so dead-code analysis treats them as compile-time live
-        if (assemblyAttrReferencedTypes.Count > 0)
+        // Scan source-generated trees for calls/instantiations targeting user methods and types
+        // so dead-code analysis keeps user hooks invoked by source generators (Zomp, Vogen, etc.) alive.
+        var generatedCalledMethodProjects = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        var generatedCalledTypeProjects = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        if (!options.IncludeGeneratedCode)
         {
+            for (var idx = 0; idx < compiledProjects.Count; idx++)
+            {
+                var (selected, compilation, _, _) = compiledProjects[idx];
+                var (genMethods, genTypes) = SymbolDependencyExtractor.CollectUserTargetsCalledFromGeneratedTrees(
+                    compilation, semanticModelsByProject[idx], knownTypeIds, knownMethodIds, projectNameByAssemblyName);
+                foreach (var mid in genMethods)
+                {
+                    if (!generatedCalledMethodProjects.TryGetValue(mid, out var projs))
+                    {
+                        projs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        generatedCalledMethodProjects[mid] = projs;
+                    }
+                    projs.Add(selected.NormalizedName);
+                }
+                foreach (var tid in genTypes)
+                {
+                    if (!generatedCalledTypeProjects.TryGetValue(tid, out var projs))
+                    {
+                        projs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        generatedCalledTypeProjects[tid] = projs;
+                    }
+                    projs.Add(selected.NormalizedName);
+                }
+            }
+        }
+
+        // Apply cross-project provenance metadata across all nodes (including preserved nodes during incremental runs)
+        if (assemblyAttrProjectsByTarget.Count > 0 ||
+            minimalApiProjectsByTarget.Count > 0 ||
+            calledFromMemberBodyByTarget.Count > 0 ||
+            generatedCalledMethodProjects.Count > 0 ||
+            generatedCalledTypeProjects.Count > 0)
+        {
+            static void MergeProvenance(Dictionary<string, string> meta, string flagKey, string byKey, IEnumerable<string> sources)
+            {
+                var merged = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                if (meta.TryGetValue(byKey, out var existing) && !string.IsNullOrWhiteSpace(existing))
+                {
+                    foreach (var part in existing.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                    {
+                        merged.Add(part);
+                    }
+                }
+                foreach (var s in sources) merged.Add(s);
+                if (merged.Count > 0)
+                {
+                    meta[flagKey] = "true";
+                    meta[byKey] = string.Join(";", merged.OrderBy(x => x, StringComparer.OrdinalIgnoreCase));
+                }
+            }
+
             for (var i = 0; i < nodes.Count; i++)
             {
-                if (nodes[i].Kind == NodeKind.Type && assemblyAttrReferencedTypes.Contains(nodes[i].Id))
+                var existing = nodes[i];
+                Dictionary<string, string>? mergedMeta = null;
+                Dictionary<string, string> EnsureMeta() => mergedMeta ??= existing.Metadata is not null
+                    ? new Dictionary<string, string>(existing.Metadata, StringComparer.Ordinal)
+                    : new Dictionary<string, string>(StringComparer.Ordinal);
+
+                var rawId = existing.Id.Contains("::", StringComparison.Ordinal)
+                    ? existing.Id[(existing.Id.IndexOf("::", StringComparison.Ordinal) + 2)..]
+                    : existing.Id;
+
+                if (existing.Kind == NodeKind.Type)
                 {
-                    var existing = nodes[i];
-                    var mergedMeta = existing.Metadata is not null
-                        ? new Dictionary<string, string>(existing.Metadata, StringComparer.Ordinal)
-                        : new Dictionary<string, string>(StringComparer.Ordinal);
-                    mergedMeta["referencedByAssemblyAttribute"] = "true";
+                    if (assemblyAttrProjectsByTarget.TryGetValue(existing.Id, out var asmProjs) ||
+                        assemblyAttrProjectsByTarget.TryGetValue(rawId, out asmProjs))
+                    {
+                        MergeProvenance(EnsureMeta(), "referencedByAssemblyAttribute", "referencedByAssemblyAttributeBy", asmProjs);
+                    }
+                    if (minimalApiProjectsByTarget.TryGetValue(existing.Id, out var minProjs) ||
+                        minimalApiProjectsByTarget.TryGetValue(rawId, out minProjs))
+                    {
+                        MergeProvenance(EnsureMeta(), "isMinimalApiHandler", "isMinimalApiHandlerBy", minProjs);
+                    }
+                    if (generatedCalledTypeProjects.TryGetValue(existing.Id, out var genProjs) ||
+                        generatedCalledTypeProjects.TryGetValue(rawId, out genProjs))
+                    {
+                        MergeProvenance(EnsureMeta(), "calledByGeneratedCode", "calledByGeneratedCodeBy", genProjs);
+                    }
+                }
+                else if (existing.Kind == NodeKind.Method)
+                {
+                    if (minimalApiProjectsByTarget.TryGetValue(existing.Id, out var minProjs) ||
+                        minimalApiProjectsByTarget.TryGetValue(rawId, out minProjs))
+                    {
+                        MergeProvenance(EnsureMeta(), "isMinimalApiHandler", "isMinimalApiHandlerBy", minProjs);
+                    }
+                    if (generatedCalledMethodProjects.TryGetValue(existing.Id, out var genProjs) ||
+                        generatedCalledMethodProjects.TryGetValue(rawId, out genProjs))
+                    {
+                        MergeProvenance(EnsureMeta(), "calledByGeneratedCode", "calledByGeneratedCodeBy", genProjs);
+                    }
+                    if (calledFromMemberBodyByTarget.TryGetValue(existing.Id, out var bodyCallers) ||
+                        calledFromMemberBodyByTarget.TryGetValue(rawId, out bodyCallers))
+                    {
+                        var meta = EnsureMeta();
+                        var combined = new HashSet<string>(StringComparer.Ordinal);
+                        if (meta.TryGetValue("calledFromMemberBodyBy", out var prev) && !string.IsNullOrWhiteSpace(prev))
+                        {
+                            foreach (var p in prev.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                            {
+                                combined.Add(p);
+                            }
+                        }
+                        combined.UnionWith(bodyCallers);
+                        meta["calledFromMemberBodyBy"] = string.Join(";", combined);
+                        if (existing.ContainingTypeId is not null && combined.Contains(existing.ContainingTypeId))
+                        {
+                            meta["calledFromMemberBody"] = "true";
+                        }
+                    }
+                }
+
+                if (mergedMeta is not null)
+                {
                     nodes[i] = existing with { Metadata = mergedMeta };
                 }
             }
@@ -2172,6 +2448,88 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
         if (options.IncludeMethods)
         {
             RazorMetadataScanner.ResolveMethodReferences(allRazorComponents, nodes, edgeAggregator, knownTypeIds);
+
+            // Wire unqualified @code method calls to methods inherited from @inherits base classes
+            // (e.g. CallRequestRefresh() in MainLayout.razor inheriting BlazorLayoutComponent).
+            if (allRazorComponents.Count > 0)
+            {
+                var inheritsByType = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+                foreach (var key in edgeAggregator.Keys)
+                {
+                    if (key.Kind != DependencyKind.Inherits) continue;
+                    if (!inheritsByType.TryGetValue(key.From, out var list))
+                    {
+                        list = [];
+                        inheritsByType[key.From] = list;
+                    }
+                    list.Add(key.To);
+                }
+
+                var methodsByOwnerAndName = new Dictionary<(string OwnerId, string Name), List<string>>();
+                foreach (var n in nodes)
+                {
+                    if (n.Kind == NodeKind.Method && !string.IsNullOrEmpty(n.ContainingTypeId))
+                    {
+                        var mk = (n.ContainingTypeId, n.Name);
+                        if (!methodsByOwnerAndName.TryGetValue(mk, out var list))
+                        {
+                            list = [];
+                            methodsByOwnerAndName[mk] = list;
+                        }
+                        list.Add(n.Id);
+                    }
+                }
+
+                foreach (var comp in allRazorComponents)
+                {
+                    var codeStats = RazorMetadataScanner.AnalyzeCodeBlocks(comp);
+                    if (codeStats.Methods.Count == 0) continue;
+
+                    // Collect base class chain via BFS over Inherits edges
+                    var baseChain = new List<string>();
+                    var seenBases = new HashSet<string>(StringComparer.Ordinal) { comp.TypeId };
+                    var queue = new Queue<string>();
+                    queue.Enqueue(comp.TypeId);
+                    while (queue.Count > 0)
+                    {
+                        var cur = queue.Dequeue();
+                        if (!inheritsByType.TryGetValue(cur, out var parents)) continue;
+                        foreach (var parent in parents)
+                        {
+                            if (seenBases.Add(parent))
+                            {
+                                baseChain.Add(parent);
+                                queue.Enqueue(parent);
+                            }
+                        }
+                    }
+
+                    if (baseChain.Count == 0) continue;
+
+                    foreach (var rm in codeStats.Methods)
+                    {
+                        foreach (var callee in rm.CalledMethodNames)
+                        {
+                            foreach (var baseId in baseChain)
+                            {
+                                if (methodsByOwnerAndName.TryGetValue((baseId, callee), out var baseTargets))
+                                {
+                                    foreach (var targetId in baseTargets)
+                                    {
+                                        if (!string.Equals(targetId, rm.MethodId, StringComparison.Ordinal))
+                                        {
+                                            SymbolDependencyExtractor.AddEdge(
+                                                edgeAggregator, rm.MethodId, targetId, DependencyKind.MethodCall,
+                                                new SourceLocation(comp.RelativePath, rm.StartLine, 1));
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         RazorMetadataScanner.MarkCshtmlViewReferences(
@@ -2377,6 +2735,11 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
             typeMetadata["hasTestMethods"] = "true";
         }
 
+        if (HasMethodWithAnyAttribute(type, BenchmarkMethodAttrNames))
+        {
+            typeMetadata["hasBenchmarkMethods"] = "true";
+        }
+
         if (HasMethodWithAnyAttribute(type, EndpointMethodAttrNames))
         {
             typeMetadata["hasEndpointMethods"] = "true";
@@ -2462,6 +2825,7 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
         if (options.IncludeMethods)
         {
             var (interfaceImplMethods, externalInterfaceImplMethods) = CollectInterfaceImplementationContracts(type, knownTypeIds);
+            var debuggerDisplayMethods = SymbolDependencyExtractor.CollectDebuggerDisplayMethodNames(type);
 
             foreach (var method in CollectProjectMethods(type, entryPointMethod))
             {
@@ -2491,6 +2855,10 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
                 if (isDelegateInvoke)
                 {
                     methodMeta["isDelegateInvoke"] = "true";
+                }
+                if (debuggerDisplayMethods.Contains(impl.Name))
+                {
+                    methodMeta["referencedByDebuggerDisplay"] = "true";
                 }
 
                 var mAttrs = FormatAttributes(impl);
@@ -2689,6 +3057,12 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
     {
         "FactAttribute", "TheoryAttribute", "TestAttribute", "TestCaseAttribute",
         "TestCaseSourceAttribute", "TestMethodAttribute", "DataTestMethodAttribute"
+    };
+
+    private static readonly HashSet<string> BenchmarkMethodAttrNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "BenchmarkAttribute", "GlobalSetupAttribute", "GlobalCleanupAttribute",
+        "IterationSetupAttribute", "IterationCleanupAttribute"
     };
 
     private static readonly HashSet<string> EndpointMethodAttrNames = new(StringComparer.OrdinalIgnoreCase)
@@ -3485,6 +3859,13 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
         var compiledDirty = await CompileAndCollectSymbolsAsync(
             selectedDirty, options, diagnostics, knownTypeIds, knownMethodIds, cancellationToken);
 
+        if (HasCollisionSetChanged(preservedNodes, compiledDirty))
+        {
+            return null;
+        }
+
+        StripDirtyCrossProjectMetadata(preservedNodes, dirtyProjectNames, preservedNodeIds);
+
         var newNodes = new List<CodeNode>(preservedNodes);
         var edgeAggregator = new Dictionary<(string From, string To, DependencyKind Kind), (int Weight, SourceLocation? Location)>();
         var projectInfos = new List<ModelProjectInfo>(unaffectedProjects);
@@ -3526,6 +3907,124 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
             analyzersLoadedCount: previousSnapshot.Graph.AnalyzersLoadedCount ?? dirtyAnalyzersLoaded,
             availableAnalyzerCategories: previousSnapshot.Graph.AvailableAnalyzerCategories ?? dirtyAnalyzerCategories);
         return CreateSnapshot(resolvedTarget, graph);
+    }
+
+    /// <summary>
+    /// Detects whether any preserved project's type IDs gained or lost a cross-project name collision
+    /// (which requires re-keying preserved node/edge IDs via a full extraction).
+    /// </summary>
+    private static bool HasCollisionSetChanged(
+        List<CodeNode> preservedNodes,
+        List<CompiledProject> compiledDirty)
+    {
+        var projectsByRawType = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        foreach (var preserved in preservedNodes)
+        {
+            if (preserved.Kind != NodeKind.Type || string.IsNullOrWhiteSpace(preserved.ProjectName)) continue;
+            var sep = preserved.Id.IndexOf("::", StringComparison.Ordinal);
+            var rawId = sep >= 0 ? preserved.Id[(sep + 2)..] : preserved.Id;
+            if (!projectsByRawType.TryGetValue(rawId, out var set))
+            {
+                set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                projectsByRawType[rawId] = set;
+            }
+            set.Add(preserved.ProjectName);
+        }
+
+        foreach (var cp in compiledDirty)
+        {
+            foreach (var t in cp.Types)
+            {
+                var rawId = GetCanonicalTypeNodeId(t, cp.Selected.NormalizedName);
+                if (!projectsByRawType.TryGetValue(rawId, out var set))
+                {
+                    set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    projectsByRawType[rawId] = set;
+                }
+                set.Add(cp.Selected.NormalizedName);
+            }
+        }
+
+        foreach (var preserved in preservedNodes)
+        {
+            if (preserved.Kind != NodeKind.Type) continue;
+            var sep = preserved.Id.IndexOf("::", StringComparison.Ordinal);
+            var isCurrentlyPrefixed = sep >= 0;
+            var rawId = isCurrentlyPrefixed ? preserved.Id[(sep + 2)..] : preserved.Id;
+            var shouldBePrefixed = projectsByRawType.TryGetValue(rawId, out var set) && set.Count > 1;
+            if (isCurrentlyPrefixed != shouldBePrefixed)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static void StripDirtyCrossProjectMetadata(
+        List<CodeNode> preservedNodes,
+        HashSet<string> dirtyProjectNames,
+        HashSet<string> preservedNodeIds)
+    {
+        static void StripProvenanceFlag(Dictionary<string, string> meta, string flagKey, string byKey, HashSet<string> dirtyProjects)
+        {
+            if (!meta.ContainsKey(flagKey) && !meta.ContainsKey(byKey)) return;
+            if (meta.TryGetValue(byKey, out var raw) && !string.IsNullOrWhiteSpace(raw))
+            {
+                var remaining = raw.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                    .Where(p => !dirtyProjects.Contains(p))
+                    .ToList();
+                if (remaining.Count > 0)
+                {
+                    meta[byKey] = string.Join(";", remaining);
+                    meta[flagKey] = "true";
+                    return;
+                }
+            }
+            meta.Remove(flagKey);
+            meta.Remove(byKey);
+        }
+
+        for (var i = 0; i < preservedNodes.Count; i++)
+        {
+            var node = preservedNodes[i];
+            if (node.Metadata is null) continue;
+
+            var hasCrossProjectKeys =
+                node.Metadata.ContainsKey("referencedByAssemblyAttribute") ||
+                node.Metadata.ContainsKey("isMinimalApiHandler") ||
+                node.Metadata.ContainsKey("calledByGeneratedCode") ||
+                node.Metadata.ContainsKey("calledFromMemberBodyBy");
+            if (!hasCrossProjectKeys) continue;
+
+            var updated = new Dictionary<string, string>(node.Metadata, StringComparer.Ordinal);
+            StripProvenanceFlag(updated, "referencedByAssemblyAttribute", "referencedByAssemblyAttributeBy", dirtyProjectNames);
+            StripProvenanceFlag(updated, "isMinimalApiHandler", "isMinimalApiHandlerBy", dirtyProjectNames);
+            StripProvenanceFlag(updated, "calledByGeneratedCode", "calledByGeneratedCodeBy", dirtyProjectNames);
+
+            if (updated.TryGetValue("calledFromMemberBodyBy", out var callersRaw) && !string.IsNullOrWhiteSpace(callersRaw))
+            {
+                var remainingCallers = callersRaw
+                    .Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                    .Where(preservedNodeIds.Contains)
+                    .ToList();
+                if (remainingCallers.Count > 0)
+                {
+                    updated["calledFromMemberBodyBy"] = string.Join(";", remainingCallers);
+                    if (node.ContainingTypeId is null || !remainingCallers.Contains(node.ContainingTypeId))
+                    {
+                        updated.Remove("calledFromMemberBody");
+                    }
+                }
+                else
+                {
+                    updated.Remove("calledFromMemberBodyBy");
+                    updated.Remove("calledFromMemberBody");
+                }
+            }
+
+            preservedNodes[i] = node with { Metadata = updated };
+        }
     }
 
     private void EvictWarmSession(string warmKey)

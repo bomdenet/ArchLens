@@ -136,13 +136,11 @@ public sealed class DeadCodeAnalyzer
         var acknowledgedRoots = new HashSet<string>(StringComparer.Ordinal);
         if (acknowledged is { Count: > 0 })
         {
+            // Seed acknowledged reachability over the full non-excluded graph before applying filterPattern,
+            // so filtering to a sub-namespace preserves transitive reachability from acknowledged roots outside the filter.
             foreach (var node in nodes)
             {
                 if (reachable.Contains(node.Id) || skippedImplicitConstructors.Contains(node.Id))
-                {
-                    continue;
-                }
-                if (!GlobMatcher.IsMatch(node.FullName, filterPattern))
                 {
                     continue;
                 }
@@ -155,7 +153,10 @@ public sealed class DeadCodeAnalyzer
                 if (ack is not null)
                 {
                     acknowledgedRoots.Add(node.Id);
-                    matchedAcks.Add(new DeadCodeAcknowledgement(node.FullName, ack.Reason));
+                    if (GlobMatcher.IsMatch(node.FullName, filterPattern))
+                    {
+                        matchedAcks.Add(new DeadCodeAcknowledgement(node.FullName, ack.Reason));
+                    }
                 }
             }
 
@@ -166,6 +167,11 @@ public sealed class DeadCodeAnalyzer
                     reachable.Add(reachedId);
                 }
             }
+        }
+
+        if (effectiveScope == NodeKind.Method)
+        {
+            PropagatePairedOperators(nodes, reachable, adjacency);
         }
 
         var candidates = new List<DeadCodeCandidate>();
@@ -208,8 +214,15 @@ public sealed class DeadCodeAnalyzer
 
         var clampedMax = Math.Max(1, maxItems);
         var hasFilter = !string.IsNullOrWhiteSpace(filterPattern);
-        var totalEvaluated = hasFilter ? nodes.Count(n => GlobMatcher.IsMatch(n.FullName, filterPattern)) : nodes.Count;
-        var entryPointCount = hasFilter ? nodes.Count(n => entryPoints.Contains(n.Id) && GlobMatcher.IsMatch(n.FullName, filterPattern)) : entryPoints.Count;
+        var hasExcludes = excludePatterns is { Count: > 0 };
+        bool IsInEvaluationScope(CodeNode n) =>
+            (!hasFilter || GlobMatcher.IsMatch(n.FullName, filterPattern)) &&
+            (!hasExcludes || !GlobMatcher.MatchesAny(n.FullName, excludePatterns!));
+
+        var totalEvaluated = hasFilter || hasExcludes ? nodes.Count(IsInEvaluationScope) : nodes.Count;
+        var entryPointCount = hasFilter || hasExcludes
+            ? nodes.Count(n => entryPoints.Contains(n.Id) && IsInEvaluationScope(n))
+            : entryPoints.Count;
 
         var excludedTestsCount = graph.ExcludedTestProjectCount;
         var refsFromTestsExcluded = testsExcluded ?? (excludedTestsCount > 0 ? true : (bool?)null);
@@ -395,6 +408,7 @@ public sealed class DeadCodeAnalyzer
                              EntryPointDetectors.HasMetadataFlag(node, "implementsInterface");
         if ((isContractImpl && !inSolutionContractImplMethodIds.Contains(node.Id)) ||
             EntryPointDetectors.HasMetadataFlag(node, "calledFromMemberBody") ||
+            EntryPointDetectors.HasMetadataFlag(node, "referencedByDebuggerDisplay") ||
             EntryPointDetectors.HasMetadataFlag(node, "isXamlEventHandler") ||
             EntryPointDetectors.HasMetadataFlag(node, "isDelegateInvoke") ||
             node.Metadata?.GetValueOrDefault("methodKind") == "StaticConstructor")
@@ -616,5 +630,68 @@ public sealed class DeadCodeAnalyzer
         }
 
         return visited;
+    }
+
+    private static readonly Dictionary<string, string> PairedOperators = new(StringComparer.Ordinal)
+    {
+        ["operator =="] = "operator !=",
+        ["operator !="] = "operator ==",
+        ["op_Equality"] = "op_Inequality",
+        ["op_Inequality"] = "op_Equality",
+        ["operator <"] = "operator >",
+        ["operator >"] = "operator <",
+        ["op_LessThan"] = "op_GreaterThan",
+        ["op_GreaterThan"] = "op_LessThan",
+        ["operator <="] = "operator >=",
+        ["operator >="] = "operator <=",
+        ["op_LessThanOrEqual"] = "op_GreaterThanOrEqual",
+        ["op_GreaterThanOrEqual"] = "op_LessThanOrEqual",
+        ["operator true"] = "operator false",
+        ["operator false"] = "operator true",
+        ["op_True"] = "op_False",
+        ["op_False"] = "op_True"
+    };
+
+    private static void PropagatePairedOperators(
+        List<CodeNode> methodNodes,
+        HashSet<string> reachable,
+        Dictionary<string, HashSet<string>> adjacency)
+    {
+        var reachablePairs = new HashSet<(string OwnerId, string OpName, string Params)>();
+        foreach (var m in methodNodes)
+        {
+            if (m.ContainingTypeId is null || !reachable.Contains(m.Id)) continue;
+            if (!PairedOperators.ContainsKey(m.Name)) continue;
+            var paramList = ExtractParameterList(m.FullName);
+            reachablePairs.Add((m.ContainingTypeId, m.Name, paramList));
+        }
+
+        if (reachablePairs.Count == 0) return;
+
+        var newlySeeded = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var m in methodNodes)
+        {
+            if (m.ContainingTypeId is null || reachable.Contains(m.Id)) continue;
+            if (!PairedOperators.TryGetValue(m.Name, out var counterpart)) continue;
+            var paramList = ExtractParameterList(m.FullName);
+            if (reachablePairs.Contains((m.ContainingTypeId, counterpart, paramList)))
+            {
+                newlySeeded.Add(m.Id);
+            }
+        }
+
+        if (newlySeeded.Count > 0)
+        {
+            foreach (var id in RunReachabilityBfs(newlySeeded, adjacency))
+            {
+                reachable.Add(id);
+            }
+        }
+    }
+
+    private static string ExtractParameterList(string fullName)
+    {
+        var openParen = fullName.LastIndexOf('(');
+        return openParen >= 0 ? fullName[openParen..] : string.Empty;
     }
 }

@@ -47,8 +47,20 @@ public static partial class FeedbackSanitizer
         return redacted;
     }
 
-    /// <summary>Clean + redact in the order the reporter expects: secrets never survive into a truncated tail.</summary>
-    public static string Prepare(string? value, int maxLength) => Clean(Redact(value ?? string.Empty), maxLength);
+    /// <summary>Clean + redact in the order the reporter expects: control/zero-width chars stripped before secret redaction.</summary>
+    public static string Prepare(string? value, int maxLength)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return string.Empty;
+        }
+
+        var normalized = ControlChars().Replace(value, string.Empty);
+        normalized = StripHtmlCommentDelimiters(normalized);
+        normalized = Redact(normalized);
+        normalized = Whitespace().Replace(normalized, " ").Trim();
+        return normalized.Length <= maxLength ? normalized : normalized[..maxLength].TrimEnd();
+    }
 
     /// <summary>
     /// Variant for reproduction steps: keeps line breaks (they carry the numbered steps) while still removing

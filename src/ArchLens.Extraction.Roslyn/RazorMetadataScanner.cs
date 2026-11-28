@@ -2032,8 +2032,9 @@ internal static partial class RazorMetadataScanner
                     }
                 }
 
-                // Static or type-qualified accesses in .cshtml (e.g. ManageNavPages.IndexNavClass(ViewContext), ViewData[ManageNavPages.ActivePage])
-                foreach (Match m in System.Text.RegularExpressions.Regex.Matches(content, @"\b([A-Z][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\s*(\()?", RegexOptions.CultureInvariant))
+                // Static or type-qualified accesses and extension method calls in .cshtml
+                // (e.g. ManageNavPages.IndexNavClass(ViewContext), ViewData.AddActivePage(...))
+                foreach (Match m in System.Text.RegularExpressions.Regex.Matches(content, @"\b([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\s*(\()?", RegexOptions.CultureInvariant))
                 {
                     var receiver = m.Groups[1].Value;
                     var member = m.Groups[2].Value;
@@ -2053,13 +2054,43 @@ internal static partial class RazorMetadataScanner
                         continue;
                     }
 
-                    var resolved = ResolveCshtmlType(receiver);
+                    var resolved = char.IsUpper(receiver[0]) ? ResolveCshtmlType(receiver) : null;
                     if (resolved is not null && typeIndexById.TryGetValue(resolved, out var tidx))
                     {
                         markedNodeIndices.Add(tidx);
                         if (isCall && methodIndicesByOwnerAndName.TryGetValue((resolved, member), out var mIndices))
                         {
                             foreach (var mi in mIndices) markedNodeIndices.Add(mi);
+                        }
+                    }
+                    else if (isCall && methodIndicesByName.TryGetValue(member, out var extCandidates))
+                    {
+                        var staticMatches = new List<int>();
+                        foreach (var mi in extCandidates)
+                        {
+                            var mn = nodes[mi];
+                            if (!mn.IsStatic) continue;
+                            if (mn.Namespace is not null && usings.Contains(mn.Namespace))
+                            {
+                                staticMatches.Add(mi);
+                            }
+                        }
+
+                        if (staticMatches.Count == 0 && extCandidates.Count <= 3)
+                        {
+                            foreach (var mi in extCandidates)
+                            {
+                                if (nodes[mi].IsStatic) staticMatches.Add(mi);
+                            }
+                        }
+
+                        foreach (var mi in staticMatches)
+                        {
+                            markedNodeIndices.Add(mi);
+                            if (nodes[mi].ContainingTypeId is { } ownerId && typeIndexById.TryGetValue(ownerId, out var ownerIdx))
+                            {
+                                markedNodeIndices.Add(ownerIdx);
+                            }
                         }
                     }
                 }

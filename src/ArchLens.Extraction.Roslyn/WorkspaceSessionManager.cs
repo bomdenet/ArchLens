@@ -48,7 +48,7 @@ public sealed class WorkspaceSessionManager : IDisposable
             if (!forceRefresh && _entries.TryGetValue(key, out var existing))
             {
                 var (changedFiles, forceFull) = existing.Tracker.ConsumeChangedFiles();
-                if (!forceFull && changedFiles.Count == 0 && HasNewExternalLinkedCompilePaths(existing.Tracker))
+                if (!forceFull && changedFiles.Count == 0 && HasNewExternalLinkedCompilePaths(existing.Tracker, existing.Snapshot))
                 {
                     forceFull = true;
                 }
@@ -289,39 +289,15 @@ public sealed class WorkspaceSessionManager : IDisposable
             $"Unsupported file type '{Path.GetExtension(fullPath)}' for '{fullPath}'. Pass a .slnx, .sln, .csproj, .dll, .exe, or a directory containing one.");
     }
 
-    private static bool HasNewExternalLinkedCompilePaths(FileChangeTracker tracker)
+    private static bool HasNewExternalLinkedCompilePaths(FileChangeTracker tracker, ArchitectureSnapshot snapshot)
     {
-        if (tracker.RootDirectories.Count == 0)
+        if (tracker.RootDirectories.Count == 0 || snapshot.Graph.Projects.Count == 0)
         {
             return false;
         }
 
-        var existingRoots = new HashSet<string>(tracker.RootDirectories, StringComparer.OrdinalIgnoreCase);
-        var existingExtras = new HashSet<string>(tracker.ExtraFiles, StringComparer.OrdinalIgnoreCase);
-        foreach (var root in tracker.RootDirectories)
-        {
-            if (!Directory.Exists(root)) continue;
-            try
-            {
-                foreach (var csproj in Directory.EnumerateFiles(root, "*.csproj", SearchOption.AllDirectories))
-                {
-                    var (linkedFiles, linkedDirs) = CsprojMetadataReader.ReadLinkedCompilePaths(csproj);
-                    foreach (var lf in linkedFiles)
-                    {
-                        if (!existingExtras.Contains(lf)) return true;
-                    }
-                    foreach (var ld in linkedDirs)
-                    {
-                        if (!existingRoots.Contains(ld)) return true;
-                    }
-                }
-            }
-            catch
-            {
-                // Ignore transient filesystem enumeration errors
-            }
-        }
-        return false;
+        var (allRoots, linkedExtras) = CollectWatchRootsAndExtras(tracker.RootDirectories[0], snapshot);
+        return NeedsExpandedTracker(tracker, allRoots, linkedExtras);
     }
 
     private FileChangeTracker ExpandTrackerIfNeeded(

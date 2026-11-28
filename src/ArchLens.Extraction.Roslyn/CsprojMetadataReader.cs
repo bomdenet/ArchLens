@@ -420,6 +420,15 @@ internal static class CsprojMetadataReader
             return true;
         }
 
+        if (IsInTestsDirectory(projectFilePath) && !IsInSrcDirectory(projectFilePath) &&
+            (normalizedProjectName.EndsWith("Test", StringComparison.OrdinalIgnoreCase) ||
+             normalizedProjectName.EndsWith("Tests", StringComparison.OrdinalIgnoreCase) ||
+             normalizedProjectName.Contains("TestApp", StringComparison.OrdinalIgnoreCase) ||
+             normalizedProjectName.Contains("AotTest", StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+
         if (projectFilePath is not null && metadataByPath.TryGetValue(projectFilePath, out var meta))
         {
             if (meta.IsTestProject)
@@ -467,7 +476,9 @@ internal static class CsprojMetadataReader
 
         foreach (var proj in allProjects)
         {
-            if (!directTestProjects.Contains(proj.NormalizedName) && IsTestSupportProjectName(proj.NormalizedName))
+            if (!directTestProjects.Contains(proj.NormalizedName) &&
+                !IsInSrcDirectory(proj.FilePath) &&
+                IsTestSupportProjectName(proj.NormalizedName))
             {
                 testSupport.Add(proj.NormalizedName);
             }
@@ -511,6 +522,18 @@ internal static class CsprojMetadataReader
         }
 
         return testSupport;
+    }
+
+    private static bool IsInSrcDirectory(string? filePath)
+    {
+        if (string.IsNullOrWhiteSpace(filePath))
+        {
+            return false;
+        }
+
+        var normalized = filePath.Replace('\\', '/');
+        return normalized.Contains("/src/", StringComparison.OrdinalIgnoreCase) ||
+               normalized.StartsWith("src/", StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool IsInTestsDirectory(string? filePath)

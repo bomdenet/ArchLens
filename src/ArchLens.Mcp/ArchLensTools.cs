@@ -135,6 +135,7 @@ public sealed class ArchLensTools(
         [Description("Include method-level call graph nodes (auto-enabled if rules require method graph).")] bool includeMethods = false,
         [Description("Include Roslyn analyzer diagnostics (Design, Maintainability, Performance) in the report (default: false; cold analyzer run adds ~15-60s).")] bool includeAnalyzers = false,
         [Description("Optional comma-separated Roslyn analyzer categories (default: 'Design,Maintainability,Performance'; use 'all' for everything).")] string? analyzerCategories = null,
+        [Description("Elevate Info/suppressed analyzer rules in the requested categories to Warning severity when includeAnalyzers is true (default: false).")] bool elevateToWarning = false,
         [Description("Include violations from degraded projects that had MSBuild load failures (default: false).")] bool includeDegraded = false,
         [Description("Optional target framework moniker for multi-targeted projects.")] string? targetFramework = null,
         [Description("Optional extraction backend: 'auto' (default), 'roslyn', or 'il'.")] string? backend = null,
@@ -157,6 +158,7 @@ public sealed class ArchLensTools(
                 TargetFramework: NormalizeTfm(targetFramework),
                 IncludeAnalyzerDiagnostics: includeAnalyzers,
                 AnalyzerCategories: categories,
+                ElevateAnalyzerSeverity: elevateToWarning,
                 Backend: backend);
             var snapshot = await sessions.GetOrLoadAsync(path, refresh, opts, cancellationToken);
             using var plugins = LoadRepoPlugins(snapshot.Graph.RootPath, out var pluginNote);
@@ -445,6 +447,17 @@ public sealed class ArchLensTools(
                 ElevateAnalyzerSeverity: elevateToWarning,
                 Backend: "roslyn");
             var snapshot = await sessions.GetOrLoadAsync(path, refresh, opts, cancellationToken);
+            if (snapshot.Graph.LoadStatus is { Degraded: true } degAz && !includeDegraded)
+            {
+                var degNames = degAz.DegradedProjects is { Count: > 0 }
+                    ? $"; degraded: {string.Join(", ", degAz.DegradedProjects)}"
+                    : "";
+                return McpResponseFormatter.Error(
+                    "degraded_workspace",
+                    $"Degraded Roslyn workspace ({degAz.ProjectsLoaded}/{degAz.ProjectsExpected} projects loaded cleanly{degNames}); analyzer results would be incomplete.",
+                    path,
+                    "Fix restore/compile errors first, or pass includeDegraded: true to run analyzers on the partial workspace.");
+            }
             var clampedMax = Math.Clamp(maxItems, 1, 200);
             var report = analyzer.GetAnalyzerDiagnostics(
                 snapshot.Graph, catList, int.MaxValue, parsedMinSeverity, filter, excludeDegradedProjects: !includeDegraded, elevated: elevateToWarning);
@@ -630,24 +643,30 @@ public sealed class ArchLensTools(
             var (baseRules, source, yamlRootNamespace, ruleFingerprint) = LoadRulesOrDefaults(path, rulesPath, preset, rootNamespace);
             var effectiveRootNamespace = !string.IsNullOrWhiteSpace(rootNamespace) ? rootNamespace : yamlRootNamespace;
 
+            var baseNeedsMethods = includeMethods ||
+                RulesRequireMethodGraph(baseRules) ||
+                explicitBaseline?.Graph.MethodsIncluded == true;
+            var baseOpts = new ExtractionOptions(IncludeTestProjects: includeTests, IncludeMethods: baseNeedsMethods, TargetFramework: NormalizeTfm(targetFramework), Backend: backend);
+            var hasExplicitSessionBaseline = !saveBaseline && !resetBaseline && explicitBaseline is null &&
+                sessions.HasExplicitBaseline(path, baseOpts);
+
             ArchitectureSnapshot? discoveredBaseline = null;
             string? discoveredBaselinePath = null;
-            if (explicitBaseline is null && !saveBaseline && !resetBaseline &&
+            if (explicitBaseline is null && !saveBaseline && !resetBaseline && !hasExplicitSessionBaseline &&
                 BaselineStore.DiscoverBaselineFile(path) is { } discPath)
             {
                 discoveredBaseline = BaselineStore.Load(discPath);
                 discoveredBaselinePath = discPath;
             }
 
-            var needsMethods = includeMethods ||
-                RulesRequireMethodGraph(baseRules) ||
-                explicitBaseline?.Graph.MethodsIncluded == true ||
-                discoveredBaseline?.Graph.MethodsIncluded == true;
-            var opts = new ExtractionOptions(IncludeTestProjects: includeTests, IncludeMethods: needsMethods, TargetFramework: NormalizeTfm(targetFramework), Backend: backend);
+            var needsMethods = baseNeedsMethods || discoveredBaseline?.Graph.MethodsIncluded == true;
+            var opts = baseNeedsMethods == needsMethods
+                ? baseOpts
+                : baseOpts with { IncludeMethods = needsMethods };
 
             // Capture any existing in-memory baseline BEFORE GetOrLoadAsync (which auto-initializes an implicit session baseline)
             var existingSessionBaseline = sessions.GetBaseline(path, opts);
-            var hasExplicitSessionBaseline = sessions.HasExplicitBaseline(path, opts);
+            hasExplicitSessionBaseline = sessions.HasExplicitBaseline(path, opts);
             var current = (await sessions.GetOrLoadAsync(path, forceRefresh: false, opts, cancellationToken))
                 with { RuleConfigurationFingerprint = ruleFingerprint };
 

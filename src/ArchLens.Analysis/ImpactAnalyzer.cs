@@ -119,7 +119,8 @@ public static class ImpactAnalyzer
             // sibling implementations or pure generic-constraint/typeof TypeReference usages.
             if (contractConsumerReverseAdj is not null && baseClassConsumerReverseAdj is not null)
             {
-                var hasPolymorphicInterfaceUsage = kinds.Any(k => k is
+                var isImplementor = kinds.Contains(DependencyKind.Implements);
+                var hasPolymorphicInterfaceUsage = !isImplementor && kinds.Any(k => k is
                     DependencyKind.MethodCall or
                     DependencyKind.Parameter or
                     DependencyKind.ReturnType or
@@ -134,8 +135,10 @@ public static class ImpactAnalyzer
                     contractDeps.Add((fromId, category));
                 }
 
-                // For base classes, exclude lone FieldOrProperty edges (e.g., accessing sibling.Id inherited from BaseEntity).
-                var hasPolymorphicBaseUsage = kinds.Any(k => k is
+                // For base classes, exclude subclasses (which emit Inherits + base..ctor() MethodCall)
+                // and lone FieldOrProperty edges (e.g., accessing sibling.Id inherited from BaseEntity).
+                var isSubclass = kinds.Contains(DependencyKind.Inherits);
+                var hasPolymorphicBaseUsage = !isSubclass && kinds.Any(k => k is
                     DependencyKind.MethodCall or
                     DependencyKind.Parameter or
                     DependencyKind.ReturnType);

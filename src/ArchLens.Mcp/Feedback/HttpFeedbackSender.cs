@@ -240,21 +240,31 @@ public sealed class HttpFeedbackSender(FeedbackOptions options, HttpClient http)
     /// Payload of the shared intake (<c>ARCHLENS_FEEDBACK_URL</c>). <c>id</c> makes a retry idempotent, <c>source</c>
     /// lets one service serve several tools, and <c>appVersion</c> matches the field name of the other clients.
     /// </summary>
-    internal static IReadOnlyDictionary<string, object?> BuildPayload(FeedbackReport report) => new Dictionary<string, object?>
+    internal static IReadOnlyDictionary<string, object?> BuildPayload(FeedbackReport report)
     {
-        ["id"] = report.Id,
-        ["source"] = SourceName,
-        ["category"] = report.Category,
-        ["severity"] = report.Severity,
-        ["summary"] = report.Summary,
-        ["details"] = report.Details,
-        ["area"] = report.Area,
-        ["tool"] = report.Tool,
-        ["fingerprint"] = report.Fingerprint,
-        ["appVersion"] = report.ArchLensVersion,
-        ["runtime"] = report.Runtime,
-        ["createdAtUtc"] = report.CreatedAtUtc
-    };
+        var summary = FeedbackSanitizer.Prepare(report.Summary, FeedbackSanitizer.MaxSummaryLength);
+        var details = string.IsNullOrEmpty(report.Details)
+            ? null
+            : FeedbackSanitizer.PrepareMultiline(report.Details, FeedbackSanitizer.MaxDetailsLength);
+        var area = report.Area is null ? null : FeedbackSanitizer.Prepare(report.Area, FeedbackSanitizer.MaxAreaLength);
+        var tool = report.Tool is null ? null : FeedbackSanitizer.Prepare(report.Tool, FeedbackSanitizer.MaxToolLength);
+
+        return new Dictionary<string, object?>
+        {
+            ["id"] = report.Id,
+            ["source"] = SourceName,
+            ["category"] = report.Category,
+            ["severity"] = report.Severity,
+            ["summary"] = summary,
+            ["details"] = details,
+            ["area"] = area,
+            ["tool"] = tool,
+            ["fingerprint"] = report.Fingerprint,
+            ["appVersion"] = report.ArchLensVersion,
+            ["runtime"] = report.Runtime,
+            ["createdAtUtc"] = report.CreatedAtUtc
+        };
+    }
 
     private static string Truncate(string value, int max) =>
         value.Length <= max ? value : $"{value[..max]}…";
