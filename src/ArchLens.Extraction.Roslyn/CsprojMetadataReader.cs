@@ -21,10 +21,10 @@ internal static class CsprojMetadataReader
             var tfms = new List<string>();
             CollectTargetFrameworksFromDocument(doc, tfms);
 
-            // Inherit TargetFramework(s) from nearest ancestor Directory.Build.props if not declared locally
+            // Inherit TargetFramework(s) from nearest ancestor Directory.Build.props / Directory.Packages.props if not declared locally
             if (tfms.Count == 0)
             {
-                foreach (var propsPath in FindAncestorDirectoryBuildProps(csprojPath))
+                foreach (var propsPath in FindAncestorDirectoryProps(csprojPath))
                 {
                     try
                     {
@@ -52,7 +52,7 @@ internal static class CsprojMetadataReader
                 .ToList();
 
             var projRefs = doc.Descendants()
-                .Where(e => e.Name.LocalName == "ProjectReference")
+                .Where(e => e.Name.LocalName == "ProjectReference" && !IsAnalyzerOnlyProjectReference(e))
                 .Select(e => e.Attribute("Include")?.Value)
                 .Where(v => !string.IsNullOrWhiteSpace(v))
                 .Cast<string>()
@@ -96,6 +96,46 @@ internal static class CsprojMetadataReader
         {
             return new CsprojMetadata(null, [], [], [], null, false);
         }
+    }
+
+    private static bool IsAnalyzerOnlyProjectReference(XElement projRef)
+    {
+        var refOut = projRef.Attribute("ReferenceOutputAssembly")?.Value?.Trim()
+            ?? projRef.Elements().FirstOrDefault(c => c.Name.LocalName == "ReferenceOutputAssembly")?.Value?.Trim();
+        if (string.Equals(refOut, "false", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        var outputItemType = projRef.Attribute("OutputItemType")?.Value?.Trim()
+            ?? projRef.Elements().FirstOrDefault(c => c.Name.LocalName == "OutputItemType")?.Value?.Trim();
+        return string.Equals(outputItemType, "Analyzer", StringComparison.OrdinalIgnoreCase) &&
+               !string.Equals(refOut, "true", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static IReadOnlyList<string> FindAncestorDirectoryProps(string startPath)
+    {
+        var results = new List<string>();
+        var dir = Directory.Exists(startPath)
+            ? new DirectoryInfo(startPath)
+            : new FileInfo(startPath).Directory;
+
+        while (dir is not null)
+        {
+            var buildProps = Path.Combine(dir.FullName, "Directory.Build.props");
+            if (File.Exists(buildProps))
+            {
+                results.Add(buildProps);
+            }
+            var packagesProps = Path.Combine(dir.FullName, "Directory.Packages.props");
+            if (File.Exists(packagesProps))
+            {
+                results.Add(packagesProps);
+            }
+            dir = dir.Parent;
+        }
+
+        return results;
     }
 
     public static IReadOnlyList<string> FindAncestorDirectoryBuildProps(string startPath)

@@ -104,7 +104,7 @@ public sealed class FeedbackService
     /// </summary>
     public async Task<int> FlushAsync(CancellationToken cancellationToken)
     {
-        if (!IsEnabled || !_options.CanDeliver)
+        if (!IsEnabled || _options.Mode == FeedbackMode.Outbox || !_options.CanDeliver)
         {
             return 0;
         }
@@ -112,7 +112,7 @@ public sealed class FeedbackService
         var delivered = 0;
         foreach (var (path, pending) in _outbox.ReadAll())
         {
-            if (cancellationToken.IsCancellationRequested)
+            if (cancellationToken.IsCancellationRequested || !_limiter.TryAcquire())
             {
                 break;
             }

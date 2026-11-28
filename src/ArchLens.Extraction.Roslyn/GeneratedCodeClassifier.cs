@@ -47,10 +47,13 @@ internal static class GeneratedCodeClassifier
             return true;
         }
 
-        // Virtual source-generator paths emitted by Roslyn (e.g. System.Text.Json.SourceGeneration/.../Foo.g.cs)
-        if (normalized.Contains("SourceGenerators/", StringComparison.OrdinalIgnoreCase) ||
-            normalized.Contains("SourceGeneration/", StringComparison.OrdinalIgnoreCase) ||
-            normalized.Contains("RazorSourceGenerator/", StringComparison.OrdinalIgnoreCase))
+        // Virtual source-generator paths emitted by Roslyn (e.g. System.Text.Json.SourceGeneration/.../Foo.g.cs),
+        // avoiding false matches on hand-written source-generator projects rooted on disk.
+        var isRootedOnDisk = Path.IsPathRooted(filePath);
+        if (!isRootedOnDisk &&
+            (normalized.Contains("SourceGenerators/", StringComparison.OrdinalIgnoreCase) ||
+             normalized.Contains("SourceGeneration/", StringComparison.OrdinalIgnoreCase) ||
+             normalized.Contains("RazorSourceGenerator/", StringComparison.OrdinalIgnoreCase)))
         {
             return true;
         }
@@ -80,9 +83,18 @@ internal static class GeneratedCodeClassifier
         }
 
         var normalized = filePath.Replace('\\', '/');
-        return normalized.Contains("/Migrations/", StringComparison.OrdinalIgnoreCase) ||
-               normalized.StartsWith("Migrations/", StringComparison.OrdinalIgnoreCase) ||
-               normalized.EndsWith(".Designer.cs", StringComparison.OrdinalIgnoreCase);
+        if (normalized.Contains("/Migrations/", StringComparison.OrdinalIgnoreCase) ||
+            normalized.StartsWith("Migrations/", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        // EF Core migration designer files outside a Migrations/ folder always start with a 14-digit timestamp (YYYYMMDDHHMMSS_Name.Designer.cs).
+        var fileName = Path.GetFileName(normalized);
+        return fileName.Length > 15 &&
+               fileName.EndsWith(".Designer.cs", StringComparison.OrdinalIgnoreCase) &&
+               fileName[14] == '_' &&
+               fileName[..14].All(char.IsAsciiDigit);
     }
 
     public static bool IsGeneratedSyntaxTree(SyntaxTree? tree)

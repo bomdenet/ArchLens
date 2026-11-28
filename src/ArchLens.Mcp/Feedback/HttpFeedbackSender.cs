@@ -75,12 +75,22 @@ public sealed class HttpFeedbackSender(FeedbackOptions options, HttpClient http)
         return await ReadIssueResultAsync(response, cancellationToken).ConfigureAwait(false);
     }
 
+    private HttpRequestMessage CreateGitHubRequest(HttpMethod method, string url)
+    {
+        var request = new HttpRequestMessage(method, url);
+        request.Headers.Accept.Add(new("application/vnd.github+json"));
+        request.Headers.TryAddWithoutValidation("X-GitHub-Api-Version", "2022-11-28");
+        if (!string.IsNullOrWhiteSpace(_options.Token))
+        {
+            request.Headers.Authorization = new("Bearer", _options.Token);
+        }
+        return request;
+    }
+
     private async Task<HttpResponseMessage> PostIssueAsync(string apiBase, object payload, CancellationToken cancellationToken)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Post, apiBase)
-        {
-            Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json")
-        };
+        using var request = CreateGitHubRequest(HttpMethod.Post, apiBase);
+        request.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
         return await _http.SendAsync(request, cancellationToken).ConfigureAwait(false);
     }
 
@@ -89,7 +99,8 @@ public sealed class HttpFeedbackSender(FeedbackOptions options, HttpClient http)
         var lookup = $"{apiBase}?labels=agent-feedback&state=all&per_page=100&sort=created&direction=desc";
         try
         {
-            using var response = await _http.GetAsync(lookup, cancellationToken).ConfigureAwait(false);
+            using var request = CreateGitHubRequest(HttpMethod.Get, lookup);
+            using var response = await _http.SendAsync(request, cancellationToken).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
             {
                 // Dedupe is best-effort: a missing label or a rate limit must not block the report itself.
@@ -248,15 +259,10 @@ public sealed class HttpFeedbackSender(FeedbackOptions options, HttpClient http)
     private static string Truncate(string value, int max) =>
         value.Length <= max ? value : $"{value[..max]}…";
 
-    /// <summary>Applies the headers GitHub requires (Accept, API version, User-Agent) to the shared client.</summary>
-    public static void ConfigureClient(HttpClient http, string version, string? token)
+    /// <summary>Applies shared client headers (User-Agent). GitHub auth headers are attached per-request only on GitHub API calls.</summary>
+    public static void ConfigureClient(HttpClient http, string version, string? token = null)
     {
-        http.DefaultRequestHeaders.Accept.Add(new("application/vnd.github+json"));
-        http.DefaultRequestHeaders.Add("X-GitHub-Api-Version", "2022-11-28");
+        _ = token;
         http.DefaultRequestHeaders.UserAgent.Add(new(UserAgentProduct, version));
-        if (!string.IsNullOrWhiteSpace(token))
-        {
-            http.DefaultRequestHeaders.Authorization = new("Bearer", token);
-        }
     }
 }

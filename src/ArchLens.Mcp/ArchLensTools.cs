@@ -328,13 +328,23 @@ public sealed class ArchLensTools(
                     emptyHint = "0 rows returned. Method nodes are excluded by default (includeMethods: false); pass includeMethods: true to query Method nodes and call edges.";
                 }
             }
+            var capNote = maxRows > 500
+                ? $"Requested maxRows ({maxRows}) exceeded the 500-row ceiling; results were capped at 500 rows."
+                : null;
+            var note = (emptyHint, capNote) switch
+            {
+                (not null, not null) => $"{emptyHint} {capNote}",
+                (not null, null) => emptyHint,
+                (null, not null) => capNote,
+                _ => null
+            };
             return McpResponseFormatter.Ok(new
             {
                 result.Columns,
                 result.Rows,
                 result.RowCount,
                 result.Truncated,
-                note = emptyHint,
+                note,
                 loadStatus,
                 schema = includeSchema ? GraphSqlQueryEngine.GetCompactSchema() : null
             });
@@ -914,6 +924,7 @@ public sealed class ArchLensTools(
         }
 
         string? discoveredZeroRulePath = null;
+        IReadOnlyList<string>? effectivePresetsForFingerprint = presetTokensList;
         if (!string.IsNullOrWhiteSpace(explicitRulesPath))
         {
             var fullExplicit = Path.GetFullPath(explicitRulesPath);
@@ -924,9 +935,16 @@ public sealed class ArchLensTools(
 
             var provider = ruleProviders.FirstOrDefault(p => p.CanLoad(fullExplicit))
                 ?? throw new NotSupportedException($"No rule provider can load '{fullExplicit}'. Expected a .yaml/.yml file.");
-            var loadedFromExplicit = provider is YamlRuleSetProvider ypExplicit
-                ? ypExplicit.LoadRules(fullExplicit, rootNamespace, presetTokensList, out yamlRootNamespace, out fileFingerprint)
-                : provider.LoadRules(fullExplicit);
+            IReadOnlyList<IArchitectureRule> loadedFromExplicit;
+            if (provider is YamlRuleSetProvider ypExplicit)
+            {
+                loadedFromExplicit = ypExplicit.LoadRules(fullExplicit, rootNamespace, presetTokensList, out yamlRootNamespace, out fileFingerprint, out var mergedExplicitPresets);
+                effectivePresetsForFingerprint = mergedExplicitPresets;
+            }
+            else
+            {
+                loadedFromExplicit = provider.LoadRules(fullExplicit);
+            }
             if (provider is not YamlRuleSetProvider && presetTokensList is { Count: > 0 })
             {
                 var seenPresets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -977,9 +995,16 @@ public sealed class ArchLensTools(
                 var provider = ruleProviders.FirstOrDefault(p => p.CanLoad(discoveredPath));
                 if (provider is not null)
                 {
-                    var loadedDiscovered = provider is YamlRuleSetProvider ypDisc
-                        ? ypDisc.LoadRules(discoveredPath, rootNamespace, null, out yamlRootNamespace, out fileFingerprint)
-                        : provider.LoadRules(discoveredPath);
+                    IReadOnlyList<IArchitectureRule> loadedDiscovered;
+                    if (provider is YamlRuleSetProvider ypDisc)
+                    {
+                        loadedDiscovered = ypDisc.LoadRules(discoveredPath, rootNamespace, null, out yamlRootNamespace, out fileFingerprint, out var mergedDiscPresets);
+                        effectivePresetsForFingerprint = mergedDiscPresets;
+                    }
+                    else
+                    {
+                        loadedDiscovered = provider.LoadRules(discoveredPath);
+                    }
                     if (loadedDiscovered.Count > 0)
                     {
                         rules.AddRange(loadedDiscovered);
@@ -995,7 +1020,7 @@ public sealed class ArchLensTools(
         }
 
         var fingerprint = configurationKnown
-            ? YamlRuleSetProvider.GetConfigurationFingerprint(fileFingerprint, presetTokensList,
+            ? YamlRuleSetProvider.GetConfigurationFingerprint(fileFingerprint, effectivePresetsForFingerprint,
                 string.IsNullOrWhiteSpace(rootNamespace) ? yamlRootNamespace : rootNamespace)
             : null;
         if (rules.Count > 0)

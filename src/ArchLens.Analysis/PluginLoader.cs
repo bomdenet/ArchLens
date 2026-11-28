@@ -15,10 +15,12 @@ public static class PluginLoader
 
     private static readonly HashSet<string> ReservedMetricNames = new(StringComparer.OrdinalIgnoreCase)
     {
-        "complexity", "cyclomatic_complexity", "max_method_cyclomatic_complexity", "total_cyclomatic_complexity", "total_complexity",
+        "complexity", "cyclomatic", "cyclomatic_complexity", "max_method_cyclomatic_complexity",
+        "total_cyclomatic_complexity", "total_complexity", "total_cyclomatic",
         "cognitive", "cognitive_complexity", "max_method_cognitive_complexity", "total_cognitive_complexity", "total_cognitive",
-        "lcom4", "cohesion", "coupling", "efferent_coupling", "ce", "afferent", "afferent_coupling", "ca",
-        "instability", "distance", "lines", "line_count", "loc", "ctor", "constructor_params", "ctor_params", "god_class"
+        "lcom4", "cohesion", "coupling", "efferent", "efferent_coupling", "ce", "afferent", "afferent_coupling", "ca",
+        "instability", "distance", "lines", "line_count", "loc", "size", "ctor", "constructor_params", "ctor_params",
+        "god_class", "godclass"
     };
 
     private static readonly HashSet<string> HostAssemblyPrefixes = new(StringComparer.OrdinalIgnoreCase)

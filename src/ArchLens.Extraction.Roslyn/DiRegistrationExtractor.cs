@@ -229,7 +229,7 @@ internal static class DiRegistrationExtractor
                     }
 
                     var isTryAdd = methodName.StartsWith("TryAdd", StringComparison.Ordinal);
-                    var branchScope = GetBranchScopeKey(tree.FilePath, invocation);
+                    var branchScope = GetBranchScopeKey(tree.FilePath, rootDir, invocation);
                     var owner = GetEnclosingDiOwner(invocation, tree, semanticModel);
                     if (methodName == "AddHttpClient")
                     {
@@ -258,7 +258,7 @@ internal static class DiRegistrationExtractor
                         var isTryAdd = methodName.Equals("TryAdd", StringComparison.Ordinal);
                         var isReplace = methodName.Equals("Replace", StringComparison.Ordinal);
                         var isTryAddEnum = methodName.Equals("TryAddEnumerable", StringComparison.Ordinal);
-                        var branchScope = GetBranchScopeKey(tree.FilePath, invocation);
+                        var branchScope = GetBranchScopeKey(tree.FilePath, rootDir, invocation);
                         var owner = GetEnclosingDiOwner(invocation, tree, semanticModel);
                         GetOrCreateSteps(owner).Add(new DiOwnerStep([descriptorReg], branchScope, isTryAdd, isReplace, HelperTarget: null, IsTryAddEnumerable: isTryAddEnum));
                     }
@@ -268,7 +268,7 @@ internal static class DiRegistrationExtractor
                     var removeInfo = TryExtractRemoveCall(invocation, methodName, semanticModel);
                     if (removeInfo.HasValue)
                     {
-                        var branchScope = GetBranchScopeKey(tree.FilePath, invocation);
+                        var branchScope = GetBranchScopeKey(tree.FilePath, rootDir, invocation);
                         var owner = GetEnclosingDiOwner(invocation, tree, semanticModel);
                         if (removeInfo.Value.ServiceTypeId is not null)
                         {
@@ -530,8 +530,21 @@ internal static class DiRegistrationExtractor
         return false;
     }
 
-    private static string GetBranchScopeKey(string filePath, SyntaxNode node)
+    private static string GetBranchScopeKey(string filePath, string rootDir, SyntaxNode node)
     {
+        var relativePath = filePath;
+        if (!string.IsNullOrWhiteSpace(rootDir) && !string.IsNullOrWhiteSpace(filePath))
+        {
+            try
+            {
+                relativePath = Path.GetRelativePath(rootDir, filePath).Replace('\\', '/');
+            }
+            catch
+            {
+                relativePath = filePath.Replace('\\', '/');
+            }
+        }
+
         var segments = new List<string>();
         for (SyntaxNode? cur = node; cur is not null; cur = cur.Parent)
         {
@@ -557,7 +570,7 @@ internal static class DiRegistrationExtractor
         }
 
         segments.Reverse();
-        return segments.Count == 0 ? filePath : $"{filePath}|{string.Join("/", segments)}";
+        return segments.Count == 0 ? relativePath : $"{relativePath}|{string.Join("/", segments)}";
     }
 
     private static bool IsSameOrEnclosingBranch(string priorScope, string currentScope)
@@ -997,10 +1010,18 @@ internal static class DiRegistrationExtractor
             ImplementationTypeId: implTypeId,
             Lifetime: lifetime,
             RegisteredByTypeId: registeredBy,
-            Location: SymbolDependencyExtractor.ToSourceLocation(invocation.GetLocation(), rootDir),
+            Location: GetInvocationLocation(invocation, rootDir),
             ProjectName: projectName,
             ServiceKey: serviceKey,
             ContainerScope: containerScope);
+    }
+
+    private static SourceLocation? GetInvocationLocation(InvocationExpressionSyntax invocation, string rootDir)
+    {
+        var location = invocation.Expression is MemberAccessExpressionSyntax ma
+            ? ma.Name.GetLocation()
+            : invocation.GetLocation();
+        return SymbolDependencyExtractor.ToSourceLocation(location, rootDir);
     }
 
     private static List<DiRegistration> TryExtractDiRegistrations(
@@ -1043,7 +1064,7 @@ internal static class DiRegistrationExtractor
             if (methodName == "AddHttpClient")
             {
                 var nonGenRegisteredBy = GetCanonicalRegisteredByTypeId(invocation, semanticModel, projectName);
-                var nonGenLoc = SymbolDependencyExtractor.ToSourceLocation(invocation.GetLocation(), rootDir);
+                var nonGenLoc = GetInvocationLocation(invocation, rootDir);
                 var nonGenScope = TryExtractContainerScope(invocation, semanticModel);
                 return
                 [
@@ -1067,7 +1088,7 @@ internal static class DiRegistrationExtractor
         }
 
         var registeredBy = GetCanonicalRegisteredByTypeId(invocation, semanticModel, projectName);
-        var loc = SymbolDependencyExtractor.ToSourceLocation(invocation.GetLocation(), rootDir);
+        var loc = GetInvocationLocation(invocation, rootDir);
         var containerScope = TryExtractContainerScope(invocation, semanticModel);
 
         // EF Core AddDbContext<TContext>(optionsAction, contextLifetime, optionsLifetime) registers TContext with contextLifetime

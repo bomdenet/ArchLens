@@ -600,7 +600,11 @@ public sealed class WorkspaceSessionManager : IDisposable
 
         var opt = options ?? new ExtractionOptions();
         var cats = opt.AnalyzerCategories is { Count: > 0 }
-            ? string.Join(",", opt.AnalyzerCategories.OrderBy(c => c, StringComparer.OrdinalIgnoreCase))
+            ? string.Join(",", opt.AnalyzerCategories
+                .Where(c => !string.IsNullOrWhiteSpace(c))
+                .Select(c => c.Trim().ToLowerInvariant())
+                .Distinct(StringComparer.Ordinal)
+                .OrderBy(c => c, StringComparer.Ordinal))
             : string.Empty;
         var rawBackend = !string.IsNullOrWhiteSpace(resolvedBackendName)
             ? resolvedBackendName.Trim().ToLowerInvariant()

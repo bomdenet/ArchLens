@@ -395,13 +395,48 @@ internal static class SymbolDependencyExtractor
         ExtractTypeBodyDependencies(sourceType, sourceId, knownTypeIds, rootDir, getSemanticModel, aggregator, includeGenerated);
     }
 
+    public static string? ResolveKnownMethodId(
+        IMethodSymbol targetMethod,
+        HashSet<string> knownMethodIds,
+        IReadOnlyDictionary<string, string>? projectNameByAssemblyName = null)
+    {
+        var raw = GetMethodId(targetMethod);
+        if (knownMethodIds.Contains(raw))
+        {
+            return raw;
+        }
+
+        var asmName = targetMethod.ContainingAssembly?.Name;
+        if (asmName is not null)
+        {
+            if (projectNameByAssemblyName is not null &&
+                projectNameByAssemblyName.TryGetValue(asmName, out var projName))
+            {
+                var qualified = $"{projName}::{raw}";
+                if (knownMethodIds.Contains(qualified))
+                {
+                    return qualified;
+                }
+            }
+
+            var asmQualified = $"{asmName}::{raw}";
+            if (knownMethodIds.Contains(asmQualified))
+            {
+                return asmQualified;
+            }
+        }
+
+        return null;
+    }
+
     public static void ExtractMethodDependencies(
         IMethodSymbol sourceMethod,
         string sourceMethodId,
         HashSet<string> knownMethodIds,
         string rootDir,
         Func<SyntaxTree, SemanticModel> getSemanticModel,
-        Dictionary<(string From, string To, DependencyKind Kind), (int Weight, SourceLocation? Location)> aggregator)
+        Dictionary<(string From, string To, DependencyKind Kind), (int Weight, SourceLocation? Location)> aggregator,
+        IReadOnlyDictionary<string, string>? projectNameByAssemblyName = null)
     {
         var impl = ResolveImplementation(sourceMethod);
 
@@ -416,7 +451,7 @@ internal static class SymbolDependencyExtractor
 
             foreach (var root in roots)
             {
-                WalkMethodBodyDependencies(root, sourceMethodId, knownMethodIds, rootDir, semanticModel, aggregator);
+                WalkMethodBodyDependencies(root, sourceMethodId, knownMethodIds, rootDir, semanticModel, aggregator, projectNameByAssemblyName);
             }
         }
     }
@@ -554,7 +589,8 @@ internal static class SymbolDependencyExtractor
         HashSet<string> knownMethodIds,
         string rootDir,
         SemanticModel semanticModel,
-        Dictionary<(string From, string To, DependencyKind Kind), (int Weight, SourceLocation? Location)> aggregator)
+        Dictionary<(string From, string To, DependencyKind Kind), (int Weight, SourceLocation? Location)> aggregator,
+        IReadOnlyDictionary<string, string>? projectNameByAssemblyName = null)
     {
         foreach (var node in root.DescendantNodesAndSelf(descendIntoChildren: n =>
                      (ReferenceEquals(n, root) || n is not BaseTypeDeclarationSyntax) && !IsNameofInvocation(n)))
@@ -569,8 +605,8 @@ internal static class SymbolDependencyExtractor
                     {
                         var invLoc = ToSourceLocation(invocation.GetLocation(), rootDir);
                         RecordMethodTarget(sourceMethodId, invoked, DependencyKind.MethodCall,
-                            invLoc, knownMethodIds, aggregator);
-                        TryRecordReflectedMethodTarget(invocation, invoked, sourceMethodId, invLoc, semanticModel, knownMethodIds, aggregator);
+                            invLoc, knownMethodIds, aggregator, projectNameByAssemblyName);
+                        TryRecordReflectedMethodTarget(invocation, invoked, sourceMethodId, invLoc, semanticModel, knownMethodIds, aggregator, projectNameByAssemblyName);
                     }
                     break;
 
@@ -579,7 +615,7 @@ internal static class SymbolDependencyExtractor
                         binOp.MethodKind is MethodKind.UserDefinedOperator or MethodKind.Conversion)
                     {
                         RecordMethodTarget(sourceMethodId, binOp, DependencyKind.MethodCall,
-                            ToSourceLocation(binExpr.GetLocation(), rootDir), knownMethodIds, aggregator);
+                            ToSourceLocation(binExpr.GetLocation(), rootDir), knownMethodIds, aggregator, projectNameByAssemblyName);
                     }
                     break;
 
@@ -588,7 +624,7 @@ internal static class SymbolDependencyExtractor
                         prefixOp.MethodKind is MethodKind.UserDefinedOperator or MethodKind.Conversion)
                     {
                         RecordMethodTarget(sourceMethodId, prefixOp, DependencyKind.MethodCall,
-                            ToSourceLocation(prefixExpr.GetLocation(), rootDir), knownMethodIds, aggregator);
+                            ToSourceLocation(prefixExpr.GetLocation(), rootDir), knownMethodIds, aggregator, projectNameByAssemblyName);
                     }
                     break;
 
@@ -597,7 +633,7 @@ internal static class SymbolDependencyExtractor
                         postfixOp.MethodKind is MethodKind.UserDefinedOperator or MethodKind.Conversion)
                     {
                         RecordMethodTarget(sourceMethodId, postfixOp, DependencyKind.MethodCall,
-                            ToSourceLocation(postfixExpr.GetLocation(), rootDir), knownMethodIds, aggregator);
+                            ToSourceLocation(postfixExpr.GetLocation(), rootDir), knownMethodIds, aggregator, projectNameByAssemblyName);
                     }
                     break;
 
@@ -606,7 +642,7 @@ internal static class SymbolDependencyExtractor
                         assignOp.MethodKind is MethodKind.UserDefinedOperator or MethodKind.Conversion)
                     {
                         RecordMethodTarget(sourceMethodId, assignOp, DependencyKind.MethodCall,
-                            ToSourceLocation(assignExpr.GetLocation(), rootDir), knownMethodIds, aggregator);
+                            ToSourceLocation(assignExpr.GetLocation(), rootDir), knownMethodIds, aggregator, projectNameByAssemblyName);
                     }
                     break;
 
@@ -614,7 +650,7 @@ internal static class SymbolDependencyExtractor
                     if (semanticModel.GetSymbolInfo(ctorInit).Symbol is IMethodSymbol chainedCtor)
                     {
                         RecordMethodTarget(sourceMethodId, chainedCtor, DependencyKind.MethodCall,
-                            ToSourceLocation(ctorInit.GetLocation(), rootDir), knownMethodIds, aggregator);
+                            ToSourceLocation(ctorInit.GetLocation(), rootDir), knownMethodIds, aggregator, projectNameByAssemblyName);
                     }
                     break;
 
@@ -622,7 +658,7 @@ internal static class SymbolDependencyExtractor
                     if (semanticModel.GetSymbolInfo(primaryBase).Symbol is IMethodSymbol baseCtor)
                     {
                         RecordMethodTarget(sourceMethodId, baseCtor, DependencyKind.MethodCall,
-                            ToSourceLocation(primaryBase.GetLocation(), rootDir), knownMethodIds, aggregator);
+                            ToSourceLocation(primaryBase.GetLocation(), rootDir), knownMethodIds, aggregator, projectNameByAssemblyName);
                     }
                     break;
 
@@ -630,7 +666,7 @@ internal static class SymbolDependencyExtractor
                     if (semanticModel.GetSymbolInfo(creation).Symbol is IMethodSymbol ctor)
                     {
                         RecordMethodTarget(sourceMethodId, ctor, DependencyKind.ObjectCreation,
-                            ToSourceLocation(creation.GetLocation(), rootDir), knownMethodIds, aggregator);
+                            ToSourceLocation(creation.GetLocation(), rootDir), knownMethodIds, aggregator, projectNameByAssemblyName);
                     }
                     break;
 
@@ -638,7 +674,7 @@ internal static class SymbolDependencyExtractor
                     if (semanticModel.GetSymbolInfo(implicitCreation).Symbol is IMethodSymbol implicitCtor)
                     {
                         RecordMethodTarget(sourceMethodId, implicitCtor, DependencyKind.ObjectCreation,
-                            ToSourceLocation(implicitCreation.GetLocation(), rootDir), knownMethodIds, aggregator);
+                            ToSourceLocation(implicitCreation.GetLocation(), rootDir), knownMethodIds, aggregator, projectNameByAssemblyName);
                     }
                     break;
 
@@ -646,7 +682,7 @@ internal static class SymbolDependencyExtractor
                     if (semanticModel.GetSymbolInfo(simpleName).Symbol is IMethodSymbol methodGroup)
                     {
                         RecordMethodTarget(sourceMethodId, methodGroup, DependencyKind.MethodCall,
-                            ToSourceLocation(simpleName.GetLocation(), rootDir), knownMethodIds, aggregator);
+                            ToSourceLocation(simpleName.GetLocation(), rootDir), knownMethodIds, aggregator, projectNameByAssemblyName);
                     }
                     break;
 
@@ -655,7 +691,7 @@ internal static class SymbolDependencyExtractor
                         castConv.MethodKind == MethodKind.Conversion)
                     {
                         RecordMethodTarget(sourceMethodId, castConv, DependencyKind.MethodCall,
-                            ToSourceLocation(castExpr.GetLocation(), rootDir), knownMethodIds, aggregator);
+                            ToSourceLocation(castExpr.GetLocation(), rootDir), knownMethodIds, aggregator, projectNameByAssemblyName);
                     }
                     break;
             }
@@ -666,7 +702,7 @@ internal static class SymbolDependencyExtractor
                 if (conv.IsUserDefined && conv.MethodSymbol is { } userConv)
                 {
                     RecordMethodTarget(sourceMethodId, userConv, DependencyKind.MethodCall,
-                        ToSourceLocation(convExpr.GetLocation(), rootDir), knownMethodIds, aggregator);
+                        ToSourceLocation(convExpr.GetLocation(), rootDir), knownMethodIds, aggregator, projectNameByAssemblyName);
                 }
             }
         }
@@ -707,10 +743,11 @@ internal static class SymbolDependencyExtractor
         DependencyKind kind,
         SourceLocation? location,
         HashSet<string> knownMethodIds,
-        Dictionary<(string From, string To, DependencyKind Kind), (int Weight, SourceLocation? Location)> aggregator)
+        Dictionary<(string From, string To, DependencyKind Kind), (int Weight, SourceLocation? Location)> aggregator,
+        IReadOnlyDictionary<string, string>? projectNameByAssemblyName = null)
     {
-        var targetId = GetMethodId(targetMethod);
-        if (!string.Equals(sourceMethodId, targetId, StringComparison.Ordinal) && knownMethodIds.Contains(targetId))
+        var targetId = ResolveKnownMethodId(targetMethod, knownMethodIds, projectNameByAssemblyName);
+        if (targetId is not null && !string.Equals(sourceMethodId, targetId, StringComparison.Ordinal))
         {
             AddEdge(aggregator, sourceMethodId, targetId, kind, location);
         }
@@ -723,7 +760,8 @@ internal static class SymbolDependencyExtractor
         SourceLocation? invLoc,
         SemanticModel semanticModel,
         HashSet<string> knownMethodIds,
-        Dictionary<(string From, string To, DependencyKind Kind), (int Weight, SourceLocation? Location)> aggregator)
+        Dictionary<(string From, string To, DependencyKind Kind), (int Weight, SourceLocation? Location)> aggregator,
+        IReadOnlyDictionary<string, string>? projectNameByAssemblyName = null)
     {
         if (invoked.Name is not ("GetMethod" or "GetRuntimeMethod" or "GetMember") ||
             invoked.ContainingType?.ToDisplayString() is not ("System.Type" or "System.Reflection.RuntimeReflectionExtensions") ||
@@ -763,7 +801,7 @@ internal static class SymbolDependencyExtractor
             var matched = false;
             foreach (var member in cur.GetMembers(methodName).OfType<IMethodSymbol>())
             {
-                RecordMethodTarget(sourceMethodId, member, DependencyKind.MethodCall, invLoc, knownMethodIds, aggregator);
+                RecordMethodTarget(sourceMethodId, member, DependencyKind.MethodCall, invLoc, knownMethodIds, aggregator, projectNameByAssemblyName);
                 matched = true;
             }
             if (matched)

@@ -111,10 +111,10 @@ internal static partial class RazorMetadataScanner
     [GeneratedRegex(@"\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>\r\n]+>)?\s*\(", RegexOptions.CultureInvariant)]
     private static partial Regex DirectCallRegex();
 
-    [GeneratedRegex(@"@on[a-z]+(?::[a-z]+)?\s*=\s*""\s*@?([A-Za-z_][A-Za-z0-9_]*)\s*""", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"@on[a-z]+(?::[a-z]+)?\s*=\s*""\s*@?(?:\(\s*)?([A-Za-z_][A-Za-z0-9_]*)(?:\s*\))?\s*""", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex RazorEventHandlerRegex();
 
-    [GeneratedRegex(@"@on[a-z]+(?::[a-z]+)?\s*=\s*""\s*@?(?:[A-Za-z_][A-Za-z0-9_]*\.)+([A-Za-z_][A-Za-z0-9_]*)\s*""", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"@on[a-z]+(?::[a-z]+)?\s*=\s*""\s*@?(?:\(\s*)?(?:[A-Za-z_][A-Za-z0-9_]*\.)+([A-Za-z_][A-Za-z0-9_]*)(?:\s*\))?\s*""", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex RazorQualifiedEventHandlerRegex();
 
     // Match Blazor component parameter / directive attributes (PascalCase parameters like OnClick="..." or @bind/@ref),
@@ -1405,12 +1405,29 @@ internal static partial class RazorMetadataScanner
 
                     if (qc.IsObjectCreation)
                     {
+                        var creationLoc = new SourceLocation(comp.RelativePath, qc.Line, 1);
                         SymbolDependencyExtractor.AddEdge(
                             edgeAggregator,
                             comp.TypeId,
                             resolvedReceiver,
                             DependencyKind.ObjectCreation,
-                            new SourceLocation(comp.RelativePath, qc.Line, 1));
+                            creationLoc);
+                        if (methodsByOwnerAndName.TryGetValue((resolvedReceiver, ".ctor"), out var ctorIndices))
+                        {
+                            foreach (var idx in ctorIndices)
+                            {
+                                var ctorNode = nodes[idx];
+                                if (!string.Equals(rm.MethodId, ctorNode.Id, StringComparison.Ordinal))
+                                {
+                                    SymbolDependencyExtractor.AddEdge(
+                                        edgeAggregator,
+                                        rm.MethodId,
+                                        ctorNode.Id,
+                                        DependencyKind.ObjectCreation,
+                                        creationLoc);
+                                }
+                            }
+                        }
                     }
 
                     foreach (var targetTypeId in targetTypes)
@@ -1453,6 +1470,13 @@ internal static partial class RazorMetadataScanner
                             resolvedReceiver,
                             DependencyKind.ObjectCreation,
                             callLoc);
+                        if (methodsByOwnerAndName.TryGetValue((resolvedReceiver, ".ctor"), out var ctorIndices))
+                        {
+                            foreach (var idx in ctorIndices)
+                            {
+                                AddCaller(callersByMethodIndex, idx, comp.TypeId);
+                            }
+                        }
                     }
 
                     var targetTypes = new HashSet<string>(StringComparer.Ordinal);
@@ -1882,7 +1906,194 @@ internal static partial class RazorMetadataScanner
         return Math.Max(1, count);
     }
 
-    private static List<string> EnumerateRazorFiles(string projectDir)
+    public static void MarkCshtmlViewReferences(
+        IReadOnlyList<(string ProjectName, string? ProjectFilePath)> projects,
+        List<CodeNode> nodes,
+        HashSet<string> knownTypeIds)
+    {
+        if (projects.Count == 0 || nodes.Count == 0)
+        {
+            return;
+        }
+
+        var typeIndexById = new Dictionary<string, int>(StringComparer.Ordinal);
+        var typeIdsBySimpleName = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        var methodIndicesByOwnerAndName = new Dictionary<(string OwnerId, string Name), List<int>>();
+        var methodIndicesByName = new Dictionary<string, List<int>>(StringComparer.Ordinal);
+
+        for (var i = 0; i < nodes.Count; i++)
+        {
+            var n = nodes[i];
+            if (n.Kind == NodeKind.Type)
+            {
+                typeIndexById[n.Id] = i;
+                var simple = n.Name;
+                var lt = simple.IndexOf('<');
+                if (lt > 0) simple = simple[..lt];
+                if (!typeIdsBySimpleName.TryGetValue(simple, out var list))
+                {
+                    list = [];
+                    typeIdsBySimpleName[simple] = list;
+                }
+                list.Add(n.Id);
+            }
+            else if (n.Kind == NodeKind.Method && !string.IsNullOrEmpty(n.ContainingTypeId))
+            {
+                var key = (n.ContainingTypeId, n.Name);
+                if (!methodIndicesByOwnerAndName.TryGetValue(key, out var list))
+                {
+                    list = [];
+                    methodIndicesByOwnerAndName[key] = list;
+                }
+                list.Add(i);
+                if (!methodIndicesByName.TryGetValue(n.Name, out var byName))
+                {
+                    byName = [];
+                    methodIndicesByName[n.Name] = byName;
+                }
+                byName.Add(i);
+            }
+        }
+
+        var markedNodeIndices = new HashSet<int>();
+
+        foreach (var (_, projectFilePath) in projects)
+        {
+            if (string.IsNullOrWhiteSpace(projectFilePath)) continue;
+            var projectDir = Path.GetDirectoryName(Path.GetFullPath(projectFilePath));
+            if (string.IsNullOrWhiteSpace(projectDir) || !Directory.Exists(projectDir)) continue;
+
+            var cshtmlFiles = EnumerateFilesByExtension(projectDir, ".cshtml");
+            if (cshtmlFiles.Count == 0) continue;
+
+            var viewImportsByDir = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+            foreach (var f in cshtmlFiles)
+            {
+                if (Path.GetFileName(f).Equals("_ViewImports.cshtml", StringComparison.OrdinalIgnoreCase))
+                {
+                    try
+                    {
+                        var dir = Path.GetDirectoryName(f) ?? projectDir;
+                        viewImportsByDir[dir] = ExtractUsings(File.ReadAllText(f));
+                    }
+                    catch { }
+                }
+            }
+
+            foreach (var file in cshtmlFiles)
+            {
+                if (Path.GetFileName(file).Equals("_ViewImports.cshtml", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                string content;
+                try { content = File.ReadAllText(file); }
+                catch { continue; }
+
+                var usings = CollectEffectiveUsings(file, projectDir, viewImportsByDir, content);
+
+                string? ResolveCshtmlType(string rawType)
+                {
+                    var candidate = rawType.Trim().TrimEnd('?');
+                    var lt = candidate.IndexOf('<');
+                    if (lt > 0) candidate = candidate[..lt].Trim();
+                    if (string.IsNullOrWhiteSpace(candidate)) return null;
+                    if (knownTypeIds.Contains(candidate)) return candidate;
+                    foreach (var u in usings)
+                    {
+                        var qualified = $"{u}.{candidate}";
+                        if (knownTypeIds.Contains(qualified)) return qualified;
+                    }
+                    if (typeIdsBySimpleName.TryGetValue(candidate, out var matches) && matches.Count == 1)
+                    {
+                        return matches[0];
+                    }
+                    return null;
+                }
+
+                var modelTypes = new HashSet<string>(StringComparer.Ordinal);
+                foreach (Match m in System.Text.RegularExpressions.Regex.Matches(content, @"@model\s+([A-Za-z_][A-Za-z0-9_.<>,\s]*)", RegexOptions.CultureInvariant))
+                {
+                    var resolved = ResolveCshtmlType(m.Groups[1].Value);
+                    if (resolved is not null && typeIndexById.TryGetValue(resolved, out var tidx))
+                    {
+                        markedNodeIndices.Add(tidx);
+                        modelTypes.Add(resolved);
+                    }
+                }
+
+                foreach (Match m in InjectDirectiveRegex().Matches(content))
+                {
+                    var resolved = ResolveCshtmlType(m.Groups[1].Value);
+                    if (resolved is not null && typeIndexById.TryGetValue(resolved, out var tidx))
+                    {
+                        markedNodeIndices.Add(tidx);
+                    }
+                }
+
+                // Static or type-qualified accesses in .cshtml (e.g. ManageNavPages.IndexNavClass(ViewContext), ViewData[ManageNavPages.ActivePage])
+                foreach (Match m in System.Text.RegularExpressions.Regex.Matches(content, @"\b([A-Z][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\s*(\()?", RegexOptions.CultureInvariant))
+                {
+                    var receiver = m.Groups[1].Value;
+                    var member = m.Groups[2].Value;
+                    var isCall = m.Groups[3].Success;
+                    if (receiver == "Model")
+                    {
+                        if (isCall)
+                        {
+                            foreach (var mt in modelTypes)
+                            {
+                                if (methodIndicesByOwnerAndName.TryGetValue((mt, member), out var mIndices))
+                                {
+                                    foreach (var mi in mIndices) markedNodeIndices.Add(mi);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+
+                    var resolved = ResolveCshtmlType(receiver);
+                    if (resolved is not null && typeIndexById.TryGetValue(resolved, out var tidx))
+                    {
+                        markedNodeIndices.Add(tidx);
+                        if (isCall && methodIndicesByOwnerAndName.TryGetValue((resolved, member), out var mIndices))
+                        {
+                            foreach (var mi in mIndices) markedNodeIndices.Add(mi);
+                        }
+                    }
+                }
+
+                // Chained calls on Model properties (e.g. @Model.BasketModel.Total())
+                if (modelTypes.Count > 0)
+                {
+                    foreach (Match m in System.Text.RegularExpressions.Regex.Matches(content, @"\bModel(?:\.[A-Za-z_][A-Za-z0-9_]*)+\.([A-Za-z_][A-Za-z0-9_]*)\s*\(", RegexOptions.CultureInvariant))
+                    {
+                        var methodName = m.Groups[1].Value;
+                        if (methodIndicesByName.TryGetValue(methodName, out var mIndices) && mIndices.Count <= 3)
+                        {
+                            foreach (var mi in mIndices) markedNodeIndices.Add(mi);
+                        }
+                    }
+                }
+            }
+        }
+
+        foreach (var idx in markedNodeIndices)
+        {
+            var n = nodes[idx];
+            var updatedMeta = n.Metadata is not null
+                ? new Dictionary<string, string>(n.Metadata, StringComparer.Ordinal)
+                : new Dictionary<string, string>(StringComparer.Ordinal);
+            updatedMeta["referencedByRazorView"] = "true";
+            nodes[idx] = n with { Metadata = updatedMeta };
+        }
+    }
+
+    private static List<string> EnumerateRazorFiles(string projectDir) =>
+        EnumerateFilesByExtension(projectDir, ".razor");
+
+    private static List<string> EnumerateFilesByExtension(string projectDir, string extension)
     {
         var results = new List<string>();
         var stack = new Stack<string>();
@@ -1895,7 +2106,7 @@ internal static partial class RazorMetadataScanner
             {
                 foreach (var file in Directory.EnumerateFiles(dir))
                 {
-                    if (file.EndsWith(".razor", StringComparison.OrdinalIgnoreCase))
+                    if (file.EndsWith(extension, StringComparison.OrdinalIgnoreCase))
                     {
                         results.Add(file);
                     }

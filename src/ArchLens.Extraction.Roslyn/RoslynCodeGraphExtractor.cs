@@ -257,7 +257,7 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
         {
             new(ExtractionDiagnosticSeverity.Info,
                 $"Incremental re-extraction of {dirtyProjectNames.Count}/{previousSnapshot.Graph.Projects.Count} project(s): {string.Join(", ", dirtyProjectNames.OrderBy(x => x, StringComparer.Ordinal))}.",
-                "IncrementalExtractor")
+                "IncrementalExtraction")
         };
 
         var workspaces = new List<MSBuildWorkspace>();
@@ -512,11 +512,15 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
         List<ExtractionDiagnostic> diagnostics)
     {
         var chosenAll = new List<SelectedProject>();
-        var matchedRequestedTfmCount = 0;
-        var availableTfms = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var matchedRequestedByPath = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        var availableTfmsByPath = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
 
         foreach (var group in projects.GroupBy(p => p.FilePath ?? p.Name, StringComparer.OrdinalIgnoreCase))
         {
+            var groupKey = group.Key;
+            var groupTfms = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            availableTfmsByPath[groupKey] = groupTfms;
+
             var meta = group.First().FilePath is { } fp && projectMetaByPath.TryGetValue(fp, out var m)
                 ? m
                 : null;
@@ -524,7 +528,7 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
             {
                 foreach (var tf in meta.TargetFrameworks)
                 {
-                    if (!string.IsNullOrWhiteSpace(tf)) availableTfms.Add(tf);
+                    if (!string.IsNullOrWhiteSpace(tf)) groupTfms.Add(tf);
                 }
             }
 
@@ -532,7 +536,7 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
                 .Select(p =>
                 {
                     var tfm = CsprojMetadataReader.DetectProjectTargetFramework(p, meta);
-                    if (!string.IsNullOrWhiteSpace(tfm)) availableTfms.Add(tfm);
+                    if (!string.IsNullOrWhiteSpace(tfm)) groupTfms.Add(tfm);
                     var normalizedName = CsprojMetadataReader.NormalizeProjectName(p.Name, tfm);
                     return new SelectedProject(p, normalizedName, tfm);
                 })
@@ -546,35 +550,20 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
                 if (match is not null)
                 {
                     chosen = match;
-                    matchedRequestedTfmCount++;
+                    matchedRequestedByPath[groupKey] = true;
                 }
                 else
                 {
-                    chosen = candidates[0];
-                    diagnostics.Add(new ExtractionDiagnostic(
-                        ExtractionDiagnosticSeverity.Warning,
-                        $"Requested TargetFramework '{options.TargetFramework}' did not match '{chosen.NormalizedName}' (loaded '{chosen.TargetFramework ?? "default"}'); analyzed '{chosen.TargetFramework ?? "default"}' instead.",
-                        chosen.NormalizedName));
+                    chosen = SelectBestDefaultTfmCandidate(candidates);
+                    matchedRequestedByPath[groupKey] = false;
                 }
             }
             else
             {
-                chosen = candidates[0];
+                chosen = SelectBestDefaultTfmCandidate(candidates);
             }
 
             chosenAll.Add(chosen);
-        }
-
-        if (!string.IsNullOrWhiteSpace(options.TargetFramework) &&
-            chosenAll.Count > 0 &&
-            matchedRequestedTfmCount == 0)
-        {
-            var availText = availableTfms.Count > 0
-                ? $" Available target frameworks: {string.Join(", ", availableTfms.OrderBy(t => t, StringComparer.OrdinalIgnoreCase))}."
-                : string.Empty;
-            throw new ArgumentException(
-                $"Requested targetFramework '{options.TargetFramework}' did not match any project in the target.{availText}",
-                nameof(options.TargetFramework));
         }
 
         // Disambiguate projects with distinct .csproj paths that share the same file-stem NormalizedName
@@ -746,8 +735,108 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
             }
         }
 
+        // Validate --tfm and emit fallback diagnostics only against analyzed projects (after test exclusion).
+        if (!string.IsNullOrWhiteSpace(options.TargetFramework) && selected.Count > 0)
+        {
+            var matchedSelected = 0;
+            var selectedAvailableTfms = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var sel in selected)
+            {
+                var key = sel.Project.FilePath ?? sel.Project.Name;
+                if (availableTfmsByPath.TryGetValue(key, out var tfms))
+                {
+                    foreach (var t in tfms) selectedAvailableTfms.Add(t);
+                }
+                if (matchedRequestedByPath.TryGetValue(key, out var matched) && matched)
+                {
+                    matchedSelected++;
+                }
+            }
+
+            if (matchedSelected == 0)
+            {
+                var availText = selectedAvailableTfms.Count > 0
+                    ? $" Available target frameworks: {string.Join(", ", selectedAvailableTfms.OrderBy(t => t, StringComparer.OrdinalIgnoreCase))}."
+                    : string.Empty;
+                throw new ArgumentException(
+                    $"Requested targetFramework '{options.TargetFramework}' did not match any project in the target.{availText}",
+                    nameof(options.TargetFramework));
+            }
+
+            foreach (var sel in selected)
+            {
+                var key = sel.Project.FilePath ?? sel.Project.Name;
+                if (!matchedRequestedByPath.TryGetValue(key, out var matched) || !matched)
+                {
+                    diagnostics.Add(new ExtractionDiagnostic(
+                        ExtractionDiagnosticSeverity.Warning,
+                        $"Requested TargetFramework '{options.TargetFramework}' did not match '{sel.NormalizedName}' (loaded '{sel.TargetFramework ?? "default"}'); analyzed '{sel.TargetFramework ?? "default"}' instead.",
+                        sel.NormalizedName));
+                }
+            }
+        }
+
         return (selected, excludedTestCount, directTestProjects, testSupportProjects);
     }
+
+    private static SelectedProject SelectBestDefaultTfmCandidate(List<SelectedProject> candidates)
+    {
+        if (candidates.Count <= 1)
+        {
+            return candidates[0];
+        }
+
+        var maxSupportedMajor = Math.Max(Environment.Version.Major, 10);
+        return candidates
+            .Select((c, idx) => (Candidate: c, Score: ScoreTfmForDefaultSelection(c.TargetFramework, maxSupportedMajor), Index: idx))
+            .OrderByDescending(x => x.Score)
+            .ThenBy(x => x.Index)
+            .First()
+            .Candidate;
+    }
+
+    private static int ScoreTfmForDefaultSelection(string? tfm, int maxSupportedMajor)
+    {
+        if (string.IsNullOrWhiteSpace(tfm)) return 0;
+        var lower = tfm.Trim().ToLowerInvariant();
+        var dash = lower.IndexOf('-');
+        var core = dash > 0 ? lower[..dash] : lower;
+        var hasPlatformSuffix = dash > 0;
+
+        // Modern .NET TFMs (net5.0..net10.0, net11.0): prefer highest SDK-compatible major; deprioritize future unsupported TFMs.
+        if (core.StartsWith("net", StringComparison.Ordinal) &&
+            !core.StartsWith("netstandard", StringComparison.Ordinal) &&
+            !core.StartsWith("netcoreapp", StringComparison.Ordinal) &&
+            core.Contains('.'))
+        {
+            var verPart = core[3..];
+            var dot = verPart.IndexOf('.');
+            if (dot > 0 &&
+                int.TryParse(verPart[..dot], out var major) &&
+                int.TryParse(verPart[(dot + 1)..], out var minor))
+            {
+                if (major <= maxSupportedMajor)
+                {
+                    return 10_000 + major * 100 + minor * 10 - (hasPlatformSuffix ? 1 : 0);
+                }
+                return 100 - major;
+            }
+        }
+
+        if (core.StartsWith("netstandard", StringComparison.Ordinal))
+        {
+            return 5_000;
+        }
+        if (core.StartsWith("netcoreapp", StringComparison.Ordinal))
+        {
+            return 4_000;
+        }
+        return 1_000;
+    }
+
+    private static bool IsUnsupportedNonLanguageProjectDiagnostic(string message) =>
+        !string.IsNullOrWhiteSpace(message) &&
+        message.Contains("is not associated with a language", StringComparison.OrdinalIgnoreCase);
 
     private static GraphLoadStatus BuildRoslynLoadStatus(
         List<SelectedProject> selectedProjects,
@@ -785,8 +874,13 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
                 continue;
             }
 
+            var syntaxFailure = diagnostics.FirstOrDefault(d =>
+                d.Source == "RoslynSyntax" &&
+                d.Severity >= ExtractionDiagnosticSeverity.Error &&
+                d.Message.StartsWith($"[{sel.NormalizedName}]", StringComparison.OrdinalIgnoreCase));
+
             var compilerFailure = diagnostics.FirstOrDefault(d =>
-                (d.Source == "RoslynSyntax" || d.Source == "RoslynCompiler") &&
+                d.Source == "RoslynCompiler" &&
                 d.Severity >= ExtractionDiagnosticSeverity.Error &&
                 d.Message.StartsWith($"[{sel.NormalizedName}]", StringComparison.OrdinalIgnoreCase));
 
@@ -794,12 +888,36 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
                 ? InspectProjectRestoreAssets(projPath)
                 : RestoreAssetsState.Unknown;
 
+            var hasPackageRefs = !string.IsNullOrWhiteSpace(projPath) &&
+                projectMetaByPath is not null &&
+                projectMetaByPath.TryGetValue(projPath, out var meta) &&
+                meta.PackageReferences.Count > 0;
+
             var matchingMsBuildDiags = diagnostics.Where(d =>
                 d.Source == "MSBuildWorkspace" &&
                 d.Severity >= ExtractionDiagnosticSeverity.Warning &&
                 ((!string.IsNullOrWhiteSpace(projPath) && d.Message.Contains(projPath, StringComparison.OrdinalIgnoreCase)) ||
                  (!string.IsNullOrWhiteSpace(projFileName) && d.Message.Contains(projFileName, StringComparison.OrdinalIgnoreCase))))
                 .ToList();
+
+            if (syntaxFailure is not null)
+            {
+                degradedSet.Add(sel.NormalizedName);
+                degradedDetails.Add(new DegradedProjectInfo(sel.NormalizedName, "SYNTAX_ERROR", syntaxFailure.Message));
+                continue;
+            }
+
+            // Check restore state before attributing RoslynCompiler errors (CS0234/CS0246 from missing NuGet refs) as COMPILE_ERROR.
+            if (assetsState == RestoreAssetsState.Failed || (hasPackageRefs && assetsState == RestoreAssetsState.Missing))
+            {
+                degradedSet.Add(sel.NormalizedName);
+                var msg = assetsState == RestoreAssetsState.Failed
+                    ? $"NuGet restore failed for '{sel.NormalizedName}' (obj/project.assets.json contains restore errors)."
+                    : $"NuGet restore required for '{sel.NormalizedName}': project declares PackageReference entries but obj/project.assets.json was not found.";
+                diagnostics.Add(new ExtractionDiagnostic(ExtractionDiagnosticSeverity.Warning, msg, "MSBuildWorkspace"));
+                degradedDetails.Add(new DegradedProjectInfo(sel.NormalizedName, "RESTORE_REQUIRED", msg));
+                continue;
+            }
 
             ExtractionDiagnostic? workspaceFailure = compilerFailure;
             if (workspaceFailure is null && matchingMsBuildDiags.Count > 0)
@@ -821,27 +939,10 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
                 degradedSet.Add(sel.NormalizedName);
                 degradedDetails.Add(workspaceFailure.Source switch
                 {
-                    "RoslynSyntax" => new DegradedProjectInfo(sel.NormalizedName, "SYNTAX_ERROR", workspaceFailure.Message),
                     "RoslynCompiler" => new DegradedProjectInfo(sel.NormalizedName, "COMPILE_ERROR", workspaceFailure.Message),
                     _ => ParseDegradedProjectInfo(sel.NormalizedName, workspaceFailure.Message, projPath)
                 });
                 continue;
-            }
-
-            // Proactively flag unrestored PackageReference projects (missing or error-logged obj/project.assets.json)
-            // even when MSBuildWorkspace compiled isolated C# without hitting a missing type reference.
-            var hasPackageRefs = !string.IsNullOrWhiteSpace(projPath) &&
-                projectMetaByPath is not null &&
-                projectMetaByPath.TryGetValue(projPath, out var meta) &&
-                meta.PackageReferences.Count > 0;
-            if (assetsState == RestoreAssetsState.Failed || (hasPackageRefs && assetsState == RestoreAssetsState.Missing))
-            {
-                degradedSet.Add(sel.NormalizedName);
-                var msg = assetsState == RestoreAssetsState.Failed
-                    ? $"NuGet restore failed for '{sel.NormalizedName}' (obj/project.assets.json contains restore errors)."
-                    : $"NuGet restore required for '{sel.NormalizedName}': project declares PackageReference entries but obj/project.assets.json was not found.";
-                diagnostics.Add(new ExtractionDiagnostic(ExtractionDiagnosticSeverity.Warning, msg, "MSBuildWorkspace"));
-                degradedDetails.Add(new DegradedProjectInfo(sel.NormalizedName, "RESTORE_REQUIRED", msg));
             }
         }
 
@@ -862,11 +963,13 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
             }
         }
 
-        // Also catch general MSBuild workspace failures that did not match a specific loaded project name
+        // Also catch general MSBuild workspace failures that did not match a specific loaded project name,
+        // excluding unsupported non-C# companion projects (e.g. docker-compose.dcproj, .sqlproj, .esproj).
         var hasUnattributedFailure = degradedSet.Count == 0 && diagnostics.Any(d =>
             d.Source == "MSBuildWorkspace" &&
             d.Severity >= ExtractionDiagnosticSeverity.Warning &&
-            !nonFatalWorkspaceDiagnostics.Contains(d));
+            !nonFatalWorkspaceDiagnostics.Contains(d) &&
+            !IsUnsupportedNonLanguageProjectDiagnostic(d.Message));
 
         var expected = selectedProjects.Count + missingCount;
         var degradedCount = degradedSet.Count;
@@ -1618,6 +1721,26 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
 
         var projectsByRawType = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
         var projectNameByAssemblyName = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        // Include preserved type nodes from unchanged projects during incremental updates so colliding
+        // type/method IDs retain their {ProjectName}:: disambiguation prefix across warm edits.
+        foreach (var preserved in nodes)
+        {
+            if (preserved.Kind != NodeKind.Type || string.IsNullOrWhiteSpace(preserved.ProjectName))
+            {
+                continue;
+            }
+            projectNameByAssemblyName.TryAdd(preserved.ProjectName, preserved.ProjectName);
+            var sepIdx = preserved.Id.IndexOf("::", StringComparison.Ordinal);
+            var rawId = sepIdx >= 0 ? preserved.Id[(sepIdx + 2)..] : preserved.Id;
+            if (!projectsByRawType.TryGetValue(rawId, out var set))
+            {
+                set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                projectsByRawType[rawId] = set;
+            }
+            set.Add(preserved.ProjectName);
+        }
+
         foreach (var (sel, comp, projTypes, _) in compiledProjects)
         {
             if (!string.IsNullOrWhiteSpace(comp.AssemblyName))
@@ -1648,6 +1771,28 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
                 foreach (var pName in projectsByRawType[rawId])
                 {
                     knownTypeIds.Add($"{pName}::{rawId}");
+                }
+            }
+
+            if (options.IncludeMethods)
+            {
+                foreach (var (sel, _, projTypes, epMethod) in compiledProjects)
+                {
+                    foreach (var t in projTypes)
+                    {
+                        var rawTypeId = GetCanonicalTypeNodeId(t, sel.NormalizedName);
+                        if (!collidingTypeIds.Contains(rawTypeId))
+                        {
+                            continue;
+                        }
+                        foreach (var m in CollectProjectMethods(t, epMethod))
+                        {
+                            var impl = SymbolDependencyExtractor.ResolveImplementation(m);
+                            var rawMethodId = GetCanonicalMethodNodeId(impl, sel.NormalizedName);
+                            knownMethodIds.Remove(rawMethodId);
+                            knownMethodIds.Add($"{sel.NormalizedName}::{rawMethodId}");
+                        }
+                    }
                 }
             }
         }
@@ -2029,6 +2174,11 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
             RazorMetadataScanner.ResolveMethodReferences(allRazorComponents, nodes, edgeAggregator, knownTypeIds);
         }
 
+        RazorMetadataScanner.MarkCshtmlViewReferences(
+            compiledProjects.Select(c => (c.Selected.NormalizedName, c.Selected.Project.FilePath)).ToList(),
+            nodes,
+            knownTypeIds);
+
         return (
             allRazorComponents.Count,
             options.IncludeAnalyzerDiagnostics ? distinctAnalyzerTypes.Count : null,
@@ -2327,7 +2477,8 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
                     continue;
                 }
 
-                var methodId = GetCanonicalMethodNodeId(impl, projectName);
+                var rawMethodId = GetCanonicalMethodNodeId(impl, projectName);
+                var methodId = collidingTypeIds?.Contains(fullName) == true ? $"{projectName}::{rawMethodId}" : rawMethodId;
                 var (mLines, mCc, mCog) = isDelegateInvoke
                     ? (1, 1, 0)
                     : SymbolDependencyExtractor.ComputeMethodSyntaxStats(impl, options.IncludeGeneratedCode || IsAuthoredRazorCodeMethod(impl), getSemanticModel);
@@ -2357,8 +2508,8 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
                     // Link override -> base virtual/abstract method so live overrides keep base virtual methods reachable in method-scope dead code
                     for (var baseMethod = impl.OverriddenMethod; baseMethod is not null; baseMethod = baseMethod.OverriddenMethod)
                     {
-                        var baseMethodId = SymbolDependencyExtractor.GetMethodId(baseMethod);
-                        if (!string.Equals(baseMethodId, methodId, StringComparison.Ordinal) && knownMethodIds.Contains(baseMethodId))
+                        var baseMethodId = SymbolDependencyExtractor.ResolveKnownMethodId(baseMethod, knownMethodIds, projectNameByAssemblyName);
+                        if (baseMethodId is not null && !string.Equals(baseMethodId, methodId, StringComparison.Ordinal))
                         {
                             SymbolDependencyExtractor.AddEdge(edgeAggregator, methodId, baseMethodId, DependencyKind.Inherits, null);
                         }
@@ -2442,7 +2593,7 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
                     ContainingTypeId: typeId));
 
                 SymbolDependencyExtractor.ExtractMethodDependencies(
-                    impl, methodId, knownMethodIds, rootDir, getSemanticModel, edgeAggregator);
+                    impl, methodId, knownMethodIds, rootDir, getSemanticModel, edgeAggregator, projectNameByAssemblyName);
             }
         }
     }
@@ -2763,8 +2914,10 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
                    ext.Equals(".props", StringComparison.OrdinalIgnoreCase) ||
                    ext.Equals(".targets", StringComparison.OrdinalIgnoreCase) ||
                    ext.Equals(".razor", StringComparison.OrdinalIgnoreCase) ||
+                   ext.Equals(".cshtml", StringComparison.OrdinalIgnoreCase) ||
                    ext.Equals(".xaml", StringComparison.OrdinalIgnoreCase) ||
                    ext.Equals(".axaml", StringComparison.OrdinalIgnoreCase) ||
+                   fileName.Equals("project.assets.json", StringComparison.OrdinalIgnoreCase) ||
                    fileName.Equals("global.json", StringComparison.OrdinalIgnoreCase) ||
                    fileName.Equals(".editorconfig", StringComparison.OrdinalIgnoreCase) ||
                    fileName.Equals(".globalconfig", StringComparison.OrdinalIgnoreCase);
@@ -3388,7 +3541,7 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
         var cats = options.AnalyzerCategories is { Count: > 0 }
             ? string.Join(",", options.AnalyzerCategories.OrderBy(c => c, StringComparer.OrdinalIgnoreCase))
             : string.Empty;
-        return $"{resolvedTarget}|tests={options.IncludeTestProjects}|gen={options.IncludeGeneratedCode}|methods={options.IncludeMethods}|tfm={options.TargetFramework ?? string.Empty}|analyzers={options.IncludeAnalyzerDiagnostics}|cats={cats}";
+        return $"{resolvedTarget}|tests={options.IncludeTestProjects}|gen={options.IncludeGeneratedCode}|methods={options.IncludeMethods}|tfm={options.TargetFramework ?? string.Empty}|analyzers={options.IncludeAnalyzerDiagnostics}|elevate={options.ElevateAnalyzerSeverity}|cats={cats}";
     }
 
     public void Dispose()

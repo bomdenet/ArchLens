@@ -31,7 +31,8 @@ public static class HtmlReportGenerator
         var extraDetectors = extraEntryPointDetectors?.ToList();
         var analyzer = new ArchitectureAnalyzerService();
         var overview = analyzer.GetOverview(snapshot);
-        var hotspots = analyzer.GetHotspots(snapshot.Graph, sortBy: "cognitive", scope: NodeKind.Type, topN: 25, extraMetricCalculators: extraCalcs);
+        var hotspotSortBy = snapshot.Graph.LoadStatus?.Approximate == true ? "complexity" : "cognitive";
+        var hotspots = analyzer.GetHotspots(snapshot.Graph, sortBy: hotspotSortBy, scope: NodeKind.Type, topN: 25, extraMetricCalculators: extraCalcs);
         var dsmScope = matrixScope is NodeKind.Project or NodeKind.Namespace or NodeKind.Type ? matrixScope : NodeKind.Namespace;
         var adj = snapshot.Graph.BuildAdjacency(dsmScope);
         var cycles = CycleDetector.FindCycles(snapshot.Graph, dsmScope);

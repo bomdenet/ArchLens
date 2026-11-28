@@ -542,10 +542,13 @@ public sealed class MaxMetricRule : IArchitectureRule
     }
 
     public IEnumerable<RuleViolation> Evaluate(CodeGraph graph, IReadOnlyDictionary<string, NodeMetrics> metrics) =>
-        Evaluate(graph, metrics, null);
+        Evaluate(graph, metrics, null, null);
 
     internal IEnumerable<RuleViolation> Evaluate(
-        CodeGraph graph, IReadOnlyDictionary<string, NodeMetrics> metrics, List<AcknowledgedRuleViolation>? acknowledged)
+        CodeGraph graph,
+        IReadOnlyDictionary<string, NodeMetrics> metrics,
+        List<AcknowledgedRuleViolation>? acknowledged,
+        IEnumerable<ICustomMetricCalculator>? extraMetricCalculators = null)
     {
         var normalizedMetric = _metricName.ToLowerInvariant();
         var isApproximateIl = graph.LoadStatus?.Approximate == true;
@@ -587,11 +590,11 @@ public sealed class MaxMetricRule : IArchitectureRule
         IEnumerable<NodeMetrics> sourceMetrics = metrics.Values;
         if (_scope == NodeKind.Method && graph.MethodsIncluded)
         {
-            sourceMetrics = new MetricsEngine().CalculateMethodMetrics(graph).Values;
+            sourceMetrics = new MetricsEngine().CalculateMethodMetrics(graph, extraMetricCalculators).Values;
         }
         else if (_scope == NodeKind.Namespace)
         {
-            sourceMetrics = new MetricsEngine().CalculateNamespaceMetrics(graph).Values;
+            sourceMetrics = new MetricsEngine().CalculateNamespaceMetrics(graph, extraMetricCalculators).Values;
         }
 
         var sourceList = sourceMetrics.ToList();

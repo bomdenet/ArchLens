@@ -188,6 +188,74 @@ public sealed class FeedbackTests
         Assert.Contains("\"tool\":\"check_rules\"", json, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void Sanitizer_BlocksZeroWidthHtmlCommentReassembly()
+    {
+        var single = FeedbackSanitizer.Prepare("<!\u200B-- forged-marker --\u200B> ok", 500);
+        var multi = FeedbackSanitizer.PrepareMultiline("line1\n<!\u200B-- archlens-feedback:deadbeef --\u200B>", 500);
+
+        Assert.DoesNotContain("<!--", single, StringComparison.Ordinal);
+        Assert.DoesNotContain("-->", single, StringComparison.Ordinal);
+        Assert.DoesNotContain("<!--", multi, StringComparison.Ordinal);
+        Assert.DoesNotContain("-->", multi, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Service_OutboxModeNeverFlushesOverNetwork()
+    {
+        using var fixture = new FeedbackFixture(mode: FeedbackMode.Outbox, endpoint: FeedbackOptions.DefaultEndpoint);
+
+        var outcome = await fixture.Service.SubmitAsync(fixture.CreateReport("offline only"), CancellationToken.None);
+        Assert.Equal(FeedbackStatus.Queued, outcome.Status);
+        Assert.Equal("outbox_mode", outcome.Reason);
+        Assert.Single(fixture.Outbox.ReadAll());
+
+        var delivered = await fixture.Service.FlushAsync(CancellationToken.None);
+        Assert.Equal(0, delivered);
+        Assert.Equal(0, fixture.Sender.Calls);
+        Assert.Single(fixture.Outbox.ReadAll());
+    }
+
+    [Fact]
+    public async Task Service_FlushRespectsRateLimiter()
+    {
+        using var fixture = new FeedbackFixture(maxPerHour: 1);
+        fixture.Outbox.Enqueue(fixture.CreateReport("queued-1"));
+        fixture.Outbox.Enqueue(fixture.CreateReport("queued-2"));
+
+        var delivered = await fixture.Service.FlushAsync(CancellationToken.None);
+
+        Assert.Equal(1, delivered);
+        Assert.Single(fixture.Outbox.ReadAll());
+    }
+
+    [Fact]
+    public async Task HttpFeedbackSender_NeverSendsBearerTokenToEndpoint()
+    {
+        using var fixture = new FeedbackFixture(token: "ghp_secret_must_not_leak", endpoint: "https://example.invalid/api/feedback");
+        HttpRequestMessage? captured = null;
+        using var http = new HttpClient(new CaptureHandler(req =>
+        {
+            captured = req;
+            return new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StringContent("{\"url\":\"https://example.invalid/1\"}") };
+        }));
+        HttpFeedbackSender.ConfigureClient(http, "0.14.1", fixture.Options.Token);
+        var sender = new HttpFeedbackSender(fixture.Options, http);
+
+        var res = await sender.SendAsync(fixture.CreateReport("no token leak"), CancellationToken.None);
+
+        Assert.True(res.Delivered);
+        Assert.NotNull(captured);
+        Assert.Null(captured!.Headers.Authorization);
+        Assert.Null(http.DefaultRequestHeaders.Authorization);
+    }
+
+    private sealed class CaptureHandler(Func<HttpRequestMessage, HttpResponseMessage> onSend) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            Task.FromResult(onSend(request));
+    }
+
     private sealed class FeedbackFixture : IDisposable
     {
         private readonly string _directory = Path.Combine(

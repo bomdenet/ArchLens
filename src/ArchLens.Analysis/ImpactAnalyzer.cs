@@ -64,6 +64,9 @@ public static class ImpactAnalyzer
         var contractConsumerReverseAdj = targetKind == NodeKind.Type
             ? new Dictionary<string, List<(string DependentId, string Category)>>(StringComparer.Ordinal)
             : null;
+        var baseClassConsumerReverseAdj = targetKind == NodeKind.Type
+            ? new Dictionary<string, List<(string DependentId, string Category)>>(StringComparer.Ordinal)
+            : null;
         var methodCallerReverseAdj = targetKind == NodeKind.Method
             ? new Dictionary<string, List<(string DependentId, string Category)>>(StringComparer.Ordinal)
             : null;
@@ -112,16 +115,16 @@ public static class ImpactAnalyzer
             }
             dependents.Add((fromId, category));
 
-            // Track non-implementor consumers of interfaces/base types so type-level impact on an implementation
-            // reaches polymorphic consumers via its contract without leaking into sibling implementations
-            // (implementing a contract emits Implements/Inherits alongside TypeReference for the base-list syntax).
-            if (contractConsumerReverseAdj is not null)
+            // Track non-implementor polymorphic consumers of interfaces/base types without leaking into
+            // sibling implementations or pure generic-constraint/typeof TypeReference usages.
+            if (contractConsumerReverseAdj is not null && baseClassConsumerReverseAdj is not null)
             {
-                var isImplementor = kinds.Contains(DependencyKind.Implements) || kinds.Contains(DependencyKind.Inherits);
-                var hasNonHierarchyUsage = isImplementor
-                    ? kinds.Any(k => k is not (DependencyKind.Implements or DependencyKind.Inherits or DependencyKind.TypeReference))
-                    : true;
-                if (hasNonHierarchyUsage)
+                var hasPolymorphicInterfaceUsage = kinds.Any(k => k is
+                    DependencyKind.MethodCall or
+                    DependencyKind.Parameter or
+                    DependencyKind.ReturnType or
+                    DependencyKind.FieldOrProperty);
+                if (hasPolymorphicInterfaceUsage)
                 {
                     if (!contractConsumerReverseAdj.TryGetValue(toId, out var contractDeps))
                     {
@@ -129,6 +132,21 @@ public static class ImpactAnalyzer
                         contractConsumerReverseAdj[toId] = contractDeps;
                     }
                     contractDeps.Add((fromId, category));
+                }
+
+                // For base classes, exclude lone FieldOrProperty edges (e.g., accessing sibling.Id inherited from BaseEntity).
+                var hasPolymorphicBaseUsage = kinds.Any(k => k is
+                    DependencyKind.MethodCall or
+                    DependencyKind.Parameter or
+                    DependencyKind.ReturnType);
+                if (hasPolymorphicBaseUsage)
+                {
+                    if (!baseClassConsumerReverseAdj.TryGetValue(toId, out var baseDeps))
+                    {
+                        baseDeps = [];
+                        baseClassConsumerReverseAdj[toId] = baseDeps;
+                    }
+                    baseDeps.Add((fromId, category));
                 }
             }
 
@@ -179,6 +197,7 @@ public static class ImpactAnalyzer
 
             if (targetKind == NodeKind.Type &&
                 contractConsumerReverseAdj is not null &&
+                baseClassConsumerReverseAdj is not null &&
                 expandedContracts.Add(current))
             {
                 foreach (var edge in graph.GetOutgoing(current))
@@ -187,7 +206,24 @@ public static class ImpactAnalyzer
                     {
                         continue;
                     }
-                    if (contractConsumerReverseAdj.TryGetValue(edge.ToId, out var polyTypeConsumers))
+                    var contractNode = graph.FindNode(edge.ToId);
+                    var isExtractedContract = contractNode is not null && (contractNode.LineCount > 0 || contractNode.Location is not null);
+                    // Skip marker interfaces (0 members) and pure data base classes (0 method complexity, e.g. BaseEntity { int Id }).
+                    if (isExtractedContract && edge.Kind == DependencyKind.Implements &&
+                        contractNode!.TypeKind == TypeKind.Interface && contractNode.MemberCount == 0)
+                    {
+                        continue;
+                    }
+                    if (isExtractedContract && edge.Kind == DependencyKind.Inherits &&
+                        contractNode!.CyclomaticComplexity == 0)
+                    {
+                        continue;
+                    }
+
+                    var consumerMap = edge.Kind == DependencyKind.Inherits
+                        ? baseClassConsumerReverseAdj
+                        : contractConsumerReverseAdj;
+                    if (consumerMap.TryGetValue(edge.ToId, out var polyTypeConsumers))
                     {
                         foreach (var (dep, category) in polyTypeConsumers)
                         {
@@ -464,23 +500,108 @@ public static class ImpactAnalyzer
         var namePart = parenIdx > 0 ? suffix[..parenIdx] : suffix;
         var lastDot = namePart.LastIndexOf('.');
         var unqualifiedSuffix = lastDot >= 0 ? suffix[(lastDot + 1)..] : suffix;
+        var unqualifiedParen = unqualifiedSuffix.IndexOf('(');
+        var unqualifiedName = unqualifiedParen > 0 ? unqualifiedSuffix[..unqualifiedParen] : unqualifiedSuffix;
+        var unqualifiedNameNoGeneric = StripGenericArgs(unqualifiedName);
+        var targetParamCount = CountTopLevelParameters(unqualifiedSuffix);
 
+        var matched = new HashSet<string>(StringComparer.Ordinal);
         foreach (var contractId in contractTypeIds)
         {
             var candidateId = $"{contractId}.{unqualifiedSuffix}";
             if (!string.Equals(candidateId, methodNode.Id, StringComparison.Ordinal) &&
-                graph.FindNode(candidateId) is { Kind: NodeKind.Method })
+                graph.FindNode(candidateId) is { Kind: NodeKind.Method } &&
+                matched.Add(candidateId))
             {
                 result.Add(candidateId);
+                continue;
+            }
+
+            // Generic interface / base class contract fallback: implementation has closed parameter types
+            // (e.g. Execute(int, string)) while contract method has open type parameters (e.g. Execute(T, U)).
+            var strippedContractId = StripGenericArgs(contractId);
+            foreach (var m in graph.GetNodes(NodeKind.Method))
+            {
+                if (string.Equals(m.Id, methodNode.Id, StringComparison.Ordinal) ||
+                    string.IsNullOrWhiteSpace(m.ContainingTypeId))
+                {
+                    continue;
+                }
+
+                if (!string.Equals(m.ContainingTypeId, contractId, StringComparison.Ordinal) &&
+                    !string.Equals(StripGenericArgs(m.ContainingTypeId), strippedContractId, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                var mPrefix = m.ContainingTypeId + ".";
+                if (!m.Id.StartsWith(mPrefix, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                var mSuffix = m.Id[mPrefix.Length..];
+                var mParen = mSuffix.IndexOf('(');
+                var mName = mParen > 0 ? mSuffix[..mParen] : mSuffix;
+                if (!string.Equals(StripGenericArgs(mName), unqualifiedNameNoGeneric, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                if (CountTopLevelParameters(mSuffix) == targetParamCount && matched.Add(m.Id))
+                {
+                    result.Add(m.Id);
+                }
             }
         }
 
         return result;
     }
 
+    private static int CountTopLevelParameters(string methodSuffix)
+    {
+        var open = methodSuffix.IndexOf('(');
+        var close = methodSuffix.LastIndexOf(')');
+        if (open < 0 || close <= open) return 0;
+        var inner = methodSuffix.AsSpan(open + 1, close - open - 1).Trim();
+        if (inner.IsEmpty) return 0;
+        var count = 1;
+        var depth = 0;
+        foreach (var ch in inner)
+        {
+            if (ch is '<' or '(' or '[') depth++;
+            else if (ch is '>' or ')' or ']') { if (depth > 0) depth--; }
+            else if (ch == ',' && depth == 0) count++;
+        }
+        return count;
+    }
+
     private static string StripGenericArgs(string typeId)
     {
-        var lt = typeId.IndexOf('<');
-        return lt > 0 ? typeId[..lt] : typeId;
+        if (!typeId.Contains('<'))
+        {
+            return typeId;
+        }
+
+        var sb = new System.Text.StringBuilder(typeId.Length);
+        var depth = 0;
+        foreach (var ch in typeId)
+        {
+            if (ch == '<')
+            {
+                depth++;
+                continue;
+            }
+            if (ch == '>')
+            {
+                if (depth > 0) depth--;
+                continue;
+            }
+            if (depth == 0)
+            {
+                sb.Append(ch);
+            }
+        }
+        return sb.ToString();
     }
 }

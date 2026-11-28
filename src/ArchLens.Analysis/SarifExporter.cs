@@ -151,7 +151,7 @@ public static class SarifExporter
                         new SarifToolComponent(
                             Name: "ArchLens",
                             Version: effectiveVersion,
-                            InformationUri: "https://github.com/archlens/archlens",
+                            InformationUri: "https://github.com/bomdenet/ArchLens",
                             Rules: orderedRules)),
                     Results: results,
                     Invocations: invocations,

@@ -22,8 +22,9 @@ public static partial class FeedbackSanitizer
             return string.Empty;
         }
 
-        var normalized = Whitespace().Replace(value.Replace("<!--", " ").Replace("-->", " "), " ").Trim();
-        normalized = ControlChars().Replace(normalized, string.Empty);
+        var normalized = ControlChars().Replace(value, string.Empty);
+        normalized = StripHtmlCommentDelimiters(normalized);
+        normalized = Whitespace().Replace(normalized, " ").Trim();
         return normalized.Length <= maxLength ? normalized : normalized[..maxLength].TrimEnd();
     }
 
@@ -62,10 +63,9 @@ public static partial class FeedbackSanitizer
 
         var normalized = value
             .Replace("\r\n", "\n", StringComparison.Ordinal)
-            .Replace('\r', '\n')
-            .Replace("<!--", " ")
-            .Replace("-->", " ");
+            .Replace('\r', '\n');
         normalized = ControlCharsExceptNewline().Replace(normalized, string.Empty);
+        normalized = StripHtmlCommentDelimiters(normalized);
         normalized = Redact(normalized);
         normalized = string.Join('\n', normalized
             .Split('\n')
@@ -74,13 +74,27 @@ public static partial class FeedbackSanitizer
         return normalized.Length <= maxLength ? normalized : normalized[..maxLength].TrimEnd();
     }
 
+    private static string StripHtmlCommentDelimiters(string value)
+    {
+        string previous;
+        do
+        {
+            previous = value;
+            value = value
+                .Replace("<!--", " ", StringComparison.Ordinal)
+                .Replace("-->", " ", StringComparison.Ordinal);
+        }
+        while (!string.Equals(value, previous, StringComparison.Ordinal));
+        return value;
+    }
+
     [GeneratedRegex(@"\s+")]
     private static partial Regex Whitespace();
 
-    [GeneratedRegex(@"[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u200B-\u200D\uFEFF]")]
+    [GeneratedRegex(@"[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]")]
     private static partial Regex ControlChars();
 
-    [GeneratedRegex(@"[\u0000-\u0009\u000B\u000C\u000E-\u001F\u007F\u200B-\u200D\uFEFF]")]
+    [GeneratedRegex(@"[\u0000-\u0009\u000B\u000C\u000E-\u001F\u007F\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]")]
     private static partial Regex ControlCharsExceptNewline();
 
     [GeneratedRegex(@"\b(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{16,}\b")]

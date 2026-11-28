@@ -30,10 +30,29 @@ public sealed record FeedbackOptions(
     public static FeedbackOptions FromEnvironment()
     {
         var mode = ParseMode(Environment.GetEnvironmentVariable("ARCHLENS_FEEDBACK_MODE"));
-        var token = FirstNonEmpty(
-            Environment.GetEnvironmentVariable("ARCHLENS_FEEDBACK_TOKEN"),
-            Environment.GetEnvironmentVariable("GITHUB_TOKEN"));
-        var endpoint = FirstNonEmpty(Environment.GetEnvironmentVariable("ARCHLENS_FEEDBACK_URL")) ?? DefaultEndpoint;
+        var explicitEndpoint = FirstNonEmpty(Environment.GetEnvironmentVariable("ARCHLENS_FEEDBACK_URL"));
+        var explicitToken = FirstNonEmpty(Environment.GetEnvironmentVariable("ARCHLENS_FEEDBACK_TOKEN"));
+        var githubToken = FirstNonEmpty(Environment.GetEnvironmentVariable("GITHUB_TOKEN"));
+
+        string? endpoint;
+        string? token;
+        if (explicitEndpoint is not null)
+        {
+            endpoint = explicitEndpoint;
+            token = null;
+        }
+        else if (explicitToken is not null)
+        {
+            endpoint = null;
+            token = explicitToken;
+        }
+        else
+        {
+            endpoint = DefaultEndpoint;
+            token = null;
+            _ = githubToken;
+        }
+
         var repository = FirstNonEmpty(Environment.GetEnvironmentVariable("ARCHLENS_FEEDBACK_REPO")) ?? DefaultRepository;
         var apiBase = FirstNonEmpty(Environment.GetEnvironmentVariable("ARCHLENS_FEEDBACK_API")) ?? DefaultApiBase;
 

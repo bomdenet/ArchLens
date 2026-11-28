@@ -191,7 +191,12 @@ public sealed class AspNetEntryPointDetector : IEntryPointDetector
         "Microsoft.AspNetCore.Mvc.ViewComponent", "ViewComponent",
         "Microsoft.AspNetCore.SignalR.Hub",
         "IMiddleware", "IAsyncActionFilter", "IActionFilter", "IExceptionFilter",
-        "IExceptionHandler", "Microsoft.AspNetCore.Diagnostics.IExceptionHandler"
+        "IExceptionHandler", "Microsoft.AspNetCore.Diagnostics.IExceptionHandler",
+        "FastEndpoints.Endpoint", "FastEndpoints.EndpointWithoutRequest", "FastEndpoints.IEndpoint",
+        "FastEndpoints.Validator", "FastEndpoints.Mapper",
+        "MinimalApi.Endpoint.IEndpoint", "Ardalis.ApiEndpoints.EndpointBase",
+        "FluentValidation.AbstractValidator", "FluentValidation.IValidator",
+        "Microsoft.Extensions.Diagnostics.HealthChecks.IHealthCheck", "IHealthCheck"
     ];
 
     private static readonly HashSet<string> NonActionAttributes = new(StringComparer.OrdinalIgnoreCase)
@@ -201,7 +206,8 @@ public sealed class AspNetEntryPointDetector : IEntryPointDetector
 
     private static readonly HashSet<string> FrameworkLifecycleMethods = new(StringComparer.Ordinal)
     {
-        "Invoke", "InvokeAsync", "TryHandleAsync", "ExecuteAsync", "StartAsync", "StopAsync"
+        "Invoke", "InvokeAsync", "TryHandleAsync", "ExecuteAsync", "StartAsync", "StopAsync",
+        "Configure", "HandleAsync", "CheckHealthAsync", "AddRoute", "FromEntity", "ToEntity"
     };
 
     public string Name => "AspNetEndpoints";
@@ -277,6 +283,11 @@ public sealed class EfCoreAndFrameworkEntryPointDetector : IEntryPointDetector
         "JsonSerializerContext"
     ];
 
+    private static readonly HashSet<string> FrameworkTypeAttributes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "EfCoreConverter", "EfCoreConverterAttribute"
+    };
+
     private static readonly HashSet<string> FrameworkMethods = new(StringComparer.Ordinal)
     {
         "Configure", "CreateDbContext", "Up", "Down", "BuildTargetModel"
@@ -296,11 +307,18 @@ public sealed class EfCoreAndFrameworkEntryPointDetector : IEntryPointDetector
             return EntryPointDetectors.HasMetadataFlag(node, "isMigration") ||
                    EntryPointDetectors.HasMetadataFlag(node, "isJsonSerializerContext") ||
                    EntryPointDetectors.HasMetadataFlag(node, "referencedByAssemblyAttribute") ||
+                   EntryPointDetectors.HasMetadataFlag(node, "referencedByRazorView") ||
+                   EntryPointDetectors.HasAnyAttribute(node, FrameworkTypeAttributes) ||
                    EntryPointDetectors.HasAnyBaseTypeContaining(node, FrameworkBaseTypes);
         }
 
         if (node.Kind == NodeKind.Method)
         {
+            if (EntryPointDetectors.HasMetadataFlag(node, "referencedByRazorView"))
+            {
+                return true;
+            }
+
             if (node.Metadata?.GetValueOrDefault("methodKind") == "Constructor" &&
                 EntryPointDetectors.HasAnyAttribute(node, SerializerConstructorAttributes))
             {
@@ -326,6 +344,8 @@ public sealed class MessagingHandlerEntryPointDetector : IEntryPointDetector
     [
         "IRequestHandler", "INotificationHandler", "IStreamRequestHandler", "IPipelineBehavior",
         "IRequestPreProcessor", "IRequestPostProcessor", "IRequestExceptionHandler",
+        "ICommandHandler", "IQueryHandler", "IStreamCommandHandler", "IStreamQueryHandler",
+        "IDomainEventHandler",
         "MassTransit.IConsumer", "IConsumer<", "ISaga", "IStateMachineActivity", "IHandleMessages",
         "IMessageHandler"
     ];
@@ -344,7 +364,7 @@ public sealed class MessagingHandlerEntryPointDetector : IEntryPointDetector
             graph.FindNode(node.ContainingTypeId) is { } parent &&
             IsEntryPoint(parent, graph))
         {
-            return node.Name is "Handle" or "Consume" or "Process" ||
+            return node.Name is "Handle" or "HandleAsync" or "Consume" or "Process" ||
                    node.Metadata?.GetValueOrDefault("methodKind") == "Constructor";
         }
 

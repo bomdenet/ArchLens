@@ -132,8 +132,43 @@ public sealed class DeadCodeAnalyzer
             }
         }
 
-        var candidates = new List<DeadCodeCandidate>();
         var matchedAcks = new List<DeadCodeAcknowledgement>();
+        var acknowledgedRoots = new HashSet<string>(StringComparer.Ordinal);
+        if (acknowledged is { Count: > 0 })
+        {
+            foreach (var node in nodes)
+            {
+                if (reachable.Contains(node.Id) || skippedImplicitConstructors.Contains(node.Id))
+                {
+                    continue;
+                }
+                if (!GlobMatcher.IsMatch(node.FullName, filterPattern))
+                {
+                    continue;
+                }
+                if (excludePatterns is { Count: > 0 } && GlobMatcher.MatchesAny(node.FullName, excludePatterns))
+                {
+                    continue;
+                }
+
+                var ack = FindMatchingAcknowledgement(node, acknowledged);
+                if (ack is not null)
+                {
+                    acknowledgedRoots.Add(node.Id);
+                    matchedAcks.Add(new DeadCodeAcknowledgement(node.FullName, ack.Reason));
+                }
+            }
+
+            if (acknowledgedRoots.Count > 0)
+            {
+                foreach (var reachedId in RunReachabilityBfs(acknowledgedRoots, adjacency))
+                {
+                    reachable.Add(reachedId);
+                }
+            }
+        }
+
+        var candidates = new List<DeadCodeCandidate>();
         foreach (var node in nodes)
         {
             if (reachable.Contains(node.Id) || skippedImplicitConstructors.Contains(node.Id))
@@ -148,13 +183,6 @@ public sealed class DeadCodeAnalyzer
 
             if (excludePatterns is { Count: > 0 } && GlobMatcher.MatchesAny(node.FullName, excludePatterns))
             {
-                continue;
-            }
-
-            var ack = FindMatchingAcknowledgement(node, acknowledged);
-            if (ack is not null)
-            {
-                matchedAcks.Add(new DeadCodeAcknowledgement(node.FullName, ack.Reason));
                 continue;
             }
 

@@ -176,6 +176,8 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
             var methodIdsBySimpleKey = new Dictionary<(string OwnerId, string MethodName, int ParamCount), string>();
 
             var excludedSyntheticCount = 0;
+            var generatedPathCache = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+            var interfacesByTypeKey = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
 
             // Detect type full names that appear in multiple independent assemblies so we qualify colliding IDs
             // as "{ProjectName}::{FullName}" instead of overwriting nodes and inventing false cross-assembly cycles.
@@ -185,7 +187,7 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
                 foreach (var th in asm.Reader.TypeDefinitions)
                 {
                     var td = asm.Reader.GetTypeDefinition(th);
-                    if (ShouldSkipType(asm.Reader, td, options.IncludeGeneratedCode))
+                    if (ShouldSkipType(asm, td, options.IncludeGeneratedCode, generatedPathCache, rootDir))
                     {
                         continue;
                     }
@@ -196,6 +198,25 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
                         projectsByRawTypeId[rawTypeId] = set;
                     }
                     set.Add(asm.ProjectName);
+
+                    var typeKey = MetadataNameFormatter.ComputeGenericStructuralKey(rawTypeId);
+                    var ifaceHandles = td.GetInterfaceImplementations();
+                    if (ifaceHandles.Count > 0)
+                    {
+                        if (!interfacesByTypeKey.TryGetValue(typeKey, out var ifaceSet))
+                        {
+                            ifaceSet = new HashSet<string>(StringComparer.Ordinal);
+                            interfacesByTypeKey[typeKey] = ifaceSet;
+                        }
+                        foreach (var ih in ifaceHandles)
+                        {
+                            var ifaceId = DemangleFileLocalTypeId(MetadataNameFormatter.FormatEntityHandleType(asm.Reader, asm.Reader.GetInterfaceImplementation(ih).Interface));
+                            if (!string.IsNullOrEmpty(ifaceId))
+                            {
+                                ifaceSet.Add(MetadataNameFormatter.ComputeGenericStructuralKey(ifaceId));
+                            }
+                        }
+                    }
                 }
             }
             var collidingTypeIds = projectsByRawTypeId
@@ -208,7 +229,7 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
                 foreach (var th in asm.Reader.TypeDefinitions)
                 {
                     var td = asm.Reader.GetTypeDefinition(th);
-                    if (ShouldSkipType(asm.Reader, td, options.IncludeGeneratedCode))
+                    if (ShouldSkipType(asm, td, options.IncludeGeneratedCode, generatedPathCache, rootDir))
                     {
                         var rawName = asm.Reader.GetString(td.Name);
                         if (rawName != "<Module>") excludedSyntheticCount++;
@@ -237,7 +258,8 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
 
             var openGenericIndex = MetadataNameFormatter.BuildOpenGenericIndex(knownTypeIds);
             var context = new ExtractionContext(
-                rootDir, options, projectNameByAssemblyName, knownTypeIds, collidingTypeIds, openGenericIndex, knownMethodIds, methodIdsBySimpleKey);
+                rootDir, options, projectNameByAssemblyName, knownTypeIds, collidingTypeIds, openGenericIndex, knownMethodIds, methodIdsBySimpleKey,
+                interfacesByTypeKey, generatedPathCache);
 
             // Pass 2: Extract assemblies, types, folded state machines/closures, methods, and edges
             foreach (var asm in loaded)
@@ -373,7 +395,7 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
         foreach (var th in reader.TypeDefinitions)
         {
             var td = reader.GetTypeDefinition(th);
-            if (ShouldSkipType(reader, td, ctx.Options.IncludeGeneratedCode))
+            if (ShouldSkipType(asm, td, ctx.Options.IncludeGeneratedCode, ctx.GeneratedPathCache, ctx.RootDir))
             {
                 continue;
             }
@@ -423,7 +445,10 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
         var isSyntheticTopLevel = IsSynthesizedTopLevelProgram(reader, td);
         var fullName = GetCanonicalTypeId(reader, th, td, projectName);
         var typeId = ctx.CollidingTypeIds.Contains(fullName) ? $"{projectName}::{fullName}" : fullName;
-        var simpleName = MetadataNameFormatter.GetSimpleTypeName(reader.GetString(td.Name));
+        var rawTypeName = reader.GetString(td.Name);
+        var simpleName = TryDemangleFileLocalSegment(rawTypeName, out var demangledSimple, out _, out _)
+            ? MetadataNameFormatter.GetSimpleTypeName(demangledSimple)
+            : MetadataNameFormatter.GetSimpleTypeName(rawTypeName);
         var ns = isSyntheticTopLevel ? projectName : ResolveNamespace(reader, td);
 
         if (ctx.NamespacesSeen.Add(ns))
@@ -438,8 +463,8 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
         }
 
         var typeKind = DetermineTypeKind(reader, td);
-        var isAbstract = td.Attributes.HasFlag(TypeAttributes.Abstract) || typeKind == ModelTypeKind.Interface;
         var isStatic = td.Attributes.HasFlag(TypeAttributes.Abstract) && td.Attributes.HasFlag(TypeAttributes.Sealed);
+        var isAbstract = !isStatic && (td.Attributes.HasFlag(TypeAttributes.Abstract) || typeKind == ModelTypeKind.Interface);
         var accessibility = MapTypeAccessibility(td.Attributes);
         var structuralKey = MetadataNameFormatter.ComputeGenericStructuralKey(typeId);
 
@@ -448,11 +473,13 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
         ExtractFieldPropertyEventSignatures(reader, td, typeId, ctx);
 
         string? baseTypeStructuralKey = null;
+        string? baseTypeFormattedId = null;
         if (!td.BaseType.IsNil)
         {
-            var baseName = MetadataNameFormatter.FormatEntityHandleType(reader, td.BaseType);
+            var baseName = DemangleFileLocalTypeId(MetadataNameFormatter.FormatEntityHandleType(reader, td.BaseType));
             if (!string.IsNullOrEmpty(baseName) && baseName is not ("System.Object" or "System.ValueType" or "System.Enum"))
             {
+                baseTypeFormattedId = baseName;
                 baseTypeStructuralKey = MetadataNameFormatter.ComputeGenericStructuralKey(baseName);
             }
         }
@@ -460,8 +487,53 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
         var hasOwnInstanceFields = td.GetFields().Any(fh => !reader.GetFieldDefinition(fh).Attributes.HasFlag(FieldAttributes.Static));
         var hasInstanceState = hasOwnInstanceFields || baseTypeStructuralKey is not null;
 
+        // Collect state-machine nested type names explicitly attributed to methods ([AsyncStateMachine] / [IteratorStateMachine])
+        // so overloaded async/iterator methods do not collide on bare method name.
+        var stateMachineTypeByMethod = new Dictionary<MethodDefinitionHandle, string>();
+        var attributedStateMachineTypes = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var mh in td.GetMethods())
+        {
+            var md = reader.GetMethodDefinition(mh);
+            var smName = TryGetStateMachineNestedTypeName(reader, md);
+            if (!string.IsNullOrEmpty(smName))
+            {
+                stateMachineTypeByMethod[mh] = smName;
+                attributedStateMachineTypes.Add(smName);
+            }
+        }
+
+        // Collect explicit interface implementations (MethodImpl table) for accurate dead-code metadata
+        var explicitImplInterfaceByBody = new Dictionary<MethodDefinitionHandle, string>();
+        foreach (var mih in td.GetMethodImplementations())
+        {
+            var mi = reader.GetMethodImplementation(mih);
+            if (mi.MethodBody.Kind == HandleKind.MethodDefinition)
+            {
+                string? declTypeName = null;
+                if (mi.MethodDeclaration.Kind == HandleKind.MemberReference)
+                {
+                    declTypeName = MetadataNameFormatter.FormatEntityHandleType(reader, reader.GetMemberReference((MemberReferenceHandle)mi.MethodDeclaration).Parent);
+                }
+                else if (mi.MethodDeclaration.Kind == HandleKind.MethodDefinition)
+                {
+                    var declType = reader.GetMethodDefinition((MethodDefinitionHandle)mi.MethodDeclaration).GetDeclaringType();
+                    if (!declType.IsNil) declTypeName = MetadataNameFormatter.FormatTypeDefinition(reader, declType);
+                }
+                explicitImplInterfaceByBody[(MethodDefinitionHandle)mi.MethodBody] = declTypeName ?? string.Empty;
+            }
+        }
+
+        var implementedInterfaceIds = new List<string>();
+        foreach (var ih in td.GetInterfaceImplementations())
+        {
+            var ifaceId = DemangleFileLocalTypeId(MetadataNameFormatter.FormatEntityHandleType(reader, reader.GetInterfaceImplementation(ih).Interface));
+            if (!string.IsNullOrEmpty(ifaceId)) implementedInterfaceIds.Add(ifaceId);
+        }
+
         // Pre-fold compiler-generated nested async/iterator state machines (<Method>d__N) & lambda closures (<>c*)
-        var foldedHelpers = FoldCompilerGeneratedNestedTypes(asm, th, td, typeId, structuralKey, baseTypeStructuralKey, ctx, stats, sourceDocuments);
+        var foldedHelpers = FoldCompilerGeneratedNestedTypes(
+            asm, th, td, typeId, structuralKey, baseTypeStructuralKey, ctx, stats, sourceDocuments,
+            attributedStateMachineTypes, out var foldedByStateMachineType);
 
         // Process declared methods of this type
         var instanceMethodRefs = new List<(string Name, HashSet<string> Fields, HashSet<string> Calls)>();
@@ -471,9 +543,13 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
         foreach (var mh in td.GetMethods())
         {
             var md = reader.GetMethodDefinition(mh);
+            stateMachineTypeByMethod.TryGetValue(mh, out var ownStateMachineType);
+            explicitImplInterfaceByBody.TryGetValue(mh, out var explicitImplInterface);
             ProcessMethod(
                 asm, th, md, mh, typeId, simpleName, projectName, ns, outputKind, typeKind,
-                isStatic, structuralKey, baseTypeStructuralKey, ctx, stats, sourceDocuments, foldedHelpers,
+                isStatic, structuralKey, baseTypeStructuralKey, baseTypeFormattedId, implementedInterfaceIds,
+                explicitImplInterface, ownStateMachineType, foldedByStateMachineType,
+                ctx, stats, sourceDocuments, foldedHelpers,
                 instanceMethodRefs, propertyAccessorLinks, methodAttrNames);
         }
 
@@ -515,6 +591,37 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
             ContainingTypeId: containingTypeId));
     }
 
+    private static string? TryGetStateMachineNestedTypeName(MetadataReader reader, MethodDefinition md)
+    {
+        foreach (var ah in md.GetCustomAttributes())
+        {
+            var attr = reader.GetCustomAttribute(ah);
+            if (attr.Constructor.Kind != HandleKind.MemberReference) continue;
+            var parent = MetadataNameFormatter.FormatEntityHandleType(reader, reader.GetMemberReference((MemberReferenceHandle)attr.Constructor).Parent);
+            if (!parent.EndsWith("AsyncStateMachineAttribute", StringComparison.Ordinal) &&
+                !parent.EndsWith("IteratorStateMachineAttribute", StringComparison.Ordinal) &&
+                !parent.EndsWith("AsyncIteratorStateMachineAttribute", StringComparison.Ordinal))
+            {
+                continue;
+            }
+            try
+            {
+                var blob = reader.GetBlobReader(attr.Value);
+                if (blob.ReadUInt16() != 1) continue;
+                var typeName = blob.ReadSerializedString();
+                if (string.IsNullOrWhiteSpace(typeName)) continue;
+                var comma = typeName.IndexOf(',');
+                if (comma > 0) typeName = typeName[..comma];
+                var bracket = typeName.IndexOf('[');
+                if (bracket > 0) typeName = typeName[..bracket];
+                var plus = typeName.LastIndexOf('+');
+                return plus >= 0 ? typeName[(plus + 1)..] : typeName;
+            }
+            catch { }
+        }
+        return null;
+    }
+
     /// <summary>
     /// Walks compiler-generated nested state machines (&lt;Method&gt;d__N) and lambda/closure classes (&lt;&gt;c*),
     /// folding their IL dependencies, cyclomatic complexity, field/method accesses, and PDB locations
@@ -529,9 +636,12 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
         string? baseTypeStructuralKey,
         ExtractionContext ctx,
         TypeStatsAccumulator stats,
-        HashSet<string> sourceDocuments)
+        HashSet<string> sourceDocuments,
+        HashSet<string> attributedStateMachineTypes,
+        out Dictionary<string, FoldedMethodContribution> byStateMachineType)
     {
         var byOriginMethod = new Dictionary<string, FoldedMethodContribution>(StringComparer.Ordinal);
+        byStateMachineType = new Dictionary<string, FoldedMethodContribution>(StringComparer.Ordinal);
         var queue = new Queue<TypeDefinitionHandle>();
 
         foreach (var nestedHandle in ownerTd.GetNestedTypes())
@@ -548,6 +658,7 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
             var helperHandle = queue.Dequeue();
             var helperTd = asm.Reader.GetTypeDefinition(helperHandle);
             var helperName = asm.Reader.GetString(helperTd.Name);
+            var isAttributedStateMachine = attributedStateMachineTypes.Contains(helperName);
             var originMethodName = TryExtractOriginMethodName(helperName);
 
             foreach (var deeper in helperTd.GetNestedTypes())
@@ -564,6 +675,14 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
                 var md = asm.Reader.GetMethodDefinition(mh);
                 var mName = asm.Reader.GetString(md.Name);
                 if (mName is ".ctor" or ".cctor" or "SetStateMachine")
+                {
+                    continue;
+                }
+
+                var rawDocPath = TryGetMethodRawPdbDocumentPath(asm.PdbReader, mh);
+                var isGeneratedHelperDoc = !ctx.Options.IncludeGeneratedCode &&
+                    IsGeneratedPdbDocumentPath(rawDocPath, ctx.RootDir, ctx.GeneratedPathCache);
+                if (isGeneratedHelperDoc)
                 {
                     continue;
                 }
@@ -592,7 +711,20 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
                         ResolveAndRecordIlToken(asm.Reader, ownerTypeId, token, depKind, loc ?? stats.PrimaryLocation, ctx);
                     }
 
-                    if (!string.IsNullOrEmpty(effectiveOrigin))
+                    if (isAttributedStateMachine)
+                    {
+                        if (!byStateMachineType.TryGetValue(helperName, out var smContrib))
+                        {
+                            smContrib = new FoldedMethodContribution();
+                            byStateMachineType[helperName] = smContrib;
+                        }
+                        smContrib.ExtraComplexity += Math.Max(0, ilResult.CyclomaticComplexity - 1);
+                        smContrib.Locations.Add((loc, lines));
+                        smContrib.IlReferences.AddRange(ilResult.References);
+                        smContrib.LocalFields.UnionWith(ilResult.AccessedLocalFields);
+                        smContrib.LocalMethods.UnionWith(ilResult.CalledLocalMethods);
+                    }
+                    else if (!string.IsNullOrEmpty(effectiveOrigin))
                     {
                         if (!byOriginMethod.TryGetValue(effectiveOrigin, out var contrib))
                         {
@@ -640,6 +772,11 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
         bool isStaticType,
         string structuralKey,
         string? baseTypeStructuralKey,
+        string? baseTypeFormattedId,
+        List<string> implementedInterfaceIds,
+        string? explicitImplInterface,
+        string? ownStateMachineType,
+        Dictionary<string, FoldedMethodContribution> foldedByStateMachineType,
         ExtractionContext ctx,
         TypeStatsAccumulator stats,
         HashSet<string> sourceDocuments,
@@ -652,7 +789,14 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
         var mName = reader.GetString(md.Name);
         var isCtor = mName == ".ctor";
         var isCctor = mName == ".cctor";
-        if (!mName.StartsWith("get_", StringComparison.Ordinal) && !mName.StartsWith("set_", StringComparison.Ordinal))
+
+        var rawMethodDoc = TryGetMethodRawPdbDocumentPath(asm.PdbReader, mh);
+        var isGeneratedPdbMethod = !ctx.Options.IncludeGeneratedCode &&
+            IsGeneratedPdbDocumentPath(rawMethodDoc, ctx.RootDir, ctx.GeneratedPathCache);
+
+        if (!isGeneratedPdbMethod &&
+            !mName.StartsWith("get_", StringComparison.Ordinal) &&
+            !mName.StartsWith("set_", StringComparison.Ordinal))
         {
             stats.MemberCount++;
         }
@@ -664,15 +808,27 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
 
         // Resolve PDB source location BEFORE recording signature/IL edges so locations are accurate!
         var (methodLoc, methodLines) = TryGetMethodSourceLocation(asm.PdbReader, mh, ctx.RootDir);
-        foldedHelpers.TryGetValue(mName, out var folded);
-        if (methodLoc is null && folded is not null)
+        FoldedMethodContribution? stateMachineFolded = null;
+        if (ownStateMachineType is not null)
         {
-            var firstFolded = folded.Locations.FirstOrDefault(x => x.Loc is not null);
+            foldedByStateMachineType.TryGetValue(ownStateMachineType, out stateMachineFolded);
+        }
+        foldedHelpers.TryGetValue(mName, out var nameFolded);
+
+        if (methodLoc is null && stateMachineFolded is not null)
+        {
+            var firstFolded = stateMachineFolded.Locations.FirstOrDefault(x => x.Loc is not null);
+            methodLoc = firstFolded.Loc;
+            methodLines = firstFolded.Lines;
+        }
+        if (methodLoc is null && nameFolded is not null)
+        {
+            var firstFolded = nameFolded.Locations.FirstOrDefault(x => x.Loc is not null);
             methodLoc = firstFolded.Loc;
             methodLines = firstFolded.Lines;
         }
 
-        if (methodLoc is not null)
+        if (methodLoc is not null && !isGeneratedPdbMethod)
         {
             sourceDocuments.Add(methodLoc.FilePath);
             stats.RecordLocation(methodLoc, methodLines);
@@ -694,17 +850,20 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
         try
         {
             decodedSig = md.DecodeSignature(new SignatureTypeProvider(), null);
-            if (!string.IsNullOrEmpty(decodedSig.Value.ReturnType) && decodedSig.Value.ReturnType != "void")
+            if (!isGeneratedPdbMethod)
             {
-                RecordFormattedTypeWithGenericArgs(typeId, decodedSig.Value.ReturnType, DependencyKind.ReturnType, edgeLoc, ctx);
+                if (!string.IsNullOrEmpty(decodedSig.Value.ReturnType) && decodedSig.Value.ReturnType != "void")
+                {
+                    RecordFormattedTypeWithGenericArgs(typeId, decodedSig.Value.ReturnType, DependencyKind.ReturnType, edgeLoc, ctx);
+                }
+
+                foreach (var pType in decodedSig.Value.ParameterTypes)
+                {
+                    RecordFormattedTypeWithGenericArgs(typeId, pType, DependencyKind.Parameter, edgeLoc, ctx);
+                }
             }
 
-            foreach (var pType in decodedSig.Value.ParameterTypes)
-            {
-                RecordFormattedTypeWithGenericArgs(typeId, pType, DependencyKind.Parameter, edgeLoc, ctx);
-            }
-
-            if (isCtor)
+            if (isCtor && !isGeneratedPdbMethod)
             {
                 var pCount = decodedSig.Value.ParameterTypes.Length;
                 if (pCount > stats.MaxCtorParams) stats.MaxCtorParams = pCount;
@@ -734,9 +893,12 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
                 ilResult = IlBodyAnalyzer.Analyze(body, reader, th, structuralKey, isStateMachine: false, baseTypeStructuralKey: baseTypeStructuralKey);
                 methodCc = ilResult.CyclomaticComplexity;
 
-                foreach (var (token, depKind) in ilResult.References)
+                if (!isGeneratedPdbMethod)
                 {
-                    ResolveAndRecordIlToken(reader, typeId, token, depKind, edgeLoc, ctx);
+                    foreach (var (token, depKind) in ilResult.References)
+                    {
+                        ResolveAndRecordIlToken(reader, typeId, token, depKind, edgeLoc, ctx);
+                    }
                 }
             }
             catch
@@ -747,11 +909,17 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
 
         var localFields = new HashSet<string>(ilResult?.AccessedLocalFields ?? [], StringComparer.Ordinal);
         var localCalls = new HashSet<string>(ilResult?.CalledLocalMethods ?? [], StringComparer.Ordinal);
-        if (folded is not null)
+        if (stateMachineFolded is not null)
         {
-            methodCc += folded.ExtraComplexity;
-            localFields.UnionWith(folded.LocalFields);
-            localCalls.UnionWith(folded.LocalMethods);
+            methodCc += stateMachineFolded.ExtraComplexity;
+            localFields.UnionWith(stateMachineFolded.LocalFields);
+            localCalls.UnionWith(stateMachineFolded.LocalMethods);
+        }
+        if (nameFolded is not null)
+        {
+            methodCc += nameFolded.ExtraComplexity;
+            localFields.UnionWith(nameFolded.LocalFields);
+            localCalls.UnionWith(nameFolded.LocalMethods);
         }
 
         var isRecordBoilerplate = typeKind == ModelTypeKind.Record && RecordBoilerplateMethods.Contains(mName);
@@ -760,7 +928,7 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
         var isCompilerSynthesizedCtor = isCtor && ctorParamCount == 0 && methodLoc is null &&
             ilByteLength is > 0 and <= 8 && localFields.Count == 0 && localCalls.Count == 0;
         var skipSynthesizedMetricsAndNode = !ctx.Options.IncludeGeneratedCode &&
-            (isRecordBoilerplate || isCompilerGeneratedMethod || isCompilerSynthesizedCtor);
+            (isGeneratedPdbMethod || isRecordBoilerplate || isCompilerGeneratedMethod || isCompilerSynthesizedCtor);
 
         if (!skipSynthesizedMetricsAndNode)
         {
@@ -768,7 +936,7 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
             if (methodCc > stats.MaxMethodCc) stats.MaxMethodCc = methodCc;
         }
 
-        if (!isStaticType && !isCtor && !isCctor && !isRecordBoilerplate &&
+        if (!skipSynthesizedMetricsAndNode && !isStaticType && !isCtor && !isCctor && !isRecordBoilerplate &&
             typeKind is not (ModelTypeKind.Interface or ModelTypeKind.Enum or ModelTypeKind.Delegate) &&
             !md.Attributes.HasFlag(MethodAttributes.Static) &&
             !md.Attributes.HasFlag(MethodAttributes.Abstract))
@@ -788,17 +956,61 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
         if (ctx.Options.IncludeMethods && IsTrackableMethod(reader, md) && !skipSynthesizedMetricsAndNode)
         {
             var methodId = FormatMethodDefinitionId(reader, typeId, md, out _, out _, reader.GetTypeDefinition(th));
+            var isDelegateInvoke = typeKind == ModelTypeKind.Delegate && mName == "Invoke";
+            var isOverride = !isCtor && !isCctor && !isDelegateInvoke &&
+                             typeKind != ModelTypeKind.Interface &&
+                             md.Attributes.HasFlag(MethodAttributes.Virtual) &&
+                             !md.Attributes.HasFlag(MethodAttributes.NewSlot);
+            var isExplicitInterfaceImpl = explicitImplInterface is not null || mName.Contains('.');
+            var isImplicitInterfaceImpl = !isExplicitInterfaceImpl && !isCtor && !isCctor && !isDelegateInvoke &&
+                                          typeKind != ModelTypeKind.Interface &&
+                                          implementedInterfaceIds.Count > 0 &&
+                                          md.Attributes.HasFlag(MethodAttributes.Virtual) &&
+                                          md.Attributes.HasFlag(MethodAttributes.NewSlot) &&
+                                          (md.Attributes & MethodAttributes.MemberAccessMask) == MethodAttributes.Public;
+
             var mMeta = new Dictionary<string, string>(StringComparer.Ordinal)
             {
                 ["containingType"] = typeId,
                 ["methodKind"] = isCctor ? "StaticConstructor" : isCtor ? "Constructor" : "Ordinary",
                 ["outputKind"] = outputKind
             };
+            if (isDelegateInvoke) mMeta["isDelegateInvoke"] = "true";
             if (mAttrs.Count > 0) mMeta["attributes"] = string.Join(",", mAttrs);
             if (mName is "Main" or "<Main>$" && md.Attributes.HasFlag(MethodAttributes.Static)) mMeta["isEntryPointMain"] = "true";
             if (isCtor && ctorParamCount == 0 && ilByteLength is > 0 and <= 8 && localFields.Count == 0 && localCalls.Count == 0)
             {
                 mMeta["isEmptyConstructor"] = "true";
+            }
+
+            if (isOverride)
+            {
+                mMeta["isOverride"] = "true";
+                var isBaseInSolution = baseTypeFormattedId is not null &&
+                    (ctx.KnownTypeIds.Contains(baseTypeFormattedId) ||
+                     ctx.OpenGenericIndex.ContainsKey(MetadataNameFormatter.ComputeGenericStructuralKey(baseTypeFormattedId)));
+                mMeta["implementsExternalContract"] = isBaseInSolution ? "false" : "true";
+            }
+
+            if (isExplicitInterfaceImpl || isImplicitInterfaceImpl)
+            {
+                mMeta["implementsInterface"] = "true";
+                bool isExternalContract;
+                if (isExplicitInterfaceImpl && !string.IsNullOrEmpty(explicitImplInterface))
+                {
+                    var key = MetadataNameFormatter.ComputeGenericStructuralKey(explicitImplInterface);
+                    isExternalContract = !ctx.KnownTypeIds.Contains(explicitImplInterface) && !ctx.OpenGenericIndex.ContainsKey(key);
+                }
+                else
+                {
+                    isExternalContract = implementedInterfaceIds.Any(iid =>
+                        !ctx.KnownTypeIds.Contains(iid) &&
+                        !ctx.OpenGenericIndex.ContainsKey(MetadataNameFormatter.ComputeGenericStructuralKey(iid)));
+                }
+                if (isExternalContract || !mMeta.ContainsKey("implementsExternalContract"))
+                {
+                    mMeta["implementsExternalContract"] = isExternalContract ? "true" : "false";
+                }
             }
 
             ctx.Nodes.Add(new CodeNode(
@@ -820,7 +1032,8 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
 
             var allMethodRefs = new List<(EntityHandle Token, DependencyKind Kind)>();
             if (ilResult is not null) allMethodRefs.AddRange(ilResult.References);
-            if (folded is not null) allMethodRefs.AddRange(folded.IlReferences);
+            if (stateMachineFolded is not null) allMethodRefs.AddRange(stateMachineFolded.IlReferences);
+            if (nameFolded is not null) allMethodRefs.AddRange(nameFolded.IlReferences);
 
             foreach (var (token, depKind) in allMethodRefs)
             {
@@ -844,23 +1057,55 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
         out List<string> typeAttrNames)
     {
         var baseTypesList = new List<string>();
+        string? baseStructuralKey = null;
         if (!td.BaseType.IsNil)
         {
-            var baseId = MetadataNameFormatter.FormatEntityHandleType(reader, td.BaseType);
+            var baseId = DemangleFileLocalTypeId(MetadataNameFormatter.FormatEntityHandleType(reader, td.BaseType));
             if (!string.IsNullOrEmpty(baseId) && baseId is not ("System.Object" or "System.ValueType" or "System.Enum"))
             {
                 baseTypesList.Add(baseId);
+                baseStructuralKey = MetadataNameFormatter.ComputeGenericStructuralKey(baseId);
                 RecordFormattedTypeWithGenericArgs(typeId, baseId, DependencyKind.Inherits, null, ctx);
             }
         }
 
+        var rawInterfaces = new List<(string Id, string StructuralKey)>();
         foreach (var ih in td.GetInterfaceImplementations())
         {
             var ifaceHandle = reader.GetInterfaceImplementation(ih).Interface;
-            var ifaceId = MetadataNameFormatter.FormatEntityHandleType(reader, ifaceHandle);
+            var ifaceId = DemangleFileLocalTypeId(MetadataNameFormatter.FormatEntityHandleType(reader, ifaceHandle));
             if (!string.IsNullOrEmpty(ifaceId))
             {
                 baseTypesList.Add(ifaceId);
+                rawInterfaces.Add((ifaceId, MetadataNameFormatter.ComputeGenericStructuralKey(ifaceId)));
+            }
+        }
+
+        // CLR InterfaceImpl flattens all transitive interfaces; subtract interfaces inherited from BaseType
+        // or transitively implied by another implemented interface to match C#/Roslyn direct Implements edges.
+        var inheritedOrTransitive = new HashSet<string>(StringComparer.Ordinal);
+        if (baseStructuralKey is not null && ctx.InterfacesByTypeKey.TryGetValue(baseStructuralKey, out var baseIfaces))
+        {
+            inheritedOrTransitive.UnionWith(baseIfaces);
+        }
+        foreach (var (_, ifaceKey) in rawInterfaces)
+        {
+            if (ctx.InterfacesByTypeKey.TryGetValue(ifaceKey, out var superIfaces))
+            {
+                foreach (var sup in superIfaces)
+                {
+                    if (!string.Equals(sup, ifaceKey, StringComparison.Ordinal))
+                    {
+                        inheritedOrTransitive.Add(sup);
+                    }
+                }
+            }
+        }
+
+        foreach (var (ifaceId, ifaceKey) in rawInterfaces)
+        {
+            if (!inheritedOrTransitive.Contains(ifaceKey))
+            {
                 RecordFormattedTypeWithGenericArgs(typeId, ifaceId, DependencyKind.Implements, null, ctx);
             }
         }
@@ -1550,7 +1795,46 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
         {
             return $"{projectName}.Program";
         }
-        return MetadataNameFormatter.FormatTypeDefinition(reader, th);
+        var raw = MetadataNameFormatter.FormatTypeDefinition(reader, th);
+        return DemangleFileLocalTypeId(raw);
+    }
+
+    private static string DemangleFileLocalTypeId(string formattedTypeId)
+    {
+        if (!formattedTypeId.Contains("__", StringComparison.Ordinal) || !formattedTypeId.Contains('<'))
+        {
+            return formattedTypeId;
+        }
+
+        // FormatTypeDefinition joins namespace/declaring segments with '.'; demangle any file-local segment
+        // `<FileStem>F<64-hex>__<TypeName>` -> `<TypeName>@<FileStem>:<6-hex>` matching Roslyn's file-local convention.
+        var parts = formattedTypeId.Split('.');
+        var changed = false;
+        for (var i = 0; i < parts.Length; i++)
+        {
+            if (TryDemangleFileLocalSegment(parts[i], out var simpleName, out var fileStem, out var hash6))
+            {
+                parts[i] = $"{simpleName}@{fileStem}:{hash6}";
+                changed = true;
+            }
+        }
+        return changed ? string.Join('.', parts) : formattedTypeId;
+    }
+
+    private static bool TryDemangleFileLocalSegment(string segment, out string simpleName, out string fileStem, out string hash6)
+    {
+        simpleName = string.Empty;
+        fileStem = string.Empty;
+        hash6 = string.Empty;
+        if (!IsFileLocalMetadataTypeName(segment))
+        {
+            return false;
+        }
+        var close = segment.IndexOf('>', 1);
+        fileStem = segment[1..close];
+        hash6 = segment[(close + 2)..(close + 8)].ToUpperInvariant();
+        simpleName = segment[(close + 68)..];
+        return simpleName.Length > 0;
     }
 
     private static bool HasTopLevelMain(MetadataReader reader, TypeDefinition td) =>
@@ -1564,9 +1848,28 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
 
     private static string? TryExtractOriginMethodName(string compilerGeneratedName)
     {
-        // Matches "<MethodName>d__5", "<MethodName>b__0", "<MethodName>g__Local|1_0"
+        // Handles "<MethodName>d__5", "<MethodName>b__0", "<MethodName>g__Local|1_0",
+        // "<<Main>$>d__0", and "<<MethodName>b__0>d" (async lambdas).
         if (compilerGeneratedName.Length > 2 && compilerGeneratedName[0] == '<')
         {
+            if (compilerGeneratedName.StartsWith("<<Main>$>", StringComparison.Ordinal))
+            {
+                return "<Main>$";
+            }
+
+            if (compilerGeneratedName.StartsWith("<<", StringComparison.Ordinal))
+            {
+                var innerClose = compilerGeneratedName.IndexOf('>', 2);
+                if (innerClose > 2)
+                {
+                    var inner = compilerGeneratedName[2..innerClose];
+                    if (!string.IsNullOrEmpty(inner) && !inner.Contains('<'))
+                    {
+                        return inner;
+                    }
+                }
+            }
+
             var close = compilerGeneratedName.IndexOf('>', 1);
             if (close > 1)
             {
@@ -1604,6 +1907,118 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
             }
         }
         return true;
+    }
+
+    private static bool ShouldSkipType(
+        LoadedAssembly asm,
+        TypeDefinition td,
+        bool includeGenerated,
+        Dictionary<string, bool> generatedPathCache,
+        string rootDir)
+    {
+        if (ShouldSkipType(asm.Reader, td, includeGenerated))
+        {
+            return true;
+        }
+
+        if (!includeGenerated && asm.PdbReader is not null && IsTypeAllGeneratedInPdb(asm, td, generatedPathCache, rootDir))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsTypeAllGeneratedInPdb(
+        LoadedAssembly asm,
+        TypeDefinition td,
+        Dictionary<string, bool> generatedPathCache,
+        string rootDir)
+    {
+        var pdbReader = asm.PdbReader;
+        if (pdbReader is null) return false;
+
+        var sawDoc = false;
+        foreach (var mh in td.GetMethods())
+        {
+            var rawDoc = TryGetMethodRawPdbDocumentPath(pdbReader, mh);
+            if (rawDoc is null) continue;
+            sawDoc = true;
+            if (!IsGeneratedPdbDocumentPath(rawDoc, rootDir, generatedPathCache))
+            {
+                return false;
+            }
+        }
+
+        return sawDoc;
+    }
+
+    private static string? TryGetMethodRawPdbDocumentPath(MetadataReader? pdbReader, MethodDefinitionHandle mh)
+    {
+        if (pdbReader is null) return null;
+        try
+        {
+            var debugInfo = pdbReader.GetMethodDebugInformation(mh);
+            foreach (var sp in debugInfo.GetSequencePoints())
+            {
+                if (!sp.IsHidden && !sp.Document.IsNil)
+                {
+                    return pdbReader.GetString(pdbReader.GetDocument(sp.Document).Name);
+                }
+            }
+        }
+        catch { }
+        return null;
+    }
+
+    private static bool IsGeneratedPdbDocumentPath(string? rawDocPath, string rootDir, Dictionary<string, bool> cache)
+    {
+        if (string.IsNullOrWhiteSpace(rawDocPath)) return false;
+        if (cache.TryGetValue(rawDocPath, out var cached)) return cached;
+
+        var normalized = rawDocPath.Replace('\\', '/');
+        var isGen =
+            normalized.Contains("/obj/", StringComparison.OrdinalIgnoreCase) ||
+            normalized.StartsWith("obj/", StringComparison.OrdinalIgnoreCase) ||
+            normalized.EndsWith(".g.cs", StringComparison.OrdinalIgnoreCase) ||
+            normalized.EndsWith(".g.i.cs", StringComparison.OrdinalIgnoreCase) ||
+            normalized.EndsWith(".generated.cs", StringComparison.OrdinalIgnoreCase) ||
+            normalized.EndsWith(".designer.cs", StringComparison.OrdinalIgnoreCase) ||
+            normalized.EndsWith(".i.cs", StringComparison.OrdinalIgnoreCase);
+
+        if (!isGen)
+        {
+            // Check <auto-generated> header if source file is accessible on disk (catches Polyfill and source-generator outputs without .g.cs).
+            string? diskPath = File.Exists(rawDocPath) ? rawDocPath : null;
+            if (diskPath is null && !string.IsNullOrWhiteSpace(rootDir))
+            {
+                var rel = MakeRelativePath(rootDir, rawDocPath);
+                var combined = Path.Combine(rootDir, rel);
+                if (File.Exists(combined)) diskPath = combined;
+            }
+            if (diskPath is not null)
+            {
+                try
+                {
+                    using var sr = new StreamReader(diskPath);
+                    for (var lineIdx = 0; lineIdx < 12; lineIdx++)
+                    {
+                        var line = sr.ReadLine();
+                        if (line is null) break;
+                        if (line.Contains("<auto-generated", StringComparison.OrdinalIgnoreCase) ||
+                            line.Contains("<autogenerated", StringComparison.OrdinalIgnoreCase))
+                        {
+                            isGen = true;
+                            break;
+                        }
+                    }
+                }
+                catch { }
+            }
+        }
+
+        cache[rawDocPath] = isGen;
+        return isGen;
     }
 
     private static bool ShouldSkipType(MetadataReader reader, TypeDefinition td, bool includeGenerated)
@@ -1678,7 +2093,8 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
                 (parentName.EndsWith("CompilerGeneratedAttribute", StringComparison.Ordinal) ||
                  parentName.EndsWith("GeneratedCodeAttribute", StringComparison.Ordinal) ||
                  parentName.EndsWith("TestSDKAutoGeneratedCode", StringComparison.Ordinal) ||
-                 parentName.EndsWith("TestSDKAutoGeneratedCodeAttribute", StringComparison.Ordinal)))
+                 parentName.EndsWith("TestSDKAutoGeneratedCodeAttribute", StringComparison.Ordinal) ||
+                 string.Equals(parentName, "Microsoft.CodeAnalysis.EmbeddedAttribute", StringComparison.Ordinal)))
             {
                 return true;
             }
@@ -2133,7 +2549,6 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
                 return tfmMatch;
             }
             matchedRequestedTfm = false;
-            return null;
         }
 
         // Align default multi-TFM selection with Roslyn by preferring the first declared TFM in the .csproj
@@ -2562,6 +2977,14 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
             {
                 dlls.Add(dll);
                 projectNamesByDll[dll] = name;
+                if (!string.IsNullOrWhiteSpace(options.TargetFramework) && !matchedTfm)
+                {
+                    var fallbackTfm = Path.GetFileName(Path.GetDirectoryName(dll)) ?? "default";
+                    diagnostics.Add(new ExtractionDiagnostic(
+                        ExtractionDiagnosticSeverity.Warning,
+                        $"Requested TargetFramework '{options.TargetFramework}' did not match '{name}' (loaded '{fallbackTfm}'); analyzed '{fallbackTfm}' instead.",
+                        name));
+                }
             }
             else
             {
@@ -2824,8 +3247,22 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
     private static string MakeRelativePath(string rootDir, string path)
     {
         if (string.IsNullOrWhiteSpace(path)) return path;
+        var normalized = path.Replace('\\', '/');
+        // Strip Roslyn deterministic / SourceLink path-map prefixes (e.g. "/_/src/Foo.cs" or "/_1/src/Foo.cs")
+        if (normalized.StartsWith("/_/", StringComparison.Ordinal))
+        {
+            return normalized[3..];
+        }
+        if (normalized.StartsWith("/_", StringComparison.Ordinal))
+        {
+            var nextSlash = normalized.IndexOf('/', 2);
+            if (nextSlash > 2 && normalized.AsSpan(2, nextSlash - 2).ToString().All(char.IsAsciiDigit))
+            {
+                return normalized[(nextSlash + 1)..];
+            }
+        }
         try { return Path.GetRelativePath(rootDir, path).Replace('\\', '/'); }
-        catch { return path.Replace('\\', '/'); }
+        catch { return normalized; }
     }
 
     private sealed class ExtractionContext(
@@ -2836,7 +3273,9 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
         HashSet<string> collidingTypeIds,
         Dictionary<string, string> openGenericIndex,
         HashSet<string> knownMethodIds,
-        Dictionary<(string OwnerId, string MethodName, int ParamCount), string> methodIdsBySimpleKey)
+        Dictionary<(string OwnerId, string MethodName, int ParamCount), string> methodIdsBySimpleKey,
+        Dictionary<string, HashSet<string>> interfacesByTypeKey,
+        Dictionary<string, bool> generatedPathCache)
     {
         public string RootDir { get; } = rootDir;
         public ExtractionOptions Options { get; } = options;
@@ -2846,6 +3285,8 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
         public Dictionary<string, string> OpenGenericIndex { get; } = openGenericIndex;
         public HashSet<string> KnownMethodIds { get; } = knownMethodIds;
         public Dictionary<(string OwnerId, string MethodName, int ParamCount), string> MethodIdsBySimpleKey { get; } = methodIdsBySimpleKey;
+        public Dictionary<string, HashSet<string>> InterfacesByTypeKey { get; } = interfacesByTypeKey;
+        public Dictionary<string, bool> GeneratedPathCache { get; } = generatedPathCache;
         public string CurrentProjectName { get; set; } = string.Empty;
         public List<string> CurrentInternalRefs { get; set; } = [];
         public List<CodeNode> Nodes { get; } = [];

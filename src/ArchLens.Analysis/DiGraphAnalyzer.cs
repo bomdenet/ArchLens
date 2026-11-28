@@ -232,43 +232,86 @@ public static class DiGraphAnalyzer
             return bucket;
         }
 
-        // An unconditional non-TryAdd final registration overrides all prior registrations (last-wins).
-        if (bucket[^1].BranchScope is null && !bucket[^1].IsTryAdd)
+        // Find the last unconditional non-TryAdd registration: it overrides everything before it (last-wins),
+        // and once unconditionally registered, any later TryAdd (conditional or unconditional) is a no-op.
+        var lastUnconditionalAddIdx = -1;
+        for (var i = bucket.Count - 1; i >= 0; i--)
         {
-            return [bucket[^1]];
+            if (bucket[i].BranchScope is null && !bucket[i].IsTryAdd)
+            {
+                lastUnconditionalAddIdx = i;
+                break;
+            }
         }
 
-        // Trailing conditional branches and/or unconditional TryAdd fallbacks (e.g. if (Cond) AddScoped(); TryAddSingleton();):
-        // keep the last registration in each distinct branch plus any trailing TryAdd fallback so captive checks inspect all runtime branches.
-        var lastByBranch = new Dictionary<string, DiRegistration>(StringComparer.Ordinal);
-        DiRegistration? trailingUnconditionalTryAdd = null;
-        DiRegistration? priorUnconditional = null;
-        for (var i = bucket.Count - 1; i >= 0; i--)
+        if (lastUnconditionalAddIdx >= 0)
+        {
+            if (lastUnconditionalAddIdx == bucket.Count - 1)
+            {
+                return [bucket[^1]];
+            }
+
+            var priorUnconditional = bucket[lastUnconditionalAddIdx];
+            var trailingBranches = new Dictionary<string, DiRegistration>(StringComparer.Ordinal);
+            for (var i = lastUnconditionalAddIdx + 1; i < bucket.Count; i++)
+            {
+                var r = bucket[i];
+                if (r.IsTryAdd)
+                {
+                    continue;
+                }
+                if (r.BranchScope is not null)
+                {
+                    trailingBranches[r.BranchScope] = r;
+                }
+            }
+
+            if (trailingBranches.Count == 0)
+            {
+                return [priorUnconditional];
+            }
+
+            var result = trailingBranches.Values.ToList();
+            if (result.Count == 1)
+            {
+                result.Add(priorUnconditional);
+            }
+            return result;
+        }
+
+        // No unconditional non-TryAdd registration exists. Evaluate forward:
+        // conditional branches accumulate independently; the first unconditional TryAdd acts as fallback
+        // for paths where no prior branch executed, and blocks all subsequent TryAdd calls.
+        var byBranch = new Dictionary<string, DiRegistration>(StringComparer.Ordinal);
+        DiRegistration? firstUnconditionalTryAdd = null;
+        for (var i = 0; i < bucket.Count; i++)
         {
             var r = bucket[i];
             if (r.BranchScope is null)
             {
-                if (r.IsTryAdd && lastByBranch.Count == 0 && trailingUnconditionalTryAdd is null)
+                if (r.IsTryAdd)
                 {
-                    trailingUnconditionalTryAdd = r;
+                    if (firstUnconditionalTryAdd is null)
+                    {
+                        firstUnconditionalTryAdd = r;
+                    }
                     continue;
                 }
-                priorUnconditional = r;
-                break;
             }
-            lastByBranch.TryAdd(r.BranchScope, r);
+            else
+            {
+                if (r.IsTryAdd && (firstUnconditionalTryAdd is not null || byBranch.ContainsKey(r.BranchScope)))
+                {
+                    continue;
+                }
+                byBranch[r.BranchScope] = r;
+            }
         }
 
-        var selected = lastByBranch.Values.ToList();
-        if (priorUnconditional is not null && selected.Count == 1)
+        var selected = byBranch.Values.ToList();
+        if (firstUnconditionalTryAdd is not null)
         {
-            // Single conditional `if` without `else`: prior unconditional registration still applies when branch is skipped
-            selected.Add(priorUnconditional);
-        }
-        if (trailingUnconditionalTryAdd is not null)
-        {
-            // Unconditional TryAdd after conditional branch(es) applies whenever no prior branch executed
-            selected.Add(trailingUnconditionalTryAdd);
+            selected.Add(firstUnconditionalTryAdd);
         }
         return selected.Count > 0 ? selected : [bucket[^1]];
     }

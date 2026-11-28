@@ -14,7 +14,7 @@ Tools follow a **coarse-grained + token-efficient** design: a focused set of 13 
 | `dependency_graph` | Dependency graph and detected cycles (scoped to `filter`, aligned with default namespace cycle suppression; includes method-level call graph) | `path`, `scope` (`project\|namespace\|type\|method`), `filter?`, `maxNodes?`, `maxEdges?`, `includeCycles?`, `maxCycles?`, `includeSuppressedCycles?`, `format?`, `refresh?`, `targetFramework?`, `backend?` |
 | `hotspots` | Top-N hotspots by selected metric (including composite `god_class` with `godClassScore`, peak and total Cyclomatic/Cognitive Complexity, LCOM4, and custom plugin metrics; `fields` also accepts loaded custom metric names) | `path`, `sortBy` (`complexity\|total_complexity\|god_class\|cognitive\|total_cognitive\|lcom4\|coupling\|afferent\|instability\|distance\|lines\|ctor\|<custom>`), `scope` (`type\|namespace\|method`), `filter?`, `topN?`, `offset?`, `fields?`, `summaryOnly?`, `refresh?`, `targetFramework?`, `backend?` |
 | `check_rules` | Evaluate `.archlens.yaml`, built-in presets (including comma-separated presets), and enabled plugins (optionally with Roslyn analyzer diagnostics, namespaced as `analyzer:{id}` if an analyzer ID collides with a configured rule); returns `snapshotId`/`capturedAt`/`evaluatedRules`, reports `suppressedCycles`, flags 0-match `rootNamespace` as `ARCHLENS-CONFIG-001` error with detected prefixes, and skips degraded projects by default | `path`, `rulesPath?`, `preset?`, `rootNamespace?`, `maxViolations?`, `offset?`, `summaryOnly?`, `includeDegraded?`, `refresh?`, `includeTests?`, `includeMethods?`, `includeAnalyzers?`, `analyzerCategories?`, `targetFramework?`, `backend?` |
-| `query` | Execute read-only SQL (`SELECT`/`WITH`) over an in-memory SQLite projection (`nodes`, `edges`, `metrics`, `projects`, `di_registrations`, `analyzer_diagnostics`, `custom_metrics`, `schema_info`) with `sqlite3_set_authorizer`, `loadStatus`, column hints, and `includeSchema: true` | `path?`, `sql?`, `includeSchema?`, `maxRows?`, `includeMethods?`, `includeTests?`, `includeAnalyzers?`, `refresh?`, `targetFramework?`, `backend?` |
+| `query` | Execute read-only SQL (`SELECT`/`WITH`) over an in-memory SQLite projection (`nodes`, `edges`, `metrics`, `projects`, `di_registrations`, `analyzer_diagnostics`, `custom_metrics`, `schema_info`) with `sqlite3_set_authorizer`, `loadStatus`, column hints, 500-row ceiling, and `includeSchema: true` | `path?`, `sql?`, `includeSchema?`, `maxRows?` (default `100`, capped at `500`), `includeMethods?`, `includeTests?`, `includeAnalyzers?`, `refresh?`, `targetFramework?`, `backend?` |
 | `export_diagram` | Export the dependency graph to Mermaid, Graphviz DOT, or Structurizr DSL with cycle highlighting and truncation/empty-filter comments | `path`, `format` (`mermaid\|dot\|structurizr`), `scope`, `filter?`, `maxNodes?`, `refresh?`, `targetFramework?`, `backend?` |
 | `dead_code` | Detect potentially dead types/methods via reachability BFS with `auto\|app\|lib\|strict` profiles, Blazor/XAML/ASP.NET/EF Core/DI detectors, test-support exclusion, and `.archlens.yaml` `acknowledge:` support. Use `scope="type"` first for highest signal; `scope="method"` skips implicit/parameterless/DTO-record serializer constructors on reachable types | `path`, `scope` (`type\|method`), `profile?`, `treatPublicApiAsEntryPoint?`, `filter?`, `maxItems?`, `offset?`, `summaryOnly?`, `includeTests?`, `refresh?`, `targetFramework?`, `backend?` |
 | `di_analysis` | Analyze `IServiceCollection` registrations: compact lifetime/project summary, filters, captive dependencies, and single-implementation interfaces (`includeRegistrations` defaults to `false`) | `path`, `includeRegistrations?`, `summaryOnly?`, `lifetime?`, `project?`, `serviceType?`, `onlyCaptive?`, `onlyUnregistered?`, `offset?`, `limit?`, `includeTests?`, `refresh?`, `targetFramework?` |
@@ -35,17 +35,16 @@ Tools follow a **coarse-grained + token-efficient** design: a focused set of 13 
 ## Feedback Delivery (`give_feedback`)
 
 Delivery goes to the **shared bomdenet intake** by default, so no token is needed on the user's machine. Set
-`ARCHLENS_FEEDBACK_MODE=off` to disable reporting completely, or point `ARCHLENS_FEEDBACK_URL` at your own endpoint.
+`ARCHLENS_FEEDBACK_MODE=off` to disable reporting completely, set `ARCHLENS_FEEDBACK_TOKEN` to file GitHub issues directly, or point `ARCHLENS_FEEDBACK_URL` at your own endpoint.
 
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
-| `ARCHLENS_FEEDBACK_TOKEN` | — | Fine-grained GitHub PAT with `issues: write` on the target repository |
-| `GITHUB_TOKEN` | — | Fallback when the ArchLens-specific token is unset |
+| `ARCHLENS_FEEDBACK_TOKEN` | — | Fine-grained GitHub PAT with `issues: write` on the target repository; routes directly to GitHub Issues when `ARCHLENS_FEEDBACK_URL` is unset (never forwarded to third-party endpoints) |
 | `ARCHLENS_FEEDBACK_REPO` | `bomdenet/ArchLens` | Target repository in `owner/name` form |
-| `ARCHLENS_FEEDBACK_URL` | `https://feedback.bomdenet.com/api/feedback` | HTTP intake endpoint; takes precedence over direct GitHub calls, so end users need no token |
+| `ARCHLENS_FEEDBACK_URL` | `https://feedback.bomdenet.com/api/feedback` | HTTP intake endpoint; takes precedence over `ARCHLENS_FEEDBACK_TOKEN` when explicitly set, and never receives GitHub tokens |
 | `ARCHLENS_FEEDBACK_API` | `https://api.github.com` | API base override (GitHub Enterprise or a self-hosted mock) |
-| `ARCHLENS_FEEDBACK_MODE` | `auto` | `auto` (deliver to the intake), `outbox` (queue only, nothing leaves the machine), `off` (disable the tool) |
-| `ARCHLENS_FEEDBACK_MAX_PER_HOUR` | `5` | Sliding one-hour delivery limit, persisted across restarts |
+| `ARCHLENS_FEEDBACK_MODE` | `auto` | `auto` (deliver to the intake/GitHub), `outbox` (queue only, nothing leaves the machine even across restarts), `off` (disable the tool) |
+| `ARCHLENS_FEEDBACK_MAX_PER_HOUR` | `5` | Sliding one-hour delivery limit, persisted across restarts (applied to both interactive submits and startup outbox flushes) |
 | `ARCHLENS_FEEDBACK_OUTBOX` | `%LOCALAPPDATA%/ArchLens/feedback` | Queue of undelivered reports (`failed/` after 5 attempts) |
 
 Behavior notes:

@@ -211,7 +211,7 @@ public sealed class ArchitectureAnalyzerService
 
         if (graph.LoadStatus?.Approximate == true && key is "cognitive" or "cognitive_complexity" or "total_cognitive")
         {
-            throw new ArgumentException("Cognitive complexity is unavailable with backend='il'. Pass backend: 'roslyn'.");
+            throw new ArgumentException("Cognitive complexity is unavailable with backend='il'. Use the Roslyn backend instead (--backend roslyn / backend: 'roslyn').");
         }
 
         var metricsMap = scope switch
@@ -293,7 +293,10 @@ public sealed class ArchitectureAnalyzerService
         };
 
         var items = ordered.Take(Math.Max(1, topN)).ToList();
-        return new HotspotsReport(scope, sortBy!, metricsMap.Count, items, hotspotsNote);
+        int? matchedCount = !string.IsNullOrWhiteSpace(filterPattern) || filtered.Count != metricsMap.Count
+            ? filtered.Count
+            : null;
+        return new HotspotsReport(scope, sortBy!, metricsMap.Count, items, hotspotsNote, matchedCount);
     }
 
     public static double ComputeGodClassScore(NodeMetrics m) =>
@@ -338,7 +341,7 @@ public sealed class ArchitectureAnalyzerService
                 {
                     NoDeadCodeRule deadCodeRule => deadCodeRule.Evaluate(graph, typeMetrics, mergedDetectors, acknowledgedDeadCode),
                     NoCyclesRule noCyclesRule => noCyclesRule.EvaluateWithSuppressed(graph, typeMetrics, suppressedCycles, seenSuppressed),
-                    MaxMetricRule metric => metric.Evaluate(graph, typeMetrics, acknowledgedViolations),
+                    MaxMetricRule metric => metric.Evaluate(graph, typeMetrics, acknowledgedViolations, extraMetricCalculators),
                     GodClassRule godClass => godClass.Evaluate(graph, typeMetrics, acknowledgedViolations),
                     _ => rule.Evaluate(graph, typeMetrics)
                 };
@@ -1165,11 +1168,11 @@ public sealed class ArchitectureAnalyzerService
         if (byName.Count > 1) return (null, byName.OrderBy(m => m.FullName, StringComparer.Ordinal).ToList());
 
         var bySuffix = methods.Where(m => m.FullName.EndsWith("." + query, StringComparison.OrdinalIgnoreCase) ||
-                                          m.FullName.Contains("." + query + "(", StringComparison.OrdinalIgnoreCase)).ToList();
+                                          MethodHeader(m.FullName).EndsWith("." + query, StringComparison.OrdinalIgnoreCase)).ToList();
         if (bySuffix.Count == 1) return (bySuffix[0], []);
         if (bySuffix.Count > 1) return (null, bySuffix.OrderBy(m => m.FullName, StringComparer.Ordinal).ToList());
 
-        var byContains = methods.Where(m => m.FullName.Contains(query, StringComparison.OrdinalIgnoreCase)).ToList();
+        var byContains = methods.Where(m => MethodHeader(m.FullName).Contains(query, StringComparison.OrdinalIgnoreCase)).ToList();
         if (byContains.Count == 1) return (byContains[0], []);
         if (byContains.Count > 1) return (null, byContains.OrderBy(m => m.FullName, StringComparer.Ordinal).ToList());
 
@@ -1202,6 +1205,19 @@ public sealed class ArchitectureAnalyzerService
         if (bySuffix.Count == 1) return (bySuffix[0], []);
         if (bySuffix.Count > 1) return (null, bySuffix.OrderBy(t => t.FullName, StringComparer.Ordinal).ToList());
 
+        // Match generic types when the caller omits type parameters (e.g. "Imp.Box" -> "Imp.Box<T>").
+        var byStrippedFull = types.Where(t => StripGenericParameters(t.FullName).Equals(query, StringComparison.OrdinalIgnoreCase)).ToList();
+        if (byStrippedFull.Count == 1) return (byStrippedFull[0], []);
+        if (byStrippedFull.Count > 1) return (null, byStrippedFull.OrderBy(t => t.FullName, StringComparer.Ordinal).ToList());
+
+        var byStrippedShort = types.Where(t => StripGenericParameters(t.Name).Equals(query, StringComparison.OrdinalIgnoreCase)).ToList();
+        if (byStrippedShort.Count == 1) return (byStrippedShort[0], []);
+        if (byStrippedShort.Count > 1) return (null, byStrippedShort.OrderBy(t => t.FullName, StringComparer.Ordinal).ToList());
+
+        var byStrippedSuffix = types.Where(t => StripGenericParameters(t.FullName).EndsWith("." + query, StringComparison.OrdinalIgnoreCase)).ToList();
+        if (byStrippedSuffix.Count == 1) return (byStrippedSuffix[0], []);
+        if (byStrippedSuffix.Count > 1) return (null, byStrippedSuffix.OrderBy(t => t.FullName, StringComparer.Ordinal).ToList());
+
         return (null, []);
     }
 
@@ -1229,8 +1245,8 @@ public sealed class ArchitectureAnalyzerService
             ?? methods.FirstOrDefault(m => m.FullName.StartsWith(query + "(", StringComparison.OrdinalIgnoreCase))
             ?? methods.FirstOrDefault(m => m.Name.Equals(query, StringComparison.OrdinalIgnoreCase))
             ?? methods.FirstOrDefault(m => m.FullName.EndsWith("." + query, StringComparison.OrdinalIgnoreCase) ||
-                                           m.FullName.Contains("." + query + "(", StringComparison.OrdinalIgnoreCase))
-            ?? methods.FirstOrDefault(m => m.FullName.Contains(query, StringComparison.OrdinalIgnoreCase));
+                                           MethodHeader(m.FullName).EndsWith("." + query, StringComparison.OrdinalIgnoreCase))
+            ?? methods.FirstOrDefault(m => MethodHeader(m.FullName).Contains(query, StringComparison.OrdinalIgnoreCase));
     }
 
     public static CodeNode? ResolveTypeNode(CodeGraph graph, string query)
@@ -1264,8 +1280,41 @@ public sealed class ArchitectureAnalyzerService
         }
 
         // 4. Suffix match (e.g. "Analysis.CycleDetector")
-        return types.FirstOrDefault(t =>
+        var bySuffix = types.FirstOrDefault(t =>
             t.FullName.EndsWith("." + query, StringComparison.OrdinalIgnoreCase));
+        if (bySuffix is not null)
+        {
+            return bySuffix;
+        }
+
+        // 5. Generic-stripped full/short/suffix match (e.g. "Imp.Box" -> "Imp.Box<T>")
+        return types.FirstOrDefault(t => StripGenericParameters(t.FullName).Equals(query, StringComparison.OrdinalIgnoreCase))
+            ?? types.FirstOrDefault(t => StripGenericParameters(t.Name).Equals(query, StringComparison.OrdinalIgnoreCase))
+            ?? types.FirstOrDefault(t => StripGenericParameters(t.FullName).EndsWith("." + query, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static string MethodHeader(string fullMethodName)
+    {
+        var openParen = fullMethodName.IndexOf('(');
+        return openParen > 0 ? fullMethodName[..openParen] : fullMethodName;
+    }
+
+    private static string StripGenericParameters(string name)
+    {
+        if (!name.Contains('<'))
+        {
+            return name;
+        }
+
+        var sb = new System.Text.StringBuilder(name.Length);
+        var depth = 0;
+        foreach (var ch in name)
+        {
+            if (ch == '<') { depth++; continue; }
+            if (ch == '>') { if (depth > 0) depth--; continue; }
+            if (depth == 0) sb.Append(ch);
+        }
+        return sb.ToString();
     }
 }
 
@@ -1314,7 +1363,8 @@ public sealed record HotspotsReport(
     string SortBy,
     int TotalEvaluated,
     IReadOnlyList<NodeMetrics> Items,
-    string? Note = null);
+    string? Note = null,
+    int? MatchedCount = null);
 
 public sealed record EvaluatedRuleSummary(
     string Id,

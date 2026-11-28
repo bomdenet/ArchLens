@@ -5720,6 +5720,190 @@ public sealed class EvaluationFixesTests
         }
     }
 
+    [Fact]
+    public async Task Cycle23Fixes_GenericResolution_ImpactContracts_DiTryAdd_CustomMethodMetric_YamlValidation_IlStaticAndStateMachines()
+    {
+        var tempDir = CreateTempDir();
+        try
+        {
+            var analyzer = new ArchitectureAnalyzerService();
+            var yaml = new YamlRuleSetProvider();
+
+            // 1. Generic type query without <T> resolves to type, NOT unrelated consumer method with Box<int> parameter
+            var resNodes = new List<CodeNode>
+            {
+                new("Imp.Box<T>", "Box<T>", "Imp.Box<T>", NodeKind.Type, "App", "Imp", TypeKind.Class),
+                new("Imp.OnlyCaller", "OnlyCaller", "Imp.OnlyCaller", NodeKind.Type, "App", "Imp", TypeKind.Class),
+                new("Imp.OnlyCaller.Consume(Imp.Box<int>)", "Consume", "Imp.OnlyCaller.Consume(Imp.Box<int>)", NodeKind.Method, "App", "Imp", ContainingTypeId: "Imp.OnlyCaller")
+            };
+            var resGraph = new CodeGraph(tempDir, resNodes, [], methodsIncluded: true);
+            var (resolved, ambiguous) = ArchitectureAnalyzerService.ResolveNodeWithAmbiguity(resGraph, "Imp.Box");
+            Assert.Empty(ambiguous);
+            Assert.NotNull(resolved);
+            Assert.Equal("Imp.Box<T>", resolved!.Id);
+
+            // 2. ImpactAnalyzer balanced generic stripping avoids cross-sibling DI exclusion & matches open generic interface methods,
+            //    and skips marker interfaces / data base classes so dead entities report 0 dependents
+            var impNodes = new List<CodeNode>
+            {
+                new("App.Container<T>.EntryA<U>", "EntryA<U>", "App.Container<T>.EntryA<U>", NodeKind.Type, "App", "App", TypeKind.Class, Location: new SourceLocation("A.cs", 1, 1), LineCount: 3),
+                new("App.Container<T>.EntryB<U>", "EntryB<U>", "App.Container<T>.EntryB<U>", NodeKind.Type, "App", "App", TypeKind.Class, Location: new SourceLocation("A.cs", 5, 1), LineCount: 3),
+                new("App.ServiceSetup", "ServiceSetup", "App.ServiceSetup", NodeKind.Type, "App", "App", TypeKind.Class, Location: new SourceLocation("S.cs", 1, 1), LineCount: 10),
+                new("App.IAggregateRoot", "IAggregateRoot", "App.IAggregateRoot", NodeKind.Type, "App", "App", TypeKind.Interface, Location: new SourceLocation("M.cs", 1, 1), LineCount: 1, MemberCount: 0),
+                new("App.BaseEntity", "BaseEntity", "App.BaseEntity", NodeKind.Type, "App", "App", TypeKind.Class, IsAbstract: true, Location: new SourceLocation("B.cs", 1, 1), LineCount: 4, CyclomaticComplexity: 0, MemberCount: 1),
+                new("App.DeadBuyer", "DeadBuyer", "App.DeadBuyer", NodeKind.Type, "App", "App", TypeKind.Class, Location: new SourceLocation("D.cs", 1, 1), LineCount: 4),
+                new("App.CatalogConfig", "CatalogConfig", "App.CatalogConfig", NodeKind.Type, "App", "App", TypeKind.Class, Location: new SourceLocation("C.cs", 1, 1), LineCount: 10),
+                new("App.Container<T>.IWorker<U>", "IWorker<U>", "App.Container<T>.IWorker<U>", NodeKind.Type, "App", "App", TypeKind.Interface, MemberCount: 1),
+                new("App.Container<T>.IWorker<U>.Execute(T, U)", "Execute", "App.Container<T>.IWorker<U>.Execute(T, U)", NodeKind.Method, "App", "App", ContainingTypeId: "App.Container<T>.IWorker<U>"),
+                new("App.WorkerImpl", "WorkerImpl", "App.WorkerImpl", NodeKind.Type, "App", "App", TypeKind.Class),
+                new("App.WorkerImpl.Execute(int, string)", "Execute", "App.WorkerImpl.Execute(int, string)", NodeKind.Method, "App", "App", ContainingTypeId: "App.WorkerImpl"),
+                new("App.WorkerCaller", "WorkerCaller", "App.WorkerCaller", NodeKind.Type, "App", "App", TypeKind.Class),
+                new("App.WorkerCaller.Run()", "Run", "App.WorkerCaller.Run()", NodeKind.Method, "App", "App", ContainingTypeId: "App.WorkerCaller")
+            };
+            var impEdges = new List<DependencyEdge>
+            {
+                new("App.ServiceSetup", "App.Container<T>.EntryA<U>", DependencyKind.TypeReference),
+                new("App.DeadBuyer", "App.IAggregateRoot", DependencyKind.Implements),
+                new("App.DeadBuyer", "App.BaseEntity", DependencyKind.Inherits),
+                new("App.CatalogConfig", "App.IAggregateRoot", DependencyKind.TypeReference),
+                new("App.CatalogConfig", "App.BaseEntity", DependencyKind.FieldOrProperty),
+                new("App.WorkerImpl", "App.Container<T>.IWorker<U>", DependencyKind.Implements),
+                new("App.WorkerCaller.Run()", "App.Container<T>.IWorker<U>.Execute(T, U)", DependencyKind.MethodCall)
+            };
+            var impDi = new List<DiRegistration>
+            {
+                new("App.Container<int>.EntryB<string>", "App.Container<int>.EntryB<string>", ServiceLifetimeKind.Singleton, RegisteredByTypeId: "App.ServiceSetup")
+            };
+            var impGraph = new CodeGraph(tempDir, impNodes, impEdges, diRegistrations: impDi, methodsIncluded: true);
+
+            var entryAImpact = analyzer.AnalyzeImpact(impGraph, "App.Container<T>.EntryA<U>", excludeRegistrations: true)!;
+            Assert.Equal(1, entryAImpact.DirectDependentsCount);
+            Assert.Contains(entryAImpact.ImpactedNodes, n => n.NodeId == "App.ServiceSetup");
+
+            var deadBuyerImpact = analyzer.AnalyzeImpact(impGraph, "App.DeadBuyer")!;
+            Assert.Equal(0, deadBuyerImpact.DirectDependentsCount);
+
+            var workerImpact = analyzer.AnalyzeImpact(impGraph, "App.WorkerImpl.Execute(int, string)")!;
+            Assert.Contains(workerImpact.ImpactedNodes, n => n.NodeId == "App.WorkerCaller.Run()");
+
+            // 3. DiGraphAnalyzer: unconditional Add* wins over trailing cross-project TryAdd*
+            var diNodes = new List<CodeNode>
+            {
+                new("App.IFoo", "IFoo", "App.IFoo", NodeKind.Type, "App", "App", TypeKind.Interface),
+                new("App.IBar", "IBar", "App.IBar", NodeKind.Type, "App", "App", TypeKind.Interface),
+                new("App.ScopedFoo", "ScopedFoo", "App.ScopedFoo", NodeKind.Type, "App", "App", TypeKind.Class),
+                new("App.SingletonFoo", "SingletonFoo", "App.SingletonFoo", NodeKind.Type, "Infra", "Infra", TypeKind.Class),
+                new("App.SingletonBar", "SingletonBar", "App.SingletonBar", NodeKind.Type, "App", "App", TypeKind.Class),
+                new("App.ScopedBar", "ScopedBar", "App.ScopedBar", NodeKind.Type, "Infra", "Infra", TypeKind.Class),
+                new("App.ConsumerFoo", "ConsumerFoo", "App.ConsumerFoo", NodeKind.Type, "App", "App", TypeKind.Class,
+                    Metadata: new Dictionary<string, string> { ["ctorParamTypes"] = "App.IFoo" }),
+                new("App.ConsumerBar", "ConsumerBar", "App.ConsumerBar", NodeKind.Type, "App", "App", TypeKind.Class,
+                    Metadata: new Dictionary<string, string> { ["ctorParamTypes"] = "App.IBar" })
+            };
+            var diRegs = new List<DiRegistration>
+            {
+                new("App.IFoo", "App.ScopedFoo", ServiceLifetimeKind.Scoped, ProjectName: "App", IsTryAdd: false),
+                new("App.IBar", "App.SingletonBar", ServiceLifetimeKind.Singleton, ProjectName: "App", IsTryAdd: false),
+                new("App.IFoo", "App.SingletonFoo", ServiceLifetimeKind.Singleton, ProjectName: "Infra", IsTryAdd: true),
+                new("App.IBar", "App.ScopedBar", ServiceLifetimeKind.Scoped, ProjectName: "Infra", IsTryAdd: true),
+                new("App.ConsumerFoo", "App.ConsumerFoo", ServiceLifetimeKind.Singleton, ProjectName: "App"),
+                new("App.ConsumerBar", "App.ConsumerBar", ServiceLifetimeKind.Singleton, ProjectName: "App")
+            };
+            var diGraph = new CodeGraph(tempDir, diNodes, [], diRegistrations: diRegs);
+            var diReport = analyzer.AnalyzeDi(diGraph);
+            Assert.Contains(diReport.CaptiveDependencies, c => c.ConsumerTypeId == "App.ConsumerFoo");
+            Assert.DoesNotContain(diReport.CaptiveDependencies, c => c.ConsumerTypeId == "App.ConsumerBar");
+
+            // 4. MaxMetricRule at method scope evaluates custom plugin metrics cleanly
+            var customCalc = new FixedMethodCustomMetricCalculator();
+            var customRule = new MaxMetricRule("CUST-M", "Custom method metric", "", RuleSeverity.Warning, "custom_score", 10, scope: NodeKind.Method);
+            var customCheck = analyzer.CheckRules(resGraph, [customRule], extraMetricCalculators: [customCalc]);
+            Assert.False(customCheck.ConfigurationError);
+            Assert.Contains(customCheck.Violations, v => v.RuleId == "CUST-M" && v.NodeId == "Imp.OnlyCaller.Consume(Imp.Box<int>)");
+
+            // 5. YAML strict validation & normalized configuration fingerprint
+            Assert.Throws<InvalidOperationException>(() => yaml.ParseYaml("version: 1\nrules:\n  - id: R1\n    type: max_metric\n    metric: line_count\n    threshold: .nan\n"));
+            Assert.Throws<InvalidOperationException>(() => yaml.ParseYaml("version: 1\nrules:\n  - id: R2\n    type: god_class\n    max_lines: -5\n"));
+            Assert.Throws<InvalidOperationException>(() => yaml.ParseYaml("version: 1\nrules:\n  - id: R3\n    type: forbid_dependency\n    from: A.*\n    to: [B.*]\n    acknowledge:\n      - symbol: A.X\n        reason: nope\n"));
+            Assert.Throws<InvalidOperationException>(() => yaml.ParseYaml("version: 1\nrules:\n  - id: R4\n    type: allow_only_dependencies\n    from: A.*\n    allow: [B.*]\n    exclude_from: [A.Skip]\n"));
+
+            var fp1 = YamlRuleSetProvider.GetConfigurationFingerprint("abc", ["clean-architecture", "ddd"], "MyApp");
+            var fp2 = YamlRuleSetProvider.GetConfigurationFingerprint("abc", ["ddd", "clean-architecture"], "myapp");
+            Assert.Equal(fp1, fp2);
+
+            // 6. IL static class isAbstract=false, double-angle state machines, and overloaded async methods
+            var ilProjDir = Path.Combine(tempDir, "IlProbe");
+            WriteFile(ilProjDir, "IlProbe.csproj", """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable></PropertyGroup>
+                </Project>
+                """);
+            WriteFile(ilProjDir, "Code.cs", """
+                namespace IlProbe;
+                public static class UtilHelper { public static int Add(int a, int b) => a + b; }
+                public sealed class AsyncWorker
+                {
+                    public async Task<int> RunAsync(int x)
+                    {
+                        await Task.Yield();
+                        if (x > 1) return 1;
+                        if (x > 2) return 2;
+                        return 0;
+                    }
+                    public async Task<int> RunAsync(string s)
+                    {
+                        await Task.Yield();
+                        if (s.Length > 0) return 1;
+                        return 0;
+                    }
+                }
+                """);
+            var buildProc = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = "dotnet",
+                Arguments = $"build \"{Path.Combine(ilProjDir, "IlProbe.csproj")}\" -nologo -v q",
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            })!;
+            await buildProc.WaitForExitAsync();
+            Assert.Equal(0, buildProc.ExitCode);
+
+            var ilExtractor = new MetadataCodeGraphExtractor();
+            var ilSnap = await ilExtractor.ExtractAsync(Path.Combine(ilProjDir, "IlProbe.csproj"), new ExtractionOptions(IncludeMethods: true));
+            var utilNode = ilSnap.Graph.FindNode("IlProbe.UtilHelper");
+            Assert.NotNull(utilNode);
+            Assert.True(utilNode!.IsStatic);
+            Assert.False(utilNode.IsAbstract);
+
+            var intOverload = ilSnap.Graph.GetNodes(NodeKind.Method).FirstOrDefault(m => m.Id.Contains("RunAsync(int)", StringComparison.Ordinal));
+            var strOverload = ilSnap.Graph.GetNodes(NodeKind.Method).FirstOrDefault(m => m.Id.Contains("RunAsync(string)", StringComparison.Ordinal));
+            Assert.NotNull(intOverload);
+            Assert.NotNull(strOverload);
+            Assert.NotEqual(intOverload!.Location?.Line, strOverload!.Location?.Line);
+            Assert.True(intOverload.CyclomaticComplexity > strOverload.CyclomaticComplexity);
+
+            // 7. HtmlReportGenerator does not crash on approximate IL snapshots
+            var html = HtmlReportGenerator.Generate(ilSnap);
+            Assert.Contains("<html", html, StringComparison.OrdinalIgnoreCase);
+
+            // 8. SarifExporter uses bomdenet/ArchLens informationUri
+            var sarif = SarifExporter.Export([]);
+            Assert.Contains("https://github.com/bomdenet/ArchLens", sarif, StringComparison.Ordinal);
+        }
+        finally
+        {
+            TryDeleteDir(tempDir);
+        }
+    }
+
+    private sealed class FixedMethodCustomMetricCalculator : ICustomMetricCalculator
+    {
+        public string MetricName => "custom_score";
+        public string Description => "Test custom metric";
+        public IReadOnlyDictionary<string, double> Calculate(CodeGraph graph) =>
+            graph.GetNodes(NodeKind.Method).ToDictionary(m => m.Id, _ => 42.0, StringComparer.Ordinal);
+    }
+
     private sealed class StubGraphExtractor(CodeGraph graph) : ICodeGraphExtractor
     {
         public string Name => "Stub";

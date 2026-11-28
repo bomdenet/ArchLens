@@ -115,6 +115,9 @@ internal static class McpResponseFormatter
             InvalidOperationException when cleanMessage.Contains("No built .NET assemblies", StringComparison.OrdinalIgnoreCase) => (
                 "assemblies_not_built",
                 "Run 'dotnet build' on the target solution/project first, or pass backend: 'roslyn'."),
+            _ when cleanMessage.Contains("hostfxr_resolve_sdk2", StringComparison.OrdinalIgnoreCase) => (
+                "sdk_not_found",
+                "The .NET SDK version required by global.json is not installed on this machine. Install the required SDK (check 'dotnet --list-sdks'), update global.json, or pass backend: 'il' on pre-built assemblies."),
             InvalidDataException when cleanMessage.StartsWith("Rules file not found:", StringComparison.OrdinalIgnoreCase) => (
                 "rules_file_not_found",
                 "Pass an existing .archlens.yaml/.yml file to rulesPath, or omit rulesPath to auto-discover or use a preset."),

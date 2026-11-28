@@ -69,12 +69,17 @@ public sealed class YamlRuleSetProvider : IRuleSetProvider
 
     public IReadOnlyList<IArchitectureRule> LoadRules(
         string path, string? rootNamespaceOverride, IReadOnlyList<string>? extraPresets,
-        out string? yamlRootNamespace, out string fileFingerprint)
+        out string? yamlRootNamespace, out string fileFingerprint) =>
+        LoadRules(path, rootNamespaceOverride, extraPresets, out yamlRootNamespace, out fileFingerprint, out _);
+
+    public IReadOnlyList<IArchitectureRule> LoadRules(
+        string path, string? rootNamespaceOverride, IReadOnlyList<string>? extraPresets,
+        out string? yamlRootNamespace, out string fileFingerprint, out IReadOnlyList<string> effectivePresets)
     {
         var yaml = File.ReadAllText(path);
         try
         {
-            return ParseYamlCore(yaml, path, rootNamespaceOverride, extraPresets, out yamlRootNamespace, out fileFingerprint);
+            return ParseYamlCore(yaml, path, rootNamespaceOverride, extraPresets, out yamlRootNamespace, out fileFingerprint, out effectivePresets);
         }
         catch (InvalidOperationException ex)
         {
@@ -85,9 +90,13 @@ public sealed class YamlRuleSetProvider : IRuleSetProvider
     public static string GetConfigurationFingerprint(string? fileFingerprint, IEnumerable<string>? presets, string? rootNamespace)
     {
         var presetIds = (presets ?? [])
-            .Select(p => ArchitecturePresets.TryResolvePresetId(p, out var id) ? id : p)
-            .Distinct(StringComparer.OrdinalIgnoreCase);
-        var configuration = new { fileFingerprint, presetIds, rootNamespace = rootNamespace?.Trim() };
+            .Where(p => !string.IsNullOrWhiteSpace(p))
+            .Select(p => (ArchitecturePresets.TryResolvePresetId(p, out var id) ? id : p.Trim()).ToLowerInvariant())
+            .Distinct(StringComparer.Ordinal)
+            .OrderBy(p => p, StringComparer.Ordinal)
+            .ToArray();
+        var normalizedRoot = string.IsNullOrWhiteSpace(rootNamespace) ? null : rootNamespace.Trim().ToLowerInvariant();
+        var configuration = new { fileFingerprint, presetIds, rootNamespace = normalizedRoot };
         return Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(configuration)));
     }
 
@@ -180,7 +189,7 @@ public sealed class YamlRuleSetProvider : IRuleSetProvider
     }
 
     public IReadOnlyList<IArchitectureRule> ParseYaml(string yamlContent, string? rootNamespaceOverride = null) =>
-        ParseYamlCore(yamlContent, path: null, rootNamespaceOverride, extraPresets: null, out _, out _);
+        ParseYamlCore(yamlContent, path: null, rootNamespaceOverride, extraPresets: null, out _, out _, out _);
 
     private IReadOnlyList<IArchitectureRule> ParseYamlCore(
         string yamlContent,
@@ -188,7 +197,8 @@ public sealed class YamlRuleSetProvider : IRuleSetProvider
         string? rootNamespaceOverride,
         IReadOnlyList<string>? extraPresets,
         out string? yamlRootNamespace,
-        out string fileFingerprint)
+        out string fileFingerprint,
+        out IReadOnlyList<string> effectivePresets)
     {
         ArchLensYamlConfig config;
         try
@@ -249,6 +259,7 @@ public sealed class YamlRuleSetProvider : IRuleSetProvider
                 rules = ArchitecturePresets.MergeRulesById(rules, ArchitecturePresets.CreateRules(presetName, effectiveRootNs, layerMapping, globalExclude));
             }
         }
+        effectivePresets = canonicalPresets.OrderBy(p => p, StringComparer.OrdinalIgnoreCase).ToList();
 
         var index = 1;
         var customRules = new List<IArchitectureRule>();
@@ -273,6 +284,13 @@ public sealed class YamlRuleSetProvider : IRuleSetProvider
                 ?? entry.IncludeGeneratedOrEf
                 ?? entry.IncludeInfrastructure
                 ?? false;
+
+            if (entry.Acknowledge is { Count: > 0 } &&
+                type is not ("max_metric" or "god_class" or "no_dead_code"))
+            {
+                throw new InvalidOperationException(
+                    $"Rule '{id}' ({type}) does not support 'acknowledge:'. Acknowledgements are only supported on 'max_metric', 'god_class', and 'no_dead_code' rules.");
+            }
 
             IArchitectureRule rule = type switch
             {
@@ -358,6 +376,13 @@ public sealed class YamlRuleSetProvider : IRuleSetProvider
     private static AllowOnlyDependenciesRule BuildAllowOnlyDependenciesRule(
         string id, string name, string description, RuleSeverity severity, RuleEntry entry)
     {
+        if (entry.Exclude is { Count: > 0 } || entry.ExcludeFrom is { Count: > 0 } ||
+            !string.IsNullOrWhiteSpace(entry.ExcludeFromProject) || entry.ExcludeFromProjects is { Count: > 0 })
+        {
+            throw new InvalidOperationException(
+                $"Rule '{id}' (allow_only_dependencies) does not support 'exclude:' or 'exclude_from:'. Narrow 'from' / 'from_project' or use 'forbid_dependency' for exclusions.");
+        }
+
         var fromProjects = CombinePatterns(entry.FromProject, ValidatePatternList(entry.FromProjects, $"rule '{id}' ('from_projects')"));
         var allowed = ValidatePatternList(entry.Allow ?? entry.To, $"rule '{id}' ('allow')") ?? [];
 
@@ -395,9 +420,9 @@ public sealed class YamlRuleSetProvider : IRuleSetProvider
         {
             throw new InvalidOperationException($"Rule '{id}' (max_metric) requires 'metric' (e.g. 'max_method_cyclomatic_complexity', 'lcom4', 'efferent_coupling').");
         }
-        if (!entry.Threshold.HasValue)
+        if (!entry.Threshold.HasValue || !double.IsFinite(entry.Threshold.Value))
         {
-            throw new InvalidOperationException($"Rule '{id}' (max_metric) requires a numeric 'threshold'.");
+            throw new InvalidOperationException($"Rule '{id}' (max_metric) requires a finite numeric 'threshold'.");
         }
 
         var scope = string.IsNullOrWhiteSpace(entry.Scope) ? NodeKind.Type : ParseScope(entry.Scope);
@@ -431,6 +456,10 @@ public sealed class YamlRuleSetProvider : IRuleSetProvider
         string id, string name, string description, RuleSeverity severity, RuleEntry entry,
         List<string>? globalExclude, bool includeEfAndGenerated)
     {
+        if (entry.MaxLines is < 0 || entry.MaxComplexity is < 0 || entry.MaxCoupling is < 0)
+        {
+            throw new InvalidOperationException($"Rule '{id}' (god_class) thresholds ('max_lines', 'max_complexity', 'max_coupling') must be non-negative.");
+        }
         if (entry.MinConditions.HasValue && (entry.MinConditions.Value < 1 || entry.MinConditions.Value > 3))
         {
             throw new InvalidOperationException($"Rule '{id}' (god_class) 'min_conditions' must be between 1 and 3 (received {entry.MinConditions.Value}).");
