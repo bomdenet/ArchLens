@@ -480,7 +480,9 @@ internal static class DiRegistrationExtractor
             return null;
         }
 
-        if (target.Parameters.Any(p => IsServiceCollectionType(p.Type)))
+        if (target.Parameters.Any(p => IsServiceCollectionType(p.Type)) ||
+            (target.ContainingType is { IsExtension: true, ExtensionParameter: { } extParam } &&
+             IsServiceCollectionType(extParam.Type)))
         {
             return target;
         }
@@ -968,6 +970,11 @@ internal static class DiRegistrationExtractor
             !string.IsNullOrWhiteSpace(projectName))
         {
             return $"{projectName}.Program";
+        }
+
+        if (containingType is { IsExtension: true, ContainingType: { } extOwner })
+        {
+            containingType = extOwner;
         }
 
         if (containingType.Name.StartsWith("<", StringComparison.Ordinal))
@@ -2139,15 +2146,36 @@ internal static class DiRegistrationExtractor
         }
 
         // e.g. AddSingleton(new MyInstance()) or AddKeyedSingleton("key", new MyInstance())
+        // Only Singleton overloads accept an instance without typeof(T); runtime System.Type variables
+        // (e.g. AddSingleton(serviceType, factory) or AddTransient(refitInterfaceType, ...)) are dynamic and unresolved.
+        if (!methodName.Contains("Singleton", StringComparison.Ordinal))
+        {
+            return (null, null);
+        }
+
         var startIdx = methodName.Contains("Keyed", StringComparison.Ordinal) && args.Count >= 2 ? 1 : 0;
         if (startIdx < args.Count &&
             semanticModel.GetTypeInfo(args[startIdx].Expression).Type is INamedTypeSymbol instType &&
-            instType.SpecialType == SpecialType.None)
+            instType.SpecialType == SpecialType.None &&
+            !IsRuntimeReflectionType(instType))
         {
             return (instType, instType);
         }
 
         return (null, null);
+    }
+
+    private static bool IsRuntimeReflectionType(INamedTypeSymbol type)
+    {
+        for (INamedTypeSymbol? cur = type; cur is not null; cur = cur.BaseType)
+        {
+            var full = cur.ToDisplayString();
+            if (full is "System.Type" or "System.Reflection.TypeInfo" or "System.Reflection.MemberInfo")
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static void CollectMinimalApiHandlers(

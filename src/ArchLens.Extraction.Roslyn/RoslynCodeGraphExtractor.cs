@@ -17,8 +17,13 @@ namespace ArchLens.Extraction.Roslyn;
 /// </summary>
 public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, IDisposable
 {
+    private static readonly StringComparer PathKeyComparer =
+        OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
+            ? StringComparer.OrdinalIgnoreCase
+            : StringComparer.Ordinal;
+
     private readonly bool _keepWorkspacesWarm;
-    private readonly ConcurrentDictionary<string, WarmWorkspaceSession> _warmSessions = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, WarmWorkspaceSession> _warmSessions = new(PathKeyComparer);
     private int _disposed;
 
     public RoslynCodeGraphExtractor(bool keepWorkspacesWarm = true)
@@ -896,9 +901,11 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
                 : RestoreAssetsState.Unknown;
 
             var hasPackageRefs = !string.IsNullOrWhiteSpace(projPath) &&
-                projectMetaByPath is not null &&
-                projectMetaByPath.TryGetValue(projPath, out var meta) &&
-                meta.PackageReferences.Count > 0;
+                ((!string.IsNullOrWhiteSpace(sel.TargetFramework)
+                    ? CsprojMetadataReader.Read(projPath, sel.TargetFramework).PackageReferences.Count > 0
+                    : projectMetaByPath is not null &&
+                      projectMetaByPath.TryGetValue(projPath, out var meta) &&
+                      meta.PackageReferences.Count > 0));
 
             var matchingMsBuildDiags = diagnostics.Where(d =>
                 d.Source == "MSBuildWorkspace" &&
@@ -933,7 +940,8 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
                 foreach (var msbDiag in matchingMsBuildDiags)
                 {
                     if (IsNonFatalNuGetWarningDiagnostic(msbDiag.Message, assetsState) ||
-                        (compiledCleanly && IsUnselectedTfmCompileTargetDiagnostic(msbDiag.Message)))
+                        (compiledCleanly && (IsUnselectedTfmCompileTargetDiagnostic(msbDiag.Message) ||
+                                             IsNonFatalBuildTaskDiagnostic(msbDiag.Message))))
                     {
                         nonFatalWorkspaceDiagnostics.Add(msbDiag);
                         continue;
@@ -987,6 +995,7 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
             !nonFatalWorkspaceDiagnostics.Contains(d) &&
             !IsUnsupportedNonLanguageProjectDiagnostic(d.Message) &&
             !IsUnselectedTfmCompileTargetDiagnostic(d.Message) &&
+            !IsNonFatalBuildTaskDiagnostic(d.Message) &&
             !ReferencesExcludedCsproj(d.Message, selectedCsprojFileNames));
 
         var expected = selectedProjects.Count + missingCount;
@@ -1349,6 +1358,13 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
 
     private enum RestoreAssetsState { Unknown, Healthy, HealthyWithWarningsOnly, Missing, Failed }
 
+    private static bool IsNonFatalBuildTaskDiagnostic(string message) =>
+        message.Contains("Unable to locate repository", StringComparison.OrdinalIgnoreCase) ||
+        message.Contains("Microsoft.SourceLink", StringComparison.OrdinalIgnoreCase) ||
+        message.Contains("SourceLink", StringComparison.OrdinalIgnoreCase) ||
+        message.Contains("Nerdbank.GitVersioning", StringComparison.OrdinalIgnoreCase) ||
+        message.Contains("Shallow clone lacks the objects", StringComparison.OrdinalIgnoreCase);
+
     private static bool IsNonFatalNuGetWarningDiagnostic(string message, RestoreAssetsState assetsState)
     {
         var codeMatch = System.Text.RegularExpressions.Regex.Match(message, @"\b((?:MSB|NU|CS|NETSDK|RZ)\d{4})\b");
@@ -1594,6 +1610,7 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
                              .Concat(compilation.GetMethodBodyDiagnostics(cancellationToken)))
                 {
                     if (compDiag.Severity != DiagnosticSeverity.Error ||
+                        compDiag.IsWarningAsError ||
                         !compDiag.Location.IsInSource ||
                         !compDiag.Id.StartsWith("CS", StringComparison.Ordinal))
                     {
@@ -1811,44 +1828,35 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
         // plus Roslyn method calls targeting .razor component methods (e.g. `_chatPanel.ScrollToBottomAsync()` from `.razor.cs`).
         var calledFromMemberBodyByTarget = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
         var razorMethodCallersFromRoslyn = new Dictionary<(string TargetTypeId, string MethodName), HashSet<string>>();
-        if (options.IncludeMethods)
-        {
-            for (var idx = 0; idx < compiledProjects.Count; idx++)
-            {
-                var (selected, _, types, _) = compiledProjects[idx];
-                var getSemanticModel = semanticModelsByProject[idx];
-                foreach (var type in types)
-                {
-                    var callerTypeId = GetCanonicalTypeNodeId(type, selected.NormalizedName);
-                    var calledIds = SymbolDependencyExtractor.CollectMethodsCalledFromPropertiesAndInitializers(
-                        type, knownMethodIds, getSemanticModel);
-                    foreach (var targetMethodId in calledIds)
-                    {
-                        if (!calledFromMemberBodyByTarget.TryGetValue(targetMethodId, out var callers))
-                        {
-                            callers = new HashSet<string>(StringComparer.Ordinal);
-                            calledFromMemberBodyByTarget[targetMethodId] = callers;
-                        }
-                        callers.Add(callerTypeId);
-                    }
 
-                    if (allRazorComponentIds.Count > 0)
-                    {
-                        CollectRoslynCallsToRazorComponents(type, callerTypeId, allRazorComponentIds, getSemanticModel, razorMethodCallersFromRoslyn);
-                    }
+        var razorHybridTypeSymbols = new Dictionary<string, (INamedTypeSymbol Type, Func<SyntaxTree, SemanticModel> GetModel)>(StringComparer.Ordinal);
+        var loadedProjectNameMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var compiledNameByFullPath = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        // Seed with preserved unaffected projects during incremental updates so direct <ProjectReference>
+        // edges to unchanged projects are never dropped as transitive.
+        foreach (var preservedProj in projectInfos)
+        {
+            if (string.IsNullOrWhiteSpace(preservedProj.Name)) continue;
+            loadedProjectNameMap[preservedProj.Name] = preservedProj.Name;
+            if (!string.IsNullOrWhiteSpace(preservedProj.FilePath))
+            {
+                try
+                {
+                    var fullPreserved = Path.IsPathRooted(preservedProj.FilePath)
+                        ? Path.GetFullPath(preservedProj.FilePath)
+                        : Path.GetFullPath(Path.Combine(rootDir, preservedProj.FilePath));
+                    compiledNameByFullPath[fullPreserved] = preservedProj.Name;
+                }
+                catch
+                {
+                    // Ignore malformed path
                 }
             }
         }
-
-        var razorHybridTypeSymbols = new Dictionary<string, (INamedTypeSymbol Type, Func<SyntaxTree, SemanticModel> GetModel)>(StringComparer.Ordinal);
-        var loadedProjectNameMap = compiledProjects
-            .Select(c => c.Selected.NormalizedName)
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToDictionary(n => n, n => n, StringComparer.OrdinalIgnoreCase);
         var compiledNameByProjectId = compiledProjects.ToDictionary(c => c.Selected.Project.Id, c => c.Selected.NormalizedName);
-        var compiledNameByFullPath = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var c in compiledProjects)
         {
+            loadedProjectNameMap[c.Selected.NormalizedName] = c.Selected.NormalizedName;
             if (!string.IsNullOrWhiteSpace(c.Selected.Project.FilePath))
             {
                 compiledNameByFullPath[Path.GetFullPath(c.Selected.Project.FilePath)] = c.Selected.NormalizedName;
@@ -1933,6 +1941,38 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
             }
         }
 
+        if (options.IncludeMethods)
+        {
+            for (var idx = 0; idx < compiledProjects.Count; idx++)
+            {
+                var (selected, _, types, _) = compiledProjects[idx];
+                var getSemanticModel = semanticModelsByProject[idx];
+                foreach (var type in types)
+                {
+                    var rawCallerTypeId = GetCanonicalTypeNodeId(type, selected.NormalizedName);
+                    var callerTypeId = collidingTypeIds.Contains(rawCallerTypeId)
+                        ? $"{selected.NormalizedName}::{rawCallerTypeId}"
+                        : rawCallerTypeId;
+                    var calledIds = SymbolDependencyExtractor.CollectMethodsCalledFromPropertiesAndInitializers(
+                        type, knownMethodIds, getSemanticModel, collidingTypeIds, projectNameByAssemblyName);
+                    foreach (var targetMethodId in calledIds)
+                    {
+                        if (!calledFromMemberBodyByTarget.TryGetValue(targetMethodId, out var callers))
+                        {
+                            callers = new HashSet<string>(StringComparer.Ordinal);
+                            calledFromMemberBodyByTarget[targetMethodId] = callers;
+                        }
+                        callers.Add(callerTypeId);
+                    }
+
+                    if (allRazorComponentIds.Count > 0)
+                    {
+                        CollectRoslynCallsToRazorComponents(type, callerTypeId, allRazorComponentIds, getSemanticModel, razorMethodCallersFromRoslyn);
+                    }
+                }
+            }
+        }
+
         // Pass 2b: Extract project nodes, analyzer diagnostics, types, methods, and dependencies
         for (var idx = 0; idx < compiledProjects.Count; idx++)
         {
@@ -1944,9 +1984,12 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
             var outputKind = compilation.Options.OutputKind.ToString();
             var isTestProject = directTestProjects.Contains(projectName);
             var isTestSupportProject = testSupportProjects.Contains(projectName);
-            var meta = project.FilePath is not null && projectMetaByPath.TryGetValue(project.FilePath, out var m)
+            var baseMeta = project.FilePath is not null && projectMetaByPath.TryGetValue(project.FilePath, out var m)
                 ? m
                 : new CsprojMetadata(null, [], [], []);
+            var meta = project.FilePath is not null && !string.IsNullOrWhiteSpace(selected.TargetFramework)
+                ? CsprojMetadataReader.Read(project.FilePath, selected.TargetFramework)
+                : baseMeta;
 
             // Collect direct <ProjectReference> declarations from the .csproj XML first so we can keep
             // circular references dropped by MSBuild AND exclude transitive references injected by MSBuild restore.

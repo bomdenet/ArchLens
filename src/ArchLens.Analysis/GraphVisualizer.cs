@@ -238,7 +238,10 @@ public static class GraphVisualizer
         int maxNodes)
     {
         var adj = graph.BuildAdjacency(scope);
-        var cycles = CycleDetector.FindCycles(graph, scope);
+        var rawCycles = CycleDetector.FindCycles(graph, scope);
+        var cycles = scope == NodeKind.Namespace
+            ? rawCycles.Where(c => CycleDetector.GetDefaultNamespaceSuppressionReason(c, adj) is null).ToList()
+            : rawCycles;
 
         var matchingNodes = adj.Keys
             .Where(k => GlobMatcher.IsMatch(k, filterPattern))

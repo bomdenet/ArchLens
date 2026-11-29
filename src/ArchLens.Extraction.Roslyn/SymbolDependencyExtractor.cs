@@ -64,10 +64,23 @@ internal static class SymbolDependencyExtractor
         if (original.ContainingType is { IsExtension: true, ContainingType: { } extOwner })
         {
             var extOwnerId = GetTypeId(extOwner);
+            var typeParams = new List<string>();
+            foreach (var tp in original.ContainingType.TypeParameters) typeParams.Add(tp.Name);
+            foreach (var tp in original.TypeParameters) typeParams.Add(tp.Name);
+            var typeParamSuffix = typeParams.Count > 0 ? $"<{string.Join(", ", typeParams)}>" : string.Empty;
+
             var paramTypes = new List<string>(original.Parameters.Length + 1);
             if (!original.IsStatic && original.ContainingType.ExtensionParameter is { } extParam)
             {
-                paramTypes.Add(extParam.Type.ToDisplayString(ConstructedTypeIdFormat));
+                var extRefPrefix = extParam.RefKind switch
+                {
+                    RefKind.Ref => "ref ",
+                    RefKind.Out => "out ",
+                    RefKind.In => "in ",
+                    RefKind.RefReadOnlyParameter => "ref readonly ",
+                    _ => ""
+                };
+                paramTypes.Add(extRefPrefix + extParam.Type.ToDisplayString(ConstructedTypeIdFormat));
             }
             foreach (var p in original.Parameters)
             {
@@ -80,12 +93,15 @@ internal static class SymbolDependencyExtractor
                     _ => p.IsParams ? "params " : ""
                 }) + p.Type.ToDisplayString(ConstructedTypeIdFormat));
             }
-            return $"{extOwnerId}.{original.Name}({string.Join(", ", paramTypes)})";
+            return $"{extOwnerId}.{original.Name}{typeParamSuffix}({string.Join(", ", paramTypes)})";
         }
 
         if (original.MethodKind == MethodKind.ExplicitInterfaceImplementation && original.ContainingType is { } expOwner)
         {
             var ownerId = GetTypeId(expOwner);
+            var typeParamSuffix = original.TypeParameters.Length > 0
+                ? $"<{string.Join(", ", original.TypeParameters.Select(tp => tp.Name))}>"
+                : string.Empty;
             var paramList = string.Join(", ", original.Parameters.Select(p =>
                 (p.RefKind switch
                 {
@@ -95,7 +111,7 @@ internal static class SymbolDependencyExtractor
                     RefKind.RefReadOnlyParameter => "ref readonly ",
                     _ => p.IsParams ? "params " : ""
                 }) + p.Type.ToDisplayString(ConstructedTypeIdFormat)));
-            return $"{ownerId}.{original.Name}({paramList})";
+            return $"{ownerId}.{original.Name}{typeParamSuffix}({paramList})";
         }
 
         var raw = original.ToDisplayString(MethodIdFormat);
@@ -299,6 +315,23 @@ internal static class SymbolDependencyExtractor
                 .ToList();
 
             var semModel = getSemanticModel?.Invoke(syntaxRef.SyntaxTree);
+            if (syntax is TypeDeclarationSyntax primaryTypeDecl && primaryTypeDecl.ParameterList is not null)
+            {
+                var initNodes = GetPrimaryConstructorNodes(primaryTypeDecl).ToList();
+                var initCc = 1;
+                var initCog = 0;
+                foreach (var initNode in initNodes)
+                {
+                    initCc += CyclomaticComplexityWalker.Calculate(initNode) - 1;
+                    initCog += CognitiveComplexityWalker.Calculate(initNode, semanticModel: semModel);
+                }
+                initCc = Math.Max(1, initCc);
+                totalCyclomatic += initCc;
+                totalCognitive += initCog;
+                if (initCc > maxCyclomatic) maxCyclomatic = initCc;
+                if (initCog > maxCognitive) maxCognitive = initCog;
+            }
+
             foreach (var execNode in executables)
             {
                 if (!includeGenerated && GeneratedCodeClassifier.IsGeneratedSyntaxNode(execNode))
@@ -519,9 +552,43 @@ internal static class SymbolDependencyExtractor
     public static HashSet<string> CollectMethodsCalledFromPropertiesAndInitializers(
         INamedTypeSymbol type,
         HashSet<string> knownMethodIds,
-        Func<SyntaxTree, SemanticModel> getSemanticModel)
+        Func<SyntaxTree, SemanticModel> getSemanticModel,
+        HashSet<string>? collidingTypeIds = null,
+        IReadOnlyDictionary<string, string>? projectNameByAssemblyName = null)
     {
         var called = new HashSet<string>(StringComparer.Ordinal);
+        void TryRecordMethod(IMethodSymbol? target)
+        {
+            if (target is null) return;
+            var rawId = GetMethodId(target);
+            if (knownMethodIds.Contains(rawId))
+            {
+                called.Add(rawId);
+                return;
+            }
+
+            if (collidingTypeIds is { Count: > 0 } && target.ContainingType is { } ct)
+            {
+                var rawOwnerId = GetTypeId(ct);
+                if (collidingTypeIds.Contains(rawOwnerId))
+                {
+                    var asmName = ct.ContainingAssembly?.Name;
+                    if (!string.IsNullOrWhiteSpace(asmName))
+                    {
+                        var projName = projectNameByAssemblyName is not null &&
+                                       projectNameByAssemblyName.TryGetValue(asmName, out var mapped)
+                            ? mapped
+                            : asmName;
+                        var prefixed = $"{projName}::{rawId}";
+                        if (knownMethodIds.Contains(prefixed))
+                        {
+                            called.Add(prefixed);
+                        }
+                    }
+                }
+            }
+        }
+
         foreach (var syntaxRef in type.DeclaringSyntaxReferences)
         {
             var declNode = syntaxRef.GetSyntax();
@@ -550,11 +617,7 @@ internal static class SymbolDependencyExtractor
                             : info.CandidateSymbols.OfType<IMethodSymbol>().ToList();
                         foreach (var m in targets)
                         {
-                            var id = GetMethodId(m);
-                            if (knownMethodIds.Contains(id))
-                            {
-                                called.Add(id);
-                            }
+                            TryRecordMethod(m);
                         }
                     }
                 }
@@ -575,6 +638,7 @@ internal static class SymbolDependencyExtractor
                 IEnumerable<SyntaxNode> roots = member switch
                 {
                     PropertyDeclarationSyntax prop => [prop],
+                    IndexerDeclarationSyntax idx => [idx],
                     EventDeclarationSyntax ev => [ev],
                     FieldDeclarationSyntax field => field.Declaration.Variables
                         .Where(v => v.Initializer is not null)
@@ -592,11 +656,7 @@ internal static class SymbolDependencyExtractor
                             var feInfo = semanticModel.GetForEachStatementInfo(fe);
                             foreach (var m in new[] { feInfo.GetEnumeratorMethod, feInfo.MoveNextMethod, feInfo.CurrentProperty?.GetMethod, feInfo.DisposeMethod })
                             {
-                                if (m is not null)
-                                {
-                                    var id = GetMethodId(m);
-                                    if (knownMethodIds.Contains(id)) called.Add(id);
-                                }
+                                TryRecordMethod(m);
                             }
                             continue;
                         }
@@ -607,8 +667,7 @@ internal static class SymbolDependencyExtractor
                         {
                             foreach (var acc in GetAccessedExtensionPropertyMethods(extPropName, extProp))
                             {
-                                var id = GetMethodId(acc);
-                                if (knownMethodIds.Contains(id)) called.Add(id);
+                                TryRecordMethod(acc);
                             }
                             continue;
                         }
@@ -624,14 +683,7 @@ internal static class SymbolDependencyExtractor
                             _ => null
                         };
 
-                        if (target is not null)
-                        {
-                            var id = GetMethodId(target);
-                            if (knownMethodIds.Contains(id))
-                            {
-                                called.Add(id);
-                            }
-                        }
+                        TryRecordMethod(target);
                     }
                 }
             }

@@ -76,6 +76,9 @@ internal static class IlBodyAnalyzer
         var lastCalledMethod = string.Empty;
         var lastOpcodeWasHashConst = false;
         var skippedStateMachineDispatch = false;
+        var stateLocalSlot = -1;
+        var lastLoadedStateValue = false;
+        var justLoadedStateField = false;
 
         while (il.RemainingBytes > 0)
         {
@@ -99,22 +102,26 @@ internal static class IlBodyAnalyzer
 
             if (IsShortConditionalBranch(opcode))
             {
-                if (!inFinally && ShouldCountConditionalBranch(opcode, isStateMachine, hasComputeStringHash, lastCalledMethod, lastOpcodeWasHashConst))
+                if (!inFinally && ShouldCountConditionalBranch(opcode, isStateMachine, hasComputeStringHash, lastCalledMethod, lastOpcodeWasHashConst, lastLoadedStateValue))
                 {
                     branches++;
                 }
                 lastCalledMethod = string.Empty;
                 lastOpcodeWasHashConst = false;
+                lastLoadedStateValue = false;
+                justLoadedStateField = false;
                 SkipBytes(ref il, 1);
             }
             else if (IsLongConditionalBranch(opcode))
             {
-                if (!inFinally && ShouldCountConditionalBranch(opcode, isStateMachine, hasComputeStringHash, lastCalledMethod, lastOpcodeWasHashConst))
+                if (!inFinally && ShouldCountConditionalBranch(opcode, isStateMachine, hasComputeStringHash, lastCalledMethod, lastOpcodeWasHashConst, lastLoadedStateValue))
                 {
                     branches++;
                 }
                 lastCalledMethod = string.Empty;
                 lastOpcodeWasHashConst = false;
+                lastLoadedStateValue = false;
+                justLoadedStateField = false;
                 SkipBytes(ref il, 4);
             }
             else if (opcode == ILOpCode.Switch)
@@ -134,6 +141,8 @@ internal static class IlBodyAnalyzer
                 }
                 lastCalledMethod = string.Empty;
                 lastOpcodeWasHashConst = false;
+                lastLoadedStateValue = false;
+                justLoadedStateField = false;
                 var maxCount = (uint)(il.RemainingBytes / 4);
                 var safeCount = Math.Min(count, maxCount);
                 SkipBytes(ref il, (int)safeCount * 4);
@@ -144,6 +153,7 @@ internal static class IlBodyAnalyzer
                 var token = MetadataTokens.EntityHandle(il.ReadInt32());
                 references.Add((token, depKind));
                 lastOpcodeWasHashConst = false;
+                justLoadedStateField = false;
 
                 if (depKind == DependencyKind.MethodCall)
                 {
@@ -152,6 +162,7 @@ internal static class IlBodyAnalyzer
                     {
                         hasComputeStringHash = true;
                     }
+                    lastLoadedStateValue = false;
                     RecordIfLocalMethodOrProperty(token, reader, declaringTypeHandle, declaringTypeStructuralKey, baseTypeStructuralKey, localFields, localMethods);
                 }
                 else
@@ -159,7 +170,20 @@ internal static class IlBodyAnalyzer
                     lastCalledMethod = string.Empty;
                     if (opcode is ILOpCode.Ldfld or ILOpCode.Ldflda or ILOpCode.Stfld)
                     {
+                        if (isStateMachine && opcode == ILOpCode.Ldfld && IsStateMachineStateField(token, reader))
+                        {
+                            lastLoadedStateValue = true;
+                            justLoadedStateField = true;
+                        }
+                        else
+                        {
+                            lastLoadedStateValue = false;
+                        }
                         RecordIfLocalField(token, reader, declaringTypeHandle, declaringTypeStructuralKey, baseTypeStructuralKey, localFields);
+                    }
+                    else
+                    {
+                        lastLoadedStateValue = false;
                     }
                 }
             }
@@ -170,9 +194,27 @@ internal static class IlBodyAnalyzer
                 // Large 32-bit unsigned FNV-1a hash constants used by Roslyn's string-switch binary search tree
                 lastOpcodeWasHashConst = hasComputeStringHash && Math.Abs((long)val) > 65536;
                 lastCalledMethod = string.Empty;
+                justLoadedStateField = false;
             }
             else
             {
+                if (isStateMachine)
+                {
+                    if (justLoadedStateField && TryGetStlocIndex(opcode, il, out var storedSlot))
+                    {
+                        stateLocalSlot = storedSlot;
+                    }
+                    else if (stateLocalSlot >= 0 && TryGetLdlocIndex(opcode, il, out var loadedSlot) && loadedSlot == stateLocalSlot)
+                    {
+                        lastLoadedStateValue = true;
+                    }
+                    else if (!IsStateCompareNoiseOpcode(opcode))
+                    {
+                        lastLoadedStateValue = false;
+                    }
+                    justLoadedStateField = false;
+                }
+
                 // Preserve lastCalledMethod across simple stack/local store-load sequences (e.g. Debug builds: stloc; ldloc; brtrue)
                 if (!IsStackNoiseOpcode(opcode))
                 {
@@ -195,10 +237,17 @@ internal static class IlBodyAnalyzer
         bool isStateMachine,
         bool hasComputeStringHash,
         string lastCalledMethod,
-        bool lastOpcodeWasHashConst)
+        bool lastOpcodeWasHashConst,
+        bool lastLoadedStateValue)
     {
         // Every `await` emits `call get_IsCompleted; brtrue` — not a C# source branch
         if (isStateMachine && lastCalledMethod.Equals("get_IsCompleted", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        // Compiler-emitted state-machine dispatch checks on `<>1__state` (e.g. `if (state != 0)`, `if (state < 0)`)
+        if (isStateMachine && lastLoadedStateValue)
         {
             return false;
         }
@@ -214,6 +263,61 @@ internal static class IlBodyAnalyzer
 
         return true;
     }
+
+    private static bool IsStateMachineStateField(EntityHandle token, MetadataReader reader)
+    {
+        try
+        {
+            var name = token.Kind switch
+            {
+                HandleKind.FieldDefinition => reader.GetString(reader.GetFieldDefinition((FieldDefinitionHandle)token).Name),
+                HandleKind.MemberReference => reader.GetString(reader.GetMemberReference((MemberReferenceHandle)token).Name),
+                _ => null
+            };
+            return string.Equals(name, "<>1__state", StringComparison.Ordinal);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool TryGetStlocIndex(ILOpCode opcode, BlobReader il, out int slot)
+    {
+        switch (opcode)
+        {
+            case ILOpCode.Stloc_0: slot = 0; return true;
+            case ILOpCode.Stloc_1: slot = 1; return true;
+            case ILOpCode.Stloc_2: slot = 2; return true;
+            case ILOpCode.Stloc_3: slot = 3; return true;
+            case ILOpCode.Stloc_s when il.RemainingBytes >= 1: slot = il.ReadByte(); return true;
+            case ILOpCode.Stloc when il.RemainingBytes >= 2: slot = il.ReadUInt16(); return true;
+            default: slot = -1; return false;
+        }
+    }
+
+    private static bool TryGetLdlocIndex(ILOpCode opcode, BlobReader il, out int slot)
+    {
+        switch (opcode)
+        {
+            case ILOpCode.Ldloc_0: slot = 0; return true;
+            case ILOpCode.Ldloc_1: slot = 1; return true;
+            case ILOpCode.Ldloc_2: slot = 2; return true;
+            case ILOpCode.Ldloc_3: slot = 3; return true;
+            case ILOpCode.Ldloc_s when il.RemainingBytes >= 1: slot = il.ReadByte(); return true;
+            case ILOpCode.Ldloc when il.RemainingBytes >= 2: slot = il.ReadUInt16(); return true;
+            default: slot = -1; return false;
+        }
+    }
+
+    private static bool IsStateCompareNoiseOpcode(ILOpCode opcode) => opcode is
+        ILOpCode.Nop or ILOpCode.Dup or ILOpCode.Sub or ILOpCode.Add or
+        ILOpCode.Ceq or ILOpCode.Cgt or ILOpCode.Cgt_un or ILOpCode.Clt or ILOpCode.Clt_un or
+        ILOpCode.Ldc_i4_m1 or ILOpCode.Ldc_i4_0 or ILOpCode.Ldc_i4_1 or ILOpCode.Ldc_i4_2 or
+        ILOpCode.Ldc_i4_3 or ILOpCode.Ldc_i4_4 or ILOpCode.Ldc_i4_5 or ILOpCode.Ldc_i4_6 or
+        ILOpCode.Ldc_i4_7 or ILOpCode.Ldc_i4_8 or ILOpCode.Ldc_i4_s or
+        ILOpCode.Stloc_0 or ILOpCode.Stloc_1 or ILOpCode.Stloc_2 or ILOpCode.Stloc_3 or ILOpCode.Stloc_s or ILOpCode.Stloc or
+        ILOpCode.Ldloc_0 or ILOpCode.Ldloc_1 or ILOpCode.Ldloc_2 or ILOpCode.Ldloc_3 or ILOpCode.Ldloc_s or ILOpCode.Ldloc;
 
     private static bool IsOffsetInRanges(int offset, List<(int Start, int End)> ranges)
     {
@@ -406,8 +510,31 @@ internal static class IlBodyAnalyzer
         }
         else
         {
-            localMethods.Add(memberName);
+            localMethods.Add(FormatLocalMethodKey(token, reader, memberName));
         }
+    }
+
+    private static string FormatLocalMethodKey(EntityHandle token, MetadataReader reader, string memberName)
+    {
+        try
+        {
+            var provider = new SignatureTypeProvider();
+            if (token.Kind == HandleKind.MethodDefinition)
+            {
+                var sig = reader.GetMethodDefinition((MethodDefinitionHandle)token).DecodeSignature(provider, null);
+                return $"{memberName}({string.Join(",", sig.ParameterTypes)})";
+            }
+            if (token.Kind == HandleKind.MemberReference)
+            {
+                var sig = reader.GetMemberReference((MemberReferenceHandle)token).DecodeMethodSignature(provider, null);
+                return $"{memberName}({string.Join(",", sig.ParameterTypes)})";
+            }
+        }
+        catch
+        {
+            // Fall back to bare name on unreadable signature
+        }
+        return memberName;
     }
 
     private static bool IsParentMatchingType(

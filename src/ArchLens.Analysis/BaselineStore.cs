@@ -399,7 +399,7 @@ public static class BaselineStore
             var info = new FileInfo(fullPath);
             if (info.Length == 0)
             {
-                return true;
+                return fullPath.EndsWith(".json", StringComparison.OrdinalIgnoreCase);
             }
 
             var json = File.ReadAllText(fullPath);

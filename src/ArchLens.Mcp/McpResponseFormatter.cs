@@ -136,6 +136,9 @@ internal static class McpResponseFormatter
             System.Xml.XmlException => (
                 "invalid_operation",
                 "Fix the XML syntax error in the target .slnx/.csproj or MSBuild props/targets file and retry."),
+            _ when ex.GetType().Name.Equals("SolutionException", StringComparison.Ordinal) => (
+                "invalid_operation",
+                "Fix the syntax error in the target .sln/.slnx solution file and retry."),
             InvalidOperationException or InvalidDataException => (
                 "invalid_operation",
                 "Inspect the error message and input files, then retry."),
@@ -659,11 +662,12 @@ internal static class McpResponseFormatter
     {
         var safeOffset = Math.Max(0, offset);
         var paged = summaryOnly ? [] : report.Violations.Skip(safeOffset).Take(maxViolations).ToList();
-        var truncated = !summaryOnly && (safeOffset + paged.Count < report.TotalViolations);
+        var violationsTruncated = !summaryOnly && (safeOffset + paged.Count < report.TotalViolations);
         var acknowledged = summaryOnly ? null : report.AcknowledgedViolations?.Skip(safeOffset).Take(maxViolations).ToList();
         var acknowledgedNextOffset = acknowledged is not null && safeOffset + acknowledged.Count < report.AcknowledgedViolationCount
             ? (int?)(safeOffset + acknowledged.Count)
             : null;
+        var truncated = violationsTruncated || acknowledgedNextOffset is not null;
 
         var ruleNames = paged.Count > 0
             ? paged
@@ -729,7 +733,7 @@ internal static class McpResponseFormatter
             infoCount = report.InfoCount,
             returnedCount = summaryOnly ? (int?)null : paged.Count,
             offset = safeOffset > 0 ? (int?)safeOffset : null,
-            nextOffset = truncated ? (int?)(safeOffset + paged.Count) : null,
+            nextOffset = violationsTruncated ? (int?)(safeOffset + paged.Count) : null,
             truncated,
             ruleNames,
             violations
@@ -1076,6 +1080,10 @@ internal static class McpResponseFormatter
         {
             ["name"] = m.Name
         };
+        if (m.NodeId.Contains("::", StringComparison.Ordinal))
+        {
+            d["nodeId"] = m.NodeId;
+        }
 
         if (includeAll)
         {

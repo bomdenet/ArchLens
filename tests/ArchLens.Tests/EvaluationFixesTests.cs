@@ -6287,6 +6287,379 @@ public sealed class EvaluationFixesTests
         }
     }
 
+    [Fact]
+    public async Task AuditCycle3Fixes_SecurityGlobReDoSSqliteLimitBaselineContainmentCyclesPresetsAndDeadCode()
+    {
+        var tempDir = CreateTempDir();
+        try
+        {
+            // 1. GlobMatcher linear-time matching (no ReDoS)
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var matched = GlobMatcher.IsMatch("N." + new string('A', 40), "N.*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b");
+            sw.Stop();
+            Assert.False(matched);
+            Assert.True(sw.ElapsedMilliseconds < 1000, $"GlobMatcher took {sw.ElapsedMilliseconds}ms");
+            Assert.True(GlobMatcher.IsMatch("MyApp.Domain.Order", "myapp.*.order"));
+
+            // 2. SQLite read-only sandbox blocks zeroblob/randomblob and enforces SQLITE_LIMIT_LENGTH
+            var sqlEngine = new GraphSqlQueryEngine();
+            var emptyGraph = new CodeGraph(tempDir, [], []);
+            Assert.ThrowsAny<Exception>(() => sqlEngine.Execute(emptyGraph, "SELECT length(zeroblob(200000000))"));
+            Assert.ThrowsAny<Exception>(() => sqlEngine.Execute(emptyGraph, "SELECT length(randomblob(200000000))"));
+            Assert.ThrowsAny<Exception>(() => sqlEngine.Execute(emptyGraph, "SELECT printf('%.*c', 5000000, 'a')"));
+
+            // 3. BaselineStore rejects 0-byte non-.json overwrite; MCP diff rejects external baselineFile
+            var emptyEnv = Path.Combine(tempDir, "secret.env");
+            File.WriteAllBytes(emptyEnv, []);
+            var snap = new ArchitectureSnapshot("s1", tempDir, DateTimeOffset.UtcNow,
+                new CodeGraph(tempDir, [new("A.T", "T", "A.T", NodeKind.Type, "A", "A", TypeKind.Class)], [],
+                    loadStatus: new GraphLoadStatus("roslyn", 1, 1, 0, false, false)));
+            Assert.Throws<InvalidOperationException>(() => BaselineStore.Save(emptyEnv, snap));
+
+            var analyzer = new ArchitectureAnalyzerService();
+            using var sessions = new WorkspaceSessionManager([new StubGraphExtractor(snap.Graph, "Roslyn")]);
+            var tools = new ArchLensTools(sessions, analyzer, sqlEngine, [new YamlRuleSetProvider()]);
+            var outsidePath = Path.Combine(Path.GetTempPath(), $"archlens-escape-{Guid.NewGuid():N}.json");
+            var escRes = await tools.DiffAgainstBaselineAsync(tempDir, saveBaseline: true, baselineFile: outsidePath);
+            Assert.True(escRes.IsError);
+            Assert.False(File.Exists(outsidePath));
+
+            // 4. NoCyclesRule(crossProjectOnly: true) suppresses intra-project (global) cycle even when ProjB has (global)
+            var gcNodes = new List<CodeNode>
+            {
+                new("GlobalA", "GlobalA", "GlobalA", NodeKind.Type, "ProjA", "(global)", TypeKind.Class),
+                new("ProjA.Sub.S", "S", "ProjA.Sub.S", NodeKind.Type, "ProjA", "ProjA.Sub", TypeKind.Class),
+                new("GlobalB", "GlobalB", "GlobalB", NodeKind.Type, "ProjB", "(global)", TypeKind.Class)
+            };
+            var gcEdges = new List<DependencyEdge>
+            {
+                new("GlobalA", "ProjA.Sub.S", DependencyKind.MethodCall),
+                new("ProjA.Sub.S", "GlobalA", DependencyKind.MethodCall)
+            };
+            var gcRule = new NoCyclesRule("C1", "No cross-project cycles", "desc", RuleSeverity.Error, NodeKind.Namespace, crossProjectOnly: true);
+            var gcReport = analyzer.CheckRules(new CodeGraph(tempDir, gcNodes, gcEdges), [gcRule]);
+            Assert.Empty(gcReport.Violations);
+
+            // 5. HTML report DSM and diagram exports exclude suppressed parent-child namespace cycles from red highlights
+            var pcNodes = new List<CodeNode>
+            {
+                new("Acme.Core.A", "A", "Acme.Core.A", NodeKind.Type, "Acme", "Acme.Core", TypeKind.Class),
+                new("Acme.Core.Events.E", "E", "Acme.Core.Events.E", NodeKind.Type, "Acme", "Acme.Core.Events", TypeKind.Class)
+            };
+            var pcEdges = new List<DependencyEdge>
+            {
+                new("Acme.Core.A", "Acme.Core.Events.E", DependencyKind.MethodCall),
+                new("Acme.Core.Events.E", "Acme.Core.A", DependencyKind.MethodCall)
+            };
+            var pcGraph = new CodeGraph(tempDir, pcNodes, pcEdges);
+            var dot = GraphVisualizer.Export(pcGraph, "dot", NodeKind.Namespace);
+            Assert.DoesNotContain("#dc2626", dot, StringComparison.OrdinalIgnoreCase);
+            var html = HtmlReportGenerator.Generate(new ArchitectureSnapshot("pc", tempDir, DateTimeOffset.UtcNow, pcGraph));
+            Assert.DoesNotContain("(CYCLE)", html, StringComparison.Ordinal);
+
+            // 6. Built-in preset emits advisory note when all boundary rules match 0 types
+            var presetRules = ArchitecturePresets.CreateRules("clean-architecture");
+            var presetReport = analyzer.CheckRules(pcGraph, presetRules);
+            Assert.NotNull(presetReport.Note);
+            Assert.Contains("Advisory", presetReport.Note!, StringComparison.OrdinalIgnoreCase);
+
+            // 7. DeadCodeAnalyzer: generic interface contract propagation + .cctor entry point + IL type-scope note
+            var dcNodes = new List<CodeNode>
+            {
+                new("App.IProc<T>", "IProc", "App.IProc<T>", NodeKind.Type, "App", "App", TypeKind.Interface, AccessibilityKind.Public),
+                new("App.IProc<T>.Measure(T)", "Measure", "App.IProc<T>.Measure(T)", NodeKind.Method, "App", "App", TypeKind.Unknown, AccessibilityKind.Public, ContainingTypeId: "App.IProc<T>"),
+                new("App.Impl", "Impl", "App.Impl", NodeKind.Type, "App", "App", TypeKind.Class, AccessibilityKind.Public),
+                new("App.Impl.Measure(int)", "Measure", "App.Impl.Measure(int)", NodeKind.Method, "App", "App", TypeKind.Unknown, AccessibilityKind.Public, ContainingTypeId: "App.Impl",
+                    Metadata: new Dictionary<string, string> { ["implementsInterface"] = "true" }),
+                new("App.Impl.cctor()", ".cctor", "App.Impl.cctor()", NodeKind.Method, "App", "App", TypeKind.Unknown, AccessibilityKind.Private, IsStatic: true, ContainingTypeId: "App.Impl"),
+                new("App.Program", "Program", "App.Program", NodeKind.Type, "App", "App", TypeKind.Class, AccessibilityKind.Internal,
+                    Metadata: new Dictionary<string, string> { ["isEntryPointMain"] = "true" }),
+                new("App.Program.Main()", "Main", "App.Program.Main()", NodeKind.Method, "App", "App", TypeKind.Unknown, AccessibilityKind.Private, IsStatic: true, ContainingTypeId: "App.Program",
+                    Metadata: new Dictionary<string, string> { ["isEntryPointMain"] = "true" })
+            };
+            var dcEdges = new List<DependencyEdge>
+            {
+                new("App.Impl", "App.IProc<T>", DependencyKind.Implements),
+                new("App.Program", "App.Impl", DependencyKind.MethodCall),
+                new("App.Program.Main()", "App.Impl.Measure(int)", DependencyKind.MethodCall)
+            };
+            var ilDcGraph = new CodeGraph(tempDir, dcNodes, dcEdges,
+                loadStatus: new GraphLoadStatus("il", 1, 1, 0, false, true), methodsIncluded: true);
+            var dcMethodReport = analyzer.AnalyzeDeadCode(ilDcGraph, NodeKind.Method, profile: "app");
+            Assert.DoesNotContain(dcMethodReport.Candidates, c => c.NodeId == "App.IProc<T>.Measure(T)");
+            Assert.DoesNotContain(dcMethodReport.Candidates, c => c.NodeId == "App.Impl.cctor()");
+            var dcTypeReport = analyzer.AnalyzeDeadCode(ilDcGraph, NodeKind.Type, profile: "app");
+            Assert.NotNull(dcTypeReport.Note);
+            Assert.Contains("IL backend", dcTypeReport.Note!, StringComparison.OrdinalIgnoreCase);
+
+            // 8. FormatHotspots includes colliding nodeId
+            var colGraph = new CodeGraph(tempDir, [
+                new("ProjA::Shared.Foo", "Foo", "Shared.Foo", NodeKind.Type, "ProjA", "Shared", TypeKind.Class, CyclomaticComplexity: 5),
+                new("ProjB::Shared.Foo", "Foo", "Shared.Foo", NodeKind.Type, "ProjB", "Shared", TypeKind.Class, CyclomaticComplexity: 5)
+            ], []);
+            var hsReport = analyzer.GetHotspots(colGraph, "complexity", null, NodeKind.Type, 10);
+            var hsJson = System.Text.Json.JsonSerializer.Serialize(McpResponseFormatter.FormatHotspots(colGraph, hsReport, 0, 10, null, false));
+            Assert.Contains("ProjA::Shared.Foo", hsJson, StringComparison.Ordinal);
+            Assert.Contains("ProjB::Shared.Foo", hsJson, StringComparison.Ordinal);
+        }
+        finally
+        {
+            TryDeleteDir(tempDir);
+        }
+    }
+
+    [Fact]
+    public async Task AuditCycle3Fixes_RoslynCSharp14DiPrimaryCtorExtensionIdsTreatWarningsAsErrorsAndConditionalRefs()
+    {
+        var tempDir = CreateTempDir();
+        try
+        {
+            WriteFile(tempDir, "Net8Only/Net8Only.csproj", """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup>
+                    <TargetFramework>net8.0</TargetFramework>
+                    <ImplicitUsings>enable</ImplicitUsings>
+                  </PropertyGroup>
+                </Project>
+                """);
+            WriteFile(tempDir, "Net8Only/Legacy.cs", "namespace Net8Only; public sealed class Legacy { }");
+
+            WriteFile(tempDir, "App/App.csproj", """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup>
+                    <OutputType>Exe</OutputType>
+                    <TargetFrameworks>net8.0;net10.0</TargetFrameworks>
+                    <LangVersion>14.0</LangVersion>
+                    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+                    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+                    <ImplicitUsings>enable</ImplicitUsings>
+                    <Nullable>enable</Nullable>
+                  </PropertyGroup>
+                  <ItemGroup Condition="'$(TargetFramework)' == 'net8.0'">
+                    <ProjectReference Include="../Net8Only/Net8Only.csproj" />
+                    <PackageReference Include="Fake.Net8Only.Polyfill" Version="1.0.0" />
+                  </ItemGroup>
+                </Project>
+                """);
+            WriteFile(tempDir, "App/Program.cs", """
+                using System;
+                using Demo;
+
+                IServiceCollection services = null!;
+                services.AddScoped<IScopedDep, ScopedDep>();
+                services.AddCaptiveViaExtension();
+                Type dynamicType = typeof(ScopedDep);
+                services.AddTransient(dynamicType, _ => new ScopedDep());
+                services.AddSingleton(dynamicType, _ => new ScopedDep());
+
+                var pb = new PrimaryBranching("a", null, 1);
+                Console.WriteLine(pb.Score);
+
+                namespace Demo
+                {
+                    public interface IServiceCollection { }
+                    public static class DiExtensions
+                    {
+                        public static IServiceCollection AddScoped<T1, T2>(this IServiceCollection s) => s;
+                        public static IServiceCollection AddSingleton<T1, T2>(this IServiceCollection s) => s;
+                        public static IServiceCollection AddSingleton(this IServiceCollection s, Type t, Func<object, object> f) => s;
+                        public static IServiceCollection AddTransient(this IServiceCollection s, Type t, Func<object, object> f) => s;
+                    }
+
+                    public interface IScopedDep { }
+                    public sealed class ScopedDep : IScopedDep { }
+                    public interface IFoo { }
+                    public sealed class CaptiveFoo(IScopedDep dep) : IFoo { public IScopedDep Dep => dep; }
+
+                    public static class DiExt14
+                    {
+                        extension(IServiceCollection services)
+                        {
+                            public IServiceCollection AddCaptiveViaExtension()
+                            {
+                                services.AddSingleton<IFoo, CaptiveFoo>();
+                                return services;
+                            }
+                        }
+
+                        extension(string s)
+                        {
+                            public int Convert() => s.Length;
+                            public T Convert<T>() where T : new() => new();
+                        }
+
+                        extension(ref int counter)
+                        {
+                            public void Bump(int delta) { if (delta > 0) counter += delta; }
+                        }
+                    }
+
+                    public class PrimaryBase(string seed) { public string Seed { get; } = seed; }
+                    public sealed class PrimaryBranching(string? a, string? b, int mode)
+                        : PrimaryBase(a ?? b ?? (mode > 0 ? "pos" : "neg"))
+                    {
+                        private readonly int _score = (a is not null && b is not null) ? 10 : (mode == 1 || mode == 2 ? 5 : 0);
+                        public int Score => _score;
+                    }
+                }
+                """);
+
+            using var roslyn = new RoslynCodeGraphExtractor(keepWorkspacesWarm: false);
+            var snap = await roslyn.ExtractAsync(Path.Combine(tempDir, "App", "App.csproj"),
+                new ExtractionOptions(IncludeMethods: true, TargetFramework: "net10.0"));
+
+            // 1. TreatWarningsAsErrors + missing XML docs (CS1591) does NOT degrade clean workspace
+            Assert.False(snap.Graph.LoadStatus?.Degraded ?? false);
+
+            // 2. Conditional net8.0 ProjectReference and PackageReference excluded under net10.0
+            var appProj = snap.Graph.Projects.Single(p => p.Name == "App");
+            Assert.DoesNotContain("Net8Only", appProj.ProjectReferences);
+            Assert.DoesNotContain("Fake.Net8Only.Polyfill", appProj.PackageReferences);
+
+            // 3. C# 14 extension(IServiceCollection) detects captive dep + clean registeredBy + no System.Type
+            var analyzer = new ArchitectureAnalyzerService();
+            var di = analyzer.AnalyzeDi(snap.Graph);
+            Assert.Contains(di.CaptiveDependencies, c => c.ConsumerTypeId == "Demo.CaptiveFoo" && c.DependencyTypeId == "Demo.IScopedDep");
+            Assert.Contains(di.Registrations, r => r.ServiceTypeId == "Demo.IFoo" && r.RegisteredByTypeId == "Demo.DiExt14");
+            Assert.DoesNotContain(di.Registrations, r => r.ServiceTypeId == "System.Type");
+
+            // 4. C# 14 extension generic overload & ref receiver preserved in method IDs
+            var methods = snap.Graph.GetNodes(NodeKind.Method).Select(m => m.Id).ToList();
+            Assert.Contains(methods, id => id.Contains("DiExt14.Convert(string)", StringComparison.Ordinal));
+            Assert.Contains(methods, id => id.Contains("DiExt14.Convert<T>(string)", StringComparison.Ordinal));
+            Assert.Contains(methods, id => id.Contains("DiExt14.Bump(ref int, int)", StringComparison.Ordinal));
+
+            // 5. Primary constructor complexity included in type-level CC and CognitiveComplexity
+            var pbType = snap.Graph.FindNode("Demo.PrimaryBranching");
+            Assert.NotNull(pbType);
+            Assert.True(pbType!.CyclomaticComplexity >= 7, $"Expected PrimaryBranching CC >= 7, got {pbType.CyclomaticComplexity}");
+            Assert.True(pbType.CognitiveComplexity >= 5, $"Expected PrimaryBranching Cognitive >= 5, got {pbType.CognitiveComplexity}");
+        }
+        finally
+        {
+            TryDeleteDir(tempDir);
+        }
+    }
+
+    [Fact]
+    public async Task AuditCycle3Fixes_IlParityBodylessCcConstraintsNestedGenericCtorPolyfillsCovariantOverrideAndAccessorCalls()
+    {
+        var tempDir = CreateTempDir();
+        try
+        {
+            WriteFile(tempDir, "IlParity/IlParity.csproj", """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup>
+                    <OutputType>Exe</OutputType>
+                    <TargetFramework>net10.0</TargetFramework>
+                    <ImplicitUsings>enable</ImplicitUsings>
+                    <Nullable>enable</Nullable>
+                  </PropertyGroup>
+                </Project>
+                """);
+            WriteFile(tempDir, "IlParity/Code.cs", """
+                using System;
+                using IlParity;
+
+                var h = new PropHolder();
+                Console.WriteLine(h.Computed);
+                Console.WriteLine(new DogFactory().Create());
+                Console.WriteLine(new SpanCalc().Use());
+
+                namespace System.Diagnostics.CodeAnalysis
+                {
+                    internal sealed class NotNullWhenPolyfillAttribute : Attribute { }
+                }
+
+                namespace IlParity
+                {
+                    public interface IPureContract
+                    {
+                        void Alpha();
+                        int Beta(string s);
+                    }
+
+                    public interface IMarker { }
+                    public interface IRepo<T> where T : class, IMarker { T? Get(); }
+
+                    public sealed class Outer<T>
+                    {
+                        public sealed class Inner<U>
+                        {
+                            public Inner() { }
+                        }
+                    }
+
+                    public class Animal { }
+                    public sealed class Dog : Animal { }
+                    public abstract class AnimalFactory { public abstract Animal Create(); }
+                    public sealed class DogFactory : AnimalFactory { public override Dog Create() => new(); }
+
+                    public sealed class PropHolder
+                    {
+                        public int Computed => ComputeSecret();
+                        private static int ComputeSecret() => 7;
+                    }
+
+                    public sealed class SpanCalc
+                    {
+                        private int _bias = 1;
+                        public int Use() => SumSpan([1, 2]);
+                        private int SumSpan(params ReadOnlySpan<int> items) => items.Length + _bias;
+                        private int SumSpan(int[] items) => items.Length;
+                    }
+                }
+                """);
+
+            var buildProc = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = "dotnet",
+                Arguments = $"build \"{Path.Combine(tempDir, "IlParity", "IlParity.csproj")}\" -nologo -v q",
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            })!;
+            await buildProc.WaitForExitAsync();
+            Assert.Equal(0, buildProc.ExitCode);
+
+            var il = new MetadataCodeGraphExtractor();
+            var snap = await il.ExtractAsync(Path.Combine(tempDir, "IlParity", "IlParity.csproj"),
+                new ExtractionOptions(IncludeMethods: true));
+
+            // 1. Bodyless interface methods have CC = 0
+            var pure = snap.Graph.FindNode("IlParity.IPureContract");
+            Assert.NotNull(pure);
+            Assert.Equal(0, pure!.CyclomaticComplexity);
+
+            // 2. Generic type constraint emits TypeReference edge
+            Assert.Contains(snap.Graph.Edges, e => e.FromId == "IlParity.IRepo<T>" && e.ToId == "IlParity.IMarker");
+
+            // 3. Nested generic constructor ID uses Inner(), not Outer()
+            Assert.Contains(snap.Graph.GetNodes(NodeKind.Method), m => m.Id == "IlParity.Outer<T>.Inner<U>.Inner()");
+            Assert.DoesNotContain(snap.Graph.GetNodes(NodeKind.Method), m => m.Id == "IlParity.Outer<T>.Inner<U>.Outer()");
+
+            // 4. Internal System.Diagnostics.CodeAnalysis.* polyfill filtered in IL
+            Assert.Null(snap.Graph.FindNode("System.Diagnostics.CodeAnalysis.NotNullWhenPolyfillAttribute"));
+
+            // 5. Property getter call marks ComputeSecret live; covariant DogFactory.Create emits Inherits to AnimalFactory.Create
+            var analyzer = new ArchitectureAnalyzerService();
+            var deadMethods = analyzer.AnalyzeDeadCode(snap.Graph, NodeKind.Method, profile: "app");
+            Assert.DoesNotContain(deadMethods.Candidates, c => c.NodeId.Contains("ComputeSecret", StringComparison.Ordinal));
+            Assert.Contains(snap.Graph.Edges, e =>
+                e.FromId.Contains("DogFactory.Create", StringComparison.Ordinal) &&
+                e.ToId.Contains("AnimalFactory.Create", StringComparison.Ordinal) &&
+                e.Kind == DependencyKind.Inherits);
+
+            // 6. LCOM4 disambiguates SumSpan(ReadOnlySpan<int>) from uncalled SumSpan(int[]) -> LCOM4 == 2
+            var spanCalc = snap.Graph.FindNode("IlParity.SpanCalc");
+            Assert.NotNull(spanCalc);
+            Assert.Equal(2, spanCalc!.Lcom4);
+        }
+        finally
+        {
+            TryDeleteDir(tempDir);
+        }
+    }
+
     private sealed class FixedMethodCustomMetricCalculator : ICustomMetricCalculator
     {
         public string MetricName => "custom_score";

@@ -87,6 +87,7 @@ public sealed class DeadCodeAnalyzer
         if (effectiveScope == NodeKind.Method)
         {
             var invokedImplMethodsByType = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+            var invokedImplNameAritiesByType = new Dictionary<string, HashSet<(string NormName, int ParamCount)>>(StringComparer.Ordinal);
             foreach (var m in nodes)
             {
                 if (m.ContainingTypeId is null || !reachable.Contains(m.Id)) continue;
@@ -100,11 +101,19 @@ public sealed class DeadCodeAnalyzer
                     invokedImplMethodsByType[m.ContainingTypeId] = set;
                 }
                 set.Add(sigSuffix);
+
+                if (!invokedImplNameAritiesByType.TryGetValue(m.ContainingTypeId, out var nameAritySet))
+                {
+                    nameAritySet = [];
+                    invokedImplNameAritiesByType[m.ContainingTypeId] = nameAritySet;
+                }
+                nameAritySet.Add(ExtractNormalizedNameAndArity(sigSuffix));
             }
 
             if (invokedImplMethodsByType.Count > 0)
             {
                 var invokedInterfaceSignatures = new HashSet<(string InterfaceId, string Sig)>();
+                var invokedInterfaceNameArities = new HashSet<(string InterfaceId, string NormName, int ParamCount)>();
                 foreach (var edge in graph.Edges)
                 {
                     if (edge.Kind != DependencyKind.Implements) continue;
@@ -115,15 +124,23 @@ public sealed class DeadCodeAnalyzer
                             invokedInterfaceSignatures.Add((edge.ToId, sig));
                         }
                     }
+                    if (invokedImplNameAritiesByType.TryGetValue(edge.FromId, out var nameArities))
+                    {
+                        foreach (var (normName, paramCount) in nameArities)
+                        {
+                            invokedInterfaceNameArities.Add((edge.ToId, normName, paramCount));
+                        }
+                    }
                 }
 
-                if (invokedInterfaceSignatures.Count > 0)
+                if (invokedInterfaceSignatures.Count > 0 || invokedInterfaceNameArities.Count > 0)
                 {
                     foreach (var m in nodes)
                     {
-                        if (m.ContainingTypeId is not null &&
-                            !reachable.Contains(m.Id) &&
-                            invokedInterfaceSignatures.Contains((m.ContainingTypeId, ExtractMethodSignatureSuffix(m))))
+                        if (m.ContainingTypeId is null || reachable.Contains(m.Id)) continue;
+                        var mSig = ExtractMethodSignatureSuffix(m);
+                        if (invokedInterfaceSignatures.Contains((m.ContainingTypeId, mSig)) ||
+                            invokedInterfaceNameArities.Contains((m.ContainingTypeId, ExtractNormalizedNameAndArity(mSig).NormName, ExtractNormalizedNameAndArity(mSig).ParamCount)))
                         {
                             reachable.Add(m.Id);
                         }
@@ -174,6 +191,16 @@ public sealed class DeadCodeAnalyzer
             PropagatePairedOperators(nodes, reachable, adjacency);
         }
 
+        var unreachableIncomingCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var (fromId, targets) in adjacency)
+        {
+            if (reachable.Contains(fromId) || skippedImplicitConstructors.Contains(fromId)) continue;
+            foreach (var target in targets)
+            {
+                unreachableIncomingCounts[target] = unreachableIncomingCounts.GetValueOrDefault(target, 0) + 1;
+            }
+        }
+
         var candidates = new List<DeadCodeCandidate>();
         foreach (var node in nodes)
         {
@@ -192,10 +219,10 @@ public sealed class DeadCodeAnalyzer
                 continue;
             }
 
-            var incoming = incomingCounts.GetValueOrDefault(node.Id, 0);
-            var reason = incoming == 0
+            var unreachableIncoming = unreachableIncomingCounts.GetValueOrDefault(node.Id, 0);
+            var reason = unreachableIncoming == 0
                 ? "Unreferenced (0 incoming references and not a detected entry point)."
-                : $"Unreachable island (referenced only by {incoming} other unreachable symbol(s)).";
+                : $"Unreachable island (referenced only by {unreachableIncoming} other unreachable symbol(s)).";
 
             candidates.Add(new DeadCodeCandidate(
                 NodeId: node.Id,
@@ -230,8 +257,8 @@ public sealed class DeadCodeAnalyzer
         if (refsFromTestsExcluded == true && (excludedTestsCount > 0 || ordered.Count > 0))
         {
             noteParts.Add(excludedTestsCount > 0
-                ? $"{excludedTestsCount} test project(s) excluded; symbols referenced only by tests may appear unreferenced. Pass includeTests: true to include test references."
-                : "Test projects are excluded by default (includeTests: false); symbols referenced only by tests may appear unreferenced.");
+                ? $"{excludedTestsCount} test project(s) excluded; symbols referenced only by tests may appear unreferenced. Pass --include-tests (MCP: includeTests: true) to include test references."
+                : "Test projects are excluded by default; symbols referenced only by tests may appear unreferenced. Pass --include-tests (MCP: includeTests: true) to include test references.");
         }
 
         if (string.Equals(effectiveProfile, "app", StringComparison.OrdinalIgnoreCase) &&
@@ -243,10 +270,9 @@ public sealed class DeadCodeAnalyzer
             noteParts.Add("High unreferenced ratio under auto-selected 'app' profile; if this is primarily a class-library solution, try profile='lib'.");
         }
 
-        if (effectiveScope == NodeKind.Method &&
-            string.Equals(graph.LoadStatus?.Backend, "il", StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(graph.LoadStatus?.Backend, "il", StringComparison.OrdinalIgnoreCase))
         {
-            noteParts.Add("IL backend does not extract DI registrations, Minimal API handlers, XAML/Razor handlers, or reflection targets; method-scope dead-code candidates under IL may include live framework-invoked methods (use --backend roslyn for authoritative method-scope dead code).");
+            noteParts.Add("IL backend does not extract DI registrations, Minimal API handlers, XAML/Razor handlers, or reflection targets; dead-code candidates under IL may include live framework-invoked symbols (use --backend roslyn for authoritative dead-code analysis).");
         }
 
         var note = noteParts.Count > 0 ? string.Join(" ", noteParts) : null;
@@ -411,7 +437,8 @@ public sealed class DeadCodeAnalyzer
             EntryPointDetectors.HasMetadataFlag(node, "referencedByDebuggerDisplay") ||
             EntryPointDetectors.HasMetadataFlag(node, "isXamlEventHandler") ||
             EntryPointDetectors.HasMetadataFlag(node, "isDelegateInvoke") ||
-            node.Metadata?.GetValueOrDefault("methodKind") == "StaticConstructor")
+            node.Metadata?.GetValueOrDefault("methodKind") == "StaticConstructor" ||
+            string.Equals(node.Name, ".cctor", StringComparison.Ordinal))
         {
             return true;
         }
@@ -450,6 +477,44 @@ public sealed class DeadCodeAnalyzer
             return method.FullName[(owner.Length + 1)..];
         }
         return method.Name;
+    }
+
+    private static (string NormName, int ParamCount) ExtractNormalizedNameAndArity(string sigSuffix)
+    {
+        var openParen = sigSuffix.IndexOf('(');
+        var namePart = openParen >= 0 ? sigSuffix[..openParen] : sigSuffix;
+        var closeParen = openParen >= 0 ? sigSuffix.LastIndexOf(')') : -1;
+
+        var paramCount = 0;
+        if (openParen >= 0 && closeParen > openParen + 1)
+        {
+            var inner = sigSuffix.AsSpan(openParen + 1, closeParen - openParen - 1).Trim();
+            if (inner.Length > 0)
+            {
+                paramCount = 1;
+                var depth = 0;
+                foreach (var ch in inner)
+                {
+                    if (ch is '<' or '(' or '[') depth++;
+                    else if (ch is '>' or ')' or ']') depth = Math.Max(0, depth - 1);
+                    else if (ch == ',' && depth == 0) paramCount++;
+                }
+            }
+        }
+
+        // Strip explicit interface qualification (e.g. "IAddable<T>.op_Addition" -> "op_Addition")
+        var lastDot = -1;
+        var angleDepth = 0;
+        for (var i = 0; i < namePart.Length; i++)
+        {
+            if (namePart[i] == '<') angleDepth++;
+            else if (namePart[i] == '>') angleDepth = Math.Max(0, angleDepth - 1);
+            else if (namePart[i] == '.' && angleDepth == 0) lastDot = i;
+        }
+        var simple = lastDot >= 0 ? namePart[(lastDot + 1)..] : namePart;
+        var lt = simple.IndexOf('<');
+        if (lt > 0) simple = simple[..lt];
+        return (simple, paramCount);
     }
 
     private static DeadCodeAcknowledgement? FindMatchingAcknowledgement(

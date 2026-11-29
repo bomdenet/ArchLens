@@ -2107,6 +2107,16 @@ internal static partial class RazorMetadataScanner
                         }
                     }
                 }
+
+                // Direct object instantiations in .cshtml code blocks (e.g. new MyViewModel() or new Ns.MyViewModel())
+                foreach (Match m in ObjectCreationRegex().Matches(content))
+                {
+                    var resolved = ResolveCshtmlType(m.Groups[1].Value);
+                    if (resolved is not null && typeIndexById.TryGetValue(resolved, out var tidx))
+                    {
+                        markedNodeIndices.Add(tidx);
+                    }
+                }
             }
         }
 

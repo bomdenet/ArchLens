@@ -366,10 +366,35 @@ public sealed class NoCyclesRule(
 
             if (projectsByNamespace is not null)
             {
-                var distinctProjects = cycle.Nodes
-                    .SelectMany(ns => projectsByNamespace.TryGetValue(ns, out var set) ? set : [])
-                    .Distinct(StringComparer.OrdinalIgnoreCase)
-                    .Count();
+                int distinctProjects;
+                if (cycle.Nodes.Contains("(global)", StringComparer.Ordinal) && cycle.SampleEdges is { Count: > 0 })
+                {
+                    var globalCycleProjects = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var sample in cycle.SampleEdges)
+                    {
+                        var fromProj = graph.FindNode(sample.FromType)?.ProjectName;
+                        var toProj = graph.FindNode(sample.ToType)?.ProjectName;
+                        if (!string.IsNullOrWhiteSpace(fromProj)) globalCycleProjects.Add(fromProj);
+                        if (!string.IsNullOrWhiteSpace(toProj)) globalCycleProjects.Add(toProj);
+                    }
+                    foreach (var ns in cycle.Nodes)
+                    {
+                        if (string.Equals(ns, "(global)", StringComparison.Ordinal)) continue;
+                        if (projectsByNamespace.TryGetValue(ns, out var set))
+                        {
+                            foreach (var p in set) globalCycleProjects.Add(p);
+                        }
+                    }
+                    distinctProjects = globalCycleProjects.Count;
+                }
+                else
+                {
+                    distinctProjects = cycle.Nodes
+                        .SelectMany(ns => projectsByNamespace.TryGetValue(ns, out var set) ? set : [])
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                        .Count();
+                }
+
                 if (distinctProjects <= 1)
                 {
                     RecordSuppressed("intra_project", cycle);

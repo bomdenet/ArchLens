@@ -322,7 +322,8 @@ public sealed class ArchitectureAnalyzerService
         IEnumerable<ICustomMetricCalculator>? extraMetricCalculators = null,
         IEnumerable<IEntryPointDetector>? extraEntryPointDetectors = null,
         bool excludeDegradedProjects = true,
-        string? rootNamespace = null)
+        string? rootNamespace = null,
+        RuleSeverity? minAnalyzerSeverity = null)
     {
         var ruleList = rules.ToList();
         var typeMetrics = _metricsEngine.CalculateTypeMetrics(graph, extraMetricCalculators);
@@ -363,6 +364,11 @@ public sealed class ArchitectureAnalyzerService
         {
             foreach (var diag in graph.AnalyzerDiagnostics)
             {
+                if (minAnalyzerSeverity.HasValue && diag.Severity < minAnalyzerSeverity.Value)
+                {
+                    continue;
+                }
+
                 var effectiveRuleId = configuredRuleIds.Contains(diag.Id) ? $"analyzer:{diag.Id}" : diag.Id;
                 allViolations.Add(new RuleViolation(
                     RuleId: effectiveRuleId,
@@ -440,6 +446,9 @@ public sealed class ArchitectureAnalyzerService
             var depSelectorRules = ruleList
                 .Where(r => r is ForbidDependencyRule or AllowOnlyDependenciesRule)
                 .ToList();
+            var presetBoundaryRules = ruleList
+                .Where(r => r is ForbidDependencyRule or AllowOnlyDependenciesRule or SliceIsolationRule && IsBuiltInPresetRuleId(r.Id))
+                .ToList();
             var allSelectorRules = ruleList
                 .Where(r => r is ForbidDependencyRule or AllowOnlyDependenciesRule or MaxMetricRule or GodClassRule or NamingConventionRule or SliceIsolationRule)
                 .ToList();
@@ -449,6 +458,11 @@ public sealed class ArchitectureAnalyzerService
             {
                 var ruleIds = string.Join(", ", depSelectorRules.Select(r => r.Id));
                 configNote = $"Advisory: all dependency selector rule(s) ({ruleIds}) matched 0 symbols in the graph; verify namespace/project globs match this codebase.";
+            }
+            else if (presetBoundaryRules.Count > 0 && presetBoundaryRules.All(r => IsUnmatchedSelector(r, graph)))
+            {
+                var ruleIds = string.Join(", ", presetBoundaryRules.Select(r => r.Id));
+                configNote = $"Advisory: all architectural boundary rule(s) ({ruleIds}) matched 0 symbols in the graph. Customize layer/slice globs in .archlens.yaml ('layers:' / 'segment:') or pass --root-namespace / rootNamespace to match this codebase's naming.";
             }
             else if (allSelectorRules.Count > 0)
             {
@@ -465,7 +479,7 @@ public sealed class ArchitectureAnalyzerService
 
         if (skippedDegradedProjects is { Count: > 0 })
         {
-            var skipNotice = $"Partial evaluation: skipped violations from {skippedDegradedProjects.Count} degraded project(s) ({string.Join(", ", skippedDegradedProjects)}). Fix compile/restore errors or pass includeDegraded: true.";
+            var skipNotice = $"Partial evaluation: skipped violations from {skippedDegradedProjects.Count} degraded project(s) ({string.Join(", ", skippedDegradedProjects)}). Fix compile/restore errors or pass --include-degraded (MCP: includeDegraded: true).";
             configNote = string.IsNullOrWhiteSpace(configNote) ? skipNotice : $"{configNote} {skipNotice}";
         }
 
@@ -846,14 +860,14 @@ public sealed class ArchitectureAnalyzerService
         else if (hiddenBySeverity > 0 && minSeverity.HasValue)
         {
             note = elevated
-                ? $"{hiddenBySeverity} lower-severity diagnostic(s) hidden by minSeverity={minSeverity.Value.ToString().ToLowerInvariant()}. Lower minSeverity to 'info' to include them."
-                : $"{hiddenBySeverity} lower-severity diagnostic(s) hidden by minSeverity={minSeverity.Value.ToString().ToLowerInvariant()}. Lower minSeverity to 'info' to include them, or enable elevateToWarning to also evaluate Info/suppressed rules.";
+                ? $"{hiddenBySeverity} lower-severity diagnostic(s) hidden by minSeverity={minSeverity.Value.ToString().ToLowerInvariant()}. Lower --min-severity info (MCP: minSeverity='info') to include them."
+                : $"{hiddenBySeverity} lower-severity diagnostic(s) hidden by minSeverity={minSeverity.Value.ToString().ToLowerInvariant()}. Pass --min-severity info (MCP: minSeverity='info') to include them, or --elevate-warnings (MCP: elevateToWarning: true) to also evaluate Info/suppressed rules.";
         }
         else if (filtered.Count == 0 && analyzersLoaded is > 0)
         {
             note = elevated
-                ? "0 diagnostics matched the requested categories/severity (with elevateToWarning already enabled)."
-                : "0 enabled diagnostics matched the requested categories/severity. Some loaded analyzer rules are Info/Hidden or suppressed by default; enable elevateToWarning to evaluate them.";
+                ? "0 diagnostics matched the requested categories/severity (with warning elevation already enabled)."
+                : "0 enabled diagnostics matched the requested categories/severity. Some loaded analyzer rules are Info/Hidden or suppressed by default; pass --elevate-warnings (MCP: elevateToWarning: true) to evaluate them.";
         }
 
         var clamped = Math.Max(1, maxItems);

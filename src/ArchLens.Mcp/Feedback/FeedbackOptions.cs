@@ -3,7 +3,7 @@ namespace ArchLens.Mcp.Feedback;
 /// <summary>
 /// Feedback transport configuration. MCP servers are configured by their host process, so every knob is read
 /// from an environment variable (client config <c>env</c> map, shell profile, or CI secrets) instead of argv.
-/// Delivery is opt-in: without a token or an endpoint the tool reports <c>disabled</c> and never writes anything.
+/// Defaults to the shared intake endpoint (<see cref="DefaultEndpoint"/>); set <c>ARCHLENS_FEEDBACK_MODE=off</c> to disable reporting.
 /// </summary>
 public sealed record FeedbackOptions(
     FeedbackMode Mode,

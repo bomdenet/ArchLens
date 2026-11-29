@@ -169,10 +169,28 @@ public static class ImpactAnalyzer
         Dictionary<string, List<string>>? implementingMethodsByContract = null;
         if (targetKind == NodeKind.Method)
         {
+            var methodsByContractKey = new Dictionary<(string StrippedTypeId, string StrippedName, int ParamCount), List<CodeNode>>();
+            foreach (var m in graph.GetNodes(NodeKind.Method))
+            {
+                if (string.IsNullOrWhiteSpace(m.ContainingTypeId)) continue;
+                var mPrefix = m.ContainingTypeId + ".";
+                if (!m.Id.StartsWith(mPrefix, StringComparison.Ordinal)) continue;
+                var mSuffix = m.Id[mPrefix.Length..];
+                var mParen = mSuffix.IndexOf('(');
+                var mName = mParen > 0 ? mSuffix[..mParen] : mSuffix;
+                var key = (StripGenericArgs(m.ContainingTypeId), StripGenericArgs(mName), CountTopLevelParameters(mSuffix));
+                if (!methodsByContractKey.TryGetValue(key, out var list))
+                {
+                    list = [];
+                    methodsByContractKey[key] = list;
+                }
+                list.Add(m);
+            }
+
             implementingMethodsByContract = new Dictionary<string, List<string>>(StringComparer.Ordinal);
             foreach (var methodNode in graph.GetNodes(NodeKind.Method))
             {
-                foreach (var contractId in FindImplementedContractMethods(graph, methodNode))
+                foreach (var contractId in FindImplementedContractMethods(graph, methodNode, methodsByContractKey))
                 {
                     if (!implementingMethodsByContract.TryGetValue(contractId, out var impls))
                     {
@@ -460,7 +478,10 @@ public static class ImpactAnalyzer
                proj.EndsWith(".IntegrationTests", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static List<string> FindImplementedContractMethods(CodeGraph graph, CodeNode methodNode)
+    private static List<string> FindImplementedContractMethods(
+        CodeGraph graph,
+        CodeNode methodNode,
+        Dictionary<(string StrippedTypeId, string StrippedName, int ParamCount), List<CodeNode>>? methodsByContractKey = null)
     {
         var result = new List<string>();
         if (string.IsNullOrWhiteSpace(methodNode.ContainingTypeId) ||
@@ -523,6 +544,21 @@ public static class ImpactAnalyzer
             // Generic interface / base class contract fallback: implementation has closed parameter types
             // (e.g. Execute(int, string)) while contract method has open type parameters (e.g. Execute(T, U)).
             var strippedContractId = StripGenericArgs(contractId);
+            if (methodsByContractKey is not null)
+            {
+                if (methodsByContractKey.TryGetValue((strippedContractId, unqualifiedNameNoGeneric, targetParamCount), out var bucket))
+                {
+                    foreach (var m in bucket)
+                    {
+                        if (!string.Equals(m.Id, methodNode.Id, StringComparison.Ordinal) && matched.Add(m.Id))
+                        {
+                            result.Add(m.Id);
+                        }
+                    }
+                }
+                continue;
+            }
+
             foreach (var m in graph.GetNodes(NodeKind.Method))
             {
                 if (string.Equals(m.Id, methodNode.Id, StringComparison.Ordinal) ||

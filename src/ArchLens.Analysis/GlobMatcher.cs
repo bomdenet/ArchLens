@@ -1,5 +1,3 @@
-using System.Text.RegularExpressions;
-
 namespace ArchLens.Analysis;
 
 /// <summary>
@@ -20,11 +18,36 @@ public static class GlobMatcher
             return false;
         }
 
-        var regexPattern = "^" + Regex.Escape(pattern)
-            .Replace("\\*", ".*")
-            .Replace("\\?", ".") + "$";
+        int si = 0, pi = 0, starIdx = -1, matchIdx = 0;
+        while (si < input.Length)
+        {
+            if (pi < pattern.Length && (pattern[pi] == '?' || char.ToUpperInvariant(pattern[pi]) == char.ToUpperInvariant(input[si])))
+            {
+                si++;
+                pi++;
+            }
+            else if (pi < pattern.Length && pattern[pi] == '*')
+            {
+                starIdx = pi++;
+                matchIdx = si;
+            }
+            else if (starIdx != -1)
+            {
+                pi = starIdx + 1;
+                si = ++matchIdx;
+            }
+            else
+            {
+                return false;
+            }
+        }
 
-        return Regex.IsMatch(input, regexPattern, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        while (pi < pattern.Length && pattern[pi] == '*')
+        {
+            pi++;
+        }
+
+        return pi == pattern.Length;
     }
 
     public static bool MatchesAny(string? input, IEnumerable<string> patterns) =>

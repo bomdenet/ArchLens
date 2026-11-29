@@ -13,7 +13,7 @@ internal sealed record CsprojMetadata(
 
 internal static class CsprojMetadataReader
 {
-    public static CsprojMetadata Read(string csprojPath)
+    public static CsprojMetadata Read(string csprojPath, string? selectedTargetFramework = null)
     {
         try
         {
@@ -43,7 +43,8 @@ internal static class CsprojMetadataReader
             }
 
             var packages = doc.Descendants()
-                .Where(e => e.Name.LocalName == "PackageReference")
+                .Where(e => e.Name.LocalName == "PackageReference" &&
+                            MatchesTargetFrameworkConditions(e, selectedTargetFramework))
                 .Select(e => e.Attribute("Include")?.Value)
                 .Where(v => !string.IsNullOrWhiteSpace(v))
                 .Cast<string>()
@@ -52,7 +53,9 @@ internal static class CsprojMetadataReader
                 .ToList();
 
             var projRefs = doc.Descendants()
-                .Where(e => e.Name.LocalName == "ProjectReference" && !IsAnalyzerOnlyProjectReference(e))
+                .Where(e => e.Name.LocalName == "ProjectReference" &&
+                            !IsAnalyzerOnlyProjectReference(e) &&
+                            MatchesTargetFrameworkConditions(e, selectedTargetFramework))
                 .Select(e => e.Attribute("Include")?.Value)
                 .Where(v => !string.IsNullOrWhiteSpace(v))
                 .Cast<string>()
@@ -439,10 +442,150 @@ internal static class CsprojMetadataReader
                 pkg.StartsWith("xunit", StringComparison.OrdinalIgnoreCase) ||
                 pkg.StartsWith("NUnit", StringComparison.OrdinalIgnoreCase) ||
                 pkg.StartsWith("MSTest", StringComparison.OrdinalIgnoreCase) ||
+                pkg.Equals("TUnit", StringComparison.OrdinalIgnoreCase) ||
+                pkg.StartsWith("TUnit.", StringComparison.OrdinalIgnoreCase) ||
                 pkg.Equals("Microsoft.NET.Test.Sdk", StringComparison.OrdinalIgnoreCase));
         }
 
         return false;
+    }
+
+    internal static bool MatchesTargetFrameworkConditions(XElement element, string? selectedTargetFramework)
+    {
+        if (string.IsNullOrWhiteSpace(selectedTargetFramework))
+        {
+            return true;
+        }
+
+        for (XElement? cur = element; cur is not null; cur = cur.Parent)
+        {
+            var cond = cur.Attribute("Condition")?.Value;
+            if (!string.IsNullOrWhiteSpace(cond) &&
+                cond.Contains("TargetFramework", StringComparison.OrdinalIgnoreCase) &&
+                !EvaluateTargetFrameworkCondition(cond, selectedTargetFramework))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    internal static bool EvaluateTargetFrameworkCondition(string condition, string tfm)
+    {
+        // Split on top-level 'Or' first, then 'And' (standard MSBuild precedence)
+        var orParts = System.Text.RegularExpressions.Regex.Split(condition, @"\s+Or\s+", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        foreach (var orPart in orParts)
+        {
+            var andParts = System.Text.RegularExpressions.Regex.Split(orPart, @"\s+And\s+", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            var andOk = true;
+            foreach (var rawTerm in andParts)
+            {
+                if (!EvaluateSingleTfmTerm(rawTerm.Trim(), tfm))
+                {
+                    andOk = false;
+                    break;
+                }
+            }
+            if (andOk) return true;
+        }
+        return false;
+    }
+
+    private static bool EvaluateSingleTfmTerm(string term, string tfm)
+    {
+        while (term.StartsWith('(') && term.EndsWith(')') && term.Length >= 2)
+        {
+            term = term[1..^1].Trim();
+        }
+        if (!term.Contains("TargetFramework", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        var eqMatch = System.Text.RegularExpressions.Regex.Match(
+            term,
+            @"^'\$\(TargetFramework\)'\s*(==|!=)\s*'([^']*)'$",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        if (eqMatch.Success)
+        {
+            var eq = string.Equals(tfm, eqMatch.Groups[2].Value, StringComparison.OrdinalIgnoreCase);
+            return eqMatch.Groups[1].Value == "==" ? eq : !eq;
+        }
+
+        var revEqMatch = System.Text.RegularExpressions.Regex.Match(
+            term,
+            @"^'([^']*)'\s*(==|!=)\s*'\$\(TargetFramework\)'$",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        if (revEqMatch.Success)
+        {
+            var eq = string.Equals(tfm, revEqMatch.Groups[1].Value, StringComparison.OrdinalIgnoreCase);
+            return revEqMatch.Groups[2].Value == "==" ? eq : !eq;
+        }
+
+        var swMatch = System.Text.RegularExpressions.Regex.Match(
+            term,
+            @"^(!)?\s*'?\$\(TargetFramework\.StartsWith\('([^']+)'\)\)'?(?:\s*(==|!=)\s*'?(true|false)'?)?$",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        if (swMatch.Success)
+        {
+            var result = tfm.StartsWith(swMatch.Groups[2].Value, StringComparison.OrdinalIgnoreCase);
+            if (swMatch.Groups[1].Success) result = !result;
+            if (swMatch.Groups[3].Success)
+            {
+                var expected = swMatch.Groups[4].Value.Equals("true", StringComparison.OrdinalIgnoreCase);
+                result = swMatch.Groups[3].Value == "==" ? result == expected : result != expected;
+            }
+            return result;
+        }
+
+        var compatMatch = System.Text.RegularExpressions.Regex.Match(
+            term,
+            @"^(!)?\s*'?\$\(\[MSBuild\]::IsTargetFrameworkCompatible\('?\$\(TargetFramework\)'?\s*,\s*'([^']+)'\)\)'?(?:\s*(==|!=)\s*'?(true|false)'?)?$",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        if (compatMatch.Success)
+        {
+            var result = IsTfmCompatible(tfm, compatMatch.Groups[2].Value);
+            if (compatMatch.Groups[1].Success) result = !result;
+            if (compatMatch.Groups[3].Success)
+            {
+                var expected = compatMatch.Groups[4].Value.Equals("true", StringComparison.OrdinalIgnoreCase);
+                result = compatMatch.Groups[3].Value == "==" ? result == expected : result != expected;
+            }
+            return result;
+        }
+
+        // Unrecognized condition syntax: conservatively keep the reference
+        return true;
+    }
+
+    private static bool IsTfmCompatible(string actualTfm, string requiredTfm)
+    {
+        var a = ParseTfmVersion(actualTfm);
+        var r = ParseTfmVersion(requiredTfm);
+        if (a is null || r is null) return true;
+        if (a.Value.Family == r.Value.Family) return a.Value.Version >= r.Value.Version;
+        if (a.Value.Family == "net" && r.Value.Family == "netstandard") return true;
+        return false;
+    }
+
+    private static (string Family, Version Version)? ParseTfmVersion(string tfm)
+    {
+        var baseTfm = tfm.Split('-')[0].Trim().ToLowerInvariant();
+        if (baseTfm.StartsWith("netstandard", StringComparison.Ordinal) &&
+            Version.TryParse(baseTfm["netstandard".Length..], out var nsVer))
+            return ("netstandard", nsVer);
+        if (baseTfm.StartsWith("netcoreapp", StringComparison.Ordinal) &&
+            Version.TryParse(baseTfm["netcoreapp".Length..], out var ncVer))
+            return ("net", ncVer);
+        if (baseTfm.StartsWith("net", StringComparison.Ordinal))
+        {
+            var rest = baseTfm[3..];
+            if (rest.Contains('.') && Version.TryParse(rest, out var modernVer))
+                return ("net", modernVer);
+            if (rest.Length >= 2 && rest.All(char.IsDigit))
+                return ("netfx", new Version(rest[0] - '0', rest[1] - '0', rest.Length > 2 ? rest[2] - '0' : 0));
+        }
+        return null;
     }
 
     public static bool IsTestProjectName(string normalizedProjectName) =>

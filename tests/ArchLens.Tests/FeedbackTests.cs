@@ -322,6 +322,26 @@ public sealed class FeedbackTests
         }
     }
 
+    [Fact]
+    public void Sanitizer_RedactsJsonQuotedSecretsUrlCredsBase64BearerAndQuotedSpaces()
+    {
+        var raw = """
+            {"token": "superSecretToken12345", "api_key": "my_secret_api_key_999", "password": "MyJsonPassword123"}
+            url=https://bob:MyP4ssword!@github.com/org/repo
+            auth=Bearer dXNlcjpwYXNz+/==abcDEF1234
+            password = "my secret value"
+            """;
+        var cleaned = FeedbackSanitizer.Prepare(raw, 1000);
+
+        Assert.DoesNotContain("superSecretToken12345", cleaned, StringComparison.Ordinal);
+        Assert.DoesNotContain("my_secret_api_key_999", cleaned, StringComparison.Ordinal);
+        Assert.DoesNotContain("MyJsonPassword123", cleaned, StringComparison.Ordinal);
+        Assert.DoesNotContain("MyP4ssword!", cleaned, StringComparison.Ordinal);
+        Assert.DoesNotContain("+/==abcDEF1234", cleaned, StringComparison.Ordinal);
+        Assert.DoesNotContain("secret value", cleaned, StringComparison.Ordinal);
+        Assert.Contains("https://<redacted>@github.com/org/repo", cleaned, StringComparison.Ordinal);
+    }
+
     private sealed class CaptureHandler(Func<HttpRequestMessage, HttpResponseMessage> onSend) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>

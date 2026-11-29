@@ -35,7 +35,10 @@ public static class HtmlReportGenerator
         var hotspots = analyzer.GetHotspots(snapshot.Graph, sortBy: hotspotSortBy, scope: NodeKind.Type, topN: 25, extraMetricCalculators: extraCalcs);
         var dsmScope = matrixScope is NodeKind.Project or NodeKind.Namespace or NodeKind.Type ? matrixScope : NodeKind.Namespace;
         var adj = snapshot.Graph.BuildAdjacency(dsmScope);
-        var cycles = CycleDetector.FindCycles(snapshot.Graph, dsmScope);
+        var rawCycles = CycleDetector.FindCycles(snapshot.Graph, dsmScope);
+        var cycles = dsmScope == NodeKind.Namespace
+            ? rawCycles.Where(c => CycleDetector.GetDefaultNamespaceSuppressionReason(c, adj) is null).ToList()
+            : rawCycles;
 
         var matrixNodes = adj.Keys
             .OrderByDescending(k => adj[k].Count)

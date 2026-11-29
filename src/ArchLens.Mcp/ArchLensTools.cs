@@ -64,6 +64,7 @@ public sealed class ArchLensTools(
         [Description("Maximum number of cycles to return (default: 20, max: 100).")] int maxCycles = 20,
         [Description("Include suppressed noise namespace cycles (EF migrations, parent-child) in cycles list (default: false — matches overview/check_rules).")] bool includeSuppressedCycles = false,
         [Description("Output edge format: 'compact' (default, edges as [fromIdx, toIdx] pairs), 'full' ({from, to} objects), or 'names' (lightweight nodes-only list, omits edges and cycles array unless includeCycles: true).")] string format = "compact",
+        [Description("Include test projects in the graph (default: false; triggers separate cold extraction when enabled).")] bool includeTests = false,
         [Description("Set true to force a full reload from disk.")] bool refresh = false,
         [Description("Optional target framework moniker for multi-targeted projects.")] string? targetFramework = null,
         [Description("Optional extraction backend: 'auto' (default), 'roslyn', or 'il'.")] string? backend = null,
@@ -77,7 +78,7 @@ public sealed class ArchLensTools(
             ValidateFilterGlob(filter);
             var normalizedFormat = ValidateDependencyGraphFormat(format);
             var effectiveIncludeCycles = includeCycles ?? (normalizedFormat != "names");
-            var opts = new ExtractionOptions(IncludeMethods: nodeScope == NodeKind.Method, TargetFramework: NormalizeTfm(targetFramework), Backend: backend);
+            var opts = new ExtractionOptions(IncludeTestProjects: includeTests, IncludeMethods: nodeScope == NodeKind.Method, TargetFramework: NormalizeTfm(targetFramework), Backend: backend);
             var snapshot = await sessions.GetOrLoadAsync(path, refresh, opts, cancellationToken);
             var clampedNodes = Math.Clamp(maxNodes, 1, 200);
             int? effectiveMaxEdges = normalizedFormat == "names"
@@ -101,6 +102,7 @@ public sealed class ArchLensTools(
         [Description("Zero-based pagination offset (default: 0).")] int offset = 0,
         [Description("Optional comma-separated fields to return (e.g. 'cognitiveComplexity,maxMethodCognitiveComplexity,lineCount,location' or 'all'). Omit for compact sort-tailored fields.")] string? fields = null,
         [Description("Return only summary counts without item list (default: false).")] bool summaryOnly = false,
+        [Description("Include test projects in the graph (default: false; triggers separate cold extraction when enabled).")] bool includeTests = false,
         [Description("Set true to force a full reload from disk.")] bool refresh = false,
         [Description("Optional target framework moniker for multi-targeted projects.")] string? targetFramework = null,
         [Description("Optional extraction backend: 'auto' (default), 'roslyn', or 'il'.")] string? backend = null,
@@ -111,7 +113,7 @@ public sealed class ArchLensTools(
             RequireNonNegative(offset, "offset");
             var nodeScope = ParseHotspotsScope(scope);
             ValidateFilterGlob(filter);
-            var opts = new ExtractionOptions(IncludeMethods: nodeScope == NodeKind.Method, TargetFramework: NormalizeTfm(targetFramework), Backend: backend);
+            var opts = new ExtractionOptions(IncludeTestProjects: includeTests, IncludeMethods: nodeScope == NodeKind.Method, TargetFramework: NormalizeTfm(targetFramework), Backend: backend);
             var snapshot = await sessions.GetOrLoadAsync(path, refresh, opts, cancellationToken);
             using var plugins = LoadRepoPlugins(snapshot.Graph.RootPath, out _);
             McpResponseFormatter.ValidateHotspotFields(fields, plugins.MetricCalculators.Select(c => c.MetricName));
@@ -173,7 +175,8 @@ public sealed class ArchLensTools(
                 plugins.MetricCalculators,
                 plugins.EntryPointDetectors.Count > 0 ? plugins.EntryPointDetectors : null,
                 excludeDegradedProjects: !includeDegraded,
-                rootNamespace: effectiveRootNamespace);
+                rootNamespace: effectiveRootNamespace,
+                minAnalyzerSeverity: RuleSeverity.Warning);
             if (!report.ConfigurationError)
             {
                 sessions.RecordBaselineRuleConfiguration(path, snapshot, ruleFingerprint, opts);
@@ -195,6 +198,7 @@ public sealed class ArchLensTools(
         [Description("Maximum candidates to return (default: 50, max: 200).")] int maxItems = 50,
         [Description("Zero-based pagination offset (default: 0).")] int offset = 0,
         [Description("Return only summary counts without candidate list (default: false).")] bool summaryOnly = false,
+        [Description("Optional path to a .archlens.yaml rule file for dead-code acknowledge:/exclude: entries. Auto-discovered if omitted.")] string? rulesPath = null,
         [Description("Include test projects in the graph (default: false; triggers separate cold extraction when enabled). Set true to count references from test projects.")] bool includeTests = false,
         [Description("Set true to force a full reload from disk.")] bool refresh = false,
         [Description("Optional target framework moniker for multi-targeted projects.")] string? targetFramework = null,
@@ -221,13 +225,26 @@ public sealed class ArchLensTools(
                     : "auto";
             IReadOnlyList<DeadCodeAcknowledgement>? acknowledged = null;
             IReadOnlyList<string>? excludePatterns = null;
-            var discoveredConfig = YamlRuleSetProvider.DiscoverConfigFile(path)
-                ?? YamlRuleSetProvider.DiscoverConfigFile(snapshot.Graph.RootPath);
-            if (discoveredConfig is not null && ruleProviders.OfType<YamlRuleSetProvider>().FirstOrDefault() is { } yamlProvider)
+            string? effectiveConfigPath;
+            if (!string.IsNullOrWhiteSpace(rulesPath))
             {
-                var loaded = yamlProvider.LoadDeadCodeAcknowledgements(discoveredConfig);
+                var fullRulesPath = Path.GetFullPath(rulesPath);
+                if (!File.Exists(fullRulesPath))
+                {
+                    throw new InvalidDataException($"Rules file not found: '{fullRulesPath}'.");
+                }
+                effectiveConfigPath = fullRulesPath;
+            }
+            else
+            {
+                effectiveConfigPath = YamlRuleSetProvider.DiscoverConfigFile(path)
+                    ?? YamlRuleSetProvider.DiscoverConfigFile(snapshot.Graph.RootPath);
+            }
+            if (effectiveConfigPath is not null && ruleProviders.OfType<YamlRuleSetProvider>().FirstOrDefault() is { } yamlProvider)
+            {
+                var loaded = yamlProvider.LoadDeadCodeAcknowledgements(effectiveConfigPath);
                 if (loaded.Count > 0) acknowledged = loaded;
-                var loadedExcludes = yamlProvider.LoadDeadCodeExcludes(discoveredConfig);
+                var loadedExcludes = yamlProvider.LoadDeadCodeExcludes(effectiveConfigPath);
                 if (loadedExcludes.Count > 0) excludePatterns = loadedExcludes;
             }
             var report = analyzer.AnalyzeDeadCode(
@@ -360,6 +377,7 @@ public sealed class ArchLensTools(
         [Description("Granularity: 'project', 'namespace' (default), 'type', or 'method' (first method-scope load takes ~10-60s on large solutions).")] string scope = "namespace",
         [Description("Optional glob filter (e.g. 'MyApp.*').")] string? filter = null,
         [Description("Maximum nodes to include (default: 40, max: 150).")] int maxNodes = 40,
+        [Description("Include test projects in the graph (default: false; triggers separate cold extraction when enabled).")] bool includeTests = false,
         [Description("Set true to force a full reload from disk.")] bool refresh = false,
         [Description("Optional target framework moniker for multi-targeted projects.")] string? targetFramework = null,
         [Description("Optional extraction backend: 'auto' (default), 'roslyn', or 'il'.")] string? backend = null,
@@ -369,7 +387,7 @@ public sealed class ArchLensTools(
             RequirePositive(maxNodes, "maxNodes");
             var nodeScope = ParseScope(scope);
             ValidateFilterGlob(filter);
-            var opts = new ExtractionOptions(IncludeMethods: nodeScope == NodeKind.Method, TargetFramework: NormalizeTfm(targetFramework), Backend: backend);
+            var opts = new ExtractionOptions(IncludeTestProjects: includeTests, IncludeMethods: nodeScope == NodeKind.Method, TargetFramework: NormalizeTfm(targetFramework), Backend: backend);
             var snapshot = await sessions.GetOrLoadAsync(path, refresh, opts, cancellationToken);
             return McpResponseFormatter.OkRaw(GraphVisualizer.Export(snapshot.Graph, format, nodeScope, filter, Math.Clamp(maxNodes, 1, 150)));
         }, cancellationToken);
@@ -476,6 +494,7 @@ public sealed class ArchLensTools(
         [Description("Zero-based pagination offset for outgoingDependencies (default: 0).")] int offset = 0,
         [Description("Zero-based pagination offset for incomingDependents (default: 0, independent of 'offset').")] int? incomingOffset = null,
         [Description("Set true to force a full reload from disk.")] bool refresh = false,
+        [Description("Include test projects in the graph (default: false; triggers separate cold extraction when enabled).")] bool includeTests = false,
         [Description("Include method-level call graph nodes (default: false; first method-scope load takes ~10-60s on large solutions).")] bool includeMethods = false,
         [Description("Optional target framework moniker for multi-targeted projects.")] string? targetFramework = null,
         [Description("Optional extraction backend: 'auto' (default), 'roslyn', or 'il'.")] string? backend = null,
@@ -486,17 +505,20 @@ public sealed class ArchLensTools(
             RequireNonNegative(offset, "offset");
             if (incomingOffset.HasValue) RequireNonNegative(incomingOffset.Value, "incomingOffset");
             McpResponseFormatter.ValidateInspectSymbolFields(fields);
-            var opts = new ExtractionOptions(IncludeMethods: includeMethods, TargetFramework: NormalizeTfm(targetFramework), Backend: backend);
+            var opts = new ExtractionOptions(IncludeTestProjects: includeTests, IncludeMethods: includeMethods, TargetFramework: NormalizeTfm(targetFramework), Backend: backend);
             var snapshot = await sessions.GetOrLoadAsync(path, refresh, opts, cancellationToken);
             var (resolvedNode, ambiguous) = ArchitectureAnalyzerService.ResolveNodeWithAmbiguity(snapshot.Graph, symbol);
             if (ambiguous.Count > 1)
             {
+                var candidates = FormatDisambiguatedCandidates(ambiguous, out var hasProjPrefix);
                 return McpResponseFormatter.ErrorWithCandidates(
                     "ambiguous_symbol",
                     $"Symbol '{symbol}' matched {ambiguous.Count} symbols in '{snapshot.TargetPath}'.",
-                    ambiguous.Take(15).Select(c => c.FullName).ToList(),
+                    candidates,
                     path,
-                    "Pass one of the fully-qualified candidate symbol names.");
+                    hasProjPrefix
+                        ? "Pass one of the candidate symbol IDs (including the 'ProjectName::' prefix)."
+                        : "Pass one of the fully-qualified candidate symbol names.");
             }
             if (resolvedNode is null)
             {
@@ -548,12 +570,15 @@ public sealed class ArchLensTools(
             var (resolvedNode, ambiguous) = ArchitectureAnalyzerService.ResolveNodeWithAmbiguity(snapshot.Graph, symbol);
             if (ambiguous.Count > 1)
             {
+                var candidates = FormatDisambiguatedCandidates(ambiguous, out var hasProjPrefix);
                 return McpResponseFormatter.ErrorWithCandidates(
                     "ambiguous_symbol",
                     $"Symbol '{symbol}' matched {ambiguous.Count} symbols in '{snapshot.TargetPath}'.",
-                    ambiguous.Take(15).Select(c => c.FullName).ToList(),
+                    candidates,
                     path,
-                    "Pass one of the fully-qualified candidate symbol names.");
+                    hasProjPrefix
+                        ? "Pass one of the candidate symbol IDs (including the 'ProjectName::' prefix)."
+                        : "Pass one of the fully-qualified candidate symbol names.");
             }
             if (resolvedNode is null)
             {
@@ -690,7 +715,7 @@ public sealed class ArchLensTools(
             if (saveBaseline)
             {
                 var savePath = !string.IsNullOrWhiteSpace(baselineFile)
-                    ? Path.GetFullPath(baselineFile)
+                    ? ResolveWorkspaceBaselineSavePath(baselineFile, current.Graph.RootPath)
                     : Path.Combine(current.Graph.RootPath, BaselineStore.DefaultFileName);
                 BaselineStore.Save(savePath, current);
                 sessions.SetBaseline(path, current, opts);
@@ -823,6 +848,42 @@ public sealed class ArchLensTools(
                     $"{featureName} {verb} a C# source target (.slnx, .sln, .csproj, or source directory): {reason}.");
             }
         }
+    }
+
+    private static string ResolveWorkspaceBaselineSavePath(string baselineFile, string workspaceRoot)
+    {
+        var fullSavePath = Path.IsPathRooted(baselineFile)
+            ? Path.GetFullPath(baselineFile)
+            : Path.GetFullPath(Path.Combine(workspaceRoot, baselineFile));
+
+        if (!fullSavePath.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new ArgumentException($"Parameter 'baselineFile' must end with '.json' when saving a baseline (received '{baselineFile}').");
+        }
+
+        if (!string.IsNullOrWhiteSpace(workspaceRoot))
+        {
+            var fullRoot = Path.GetFullPath(workspaceRoot);
+            var rootWithSep = fullRoot.EndsWith(Path.DirectorySeparatorChar)
+                ? fullRoot
+                : fullRoot + Path.DirectorySeparatorChar;
+            var comparison = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal;
+            if (!fullSavePath.StartsWith(rootWithSep, comparison))
+            {
+                throw new ArgumentException($"Parameter 'baselineFile' must resolve inside the target workspace '{fullRoot}' when saving a baseline via MCP.");
+            }
+        }
+
+        return fullSavePath;
+    }
+
+    private static List<string> FormatDisambiguatedCandidates(IReadOnlyList<CodeNode> ambiguous, out bool hasProjPrefix)
+    {
+        hasProjPrefix = ambiguous.GroupBy(c => c.FullName, StringComparer.Ordinal).Any(g => g.Count() > 1);
+        var useId = hasProjPrefix;
+        return ambiguous.Take(15).Select(c => useId ? c.Id : c.FullName).ToList();
     }
 
     private static void RequirePositive(int value, string paramName)

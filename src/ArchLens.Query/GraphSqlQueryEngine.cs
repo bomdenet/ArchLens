@@ -36,7 +36,9 @@ public sealed class GraphSqlQueryEngine
     private static readonly HashSet<string> ForbiddenFunctions = new(StringComparer.OrdinalIgnoreCase)
     {
         "load_extension",
-        "sqlite_load_extension"
+        "sqlite_load_extension",
+        "zeroblob",
+        "randomblob"
     };
 
     public static readonly IReadOnlyDictionary<string, IReadOnlyList<(string Column, string Type)>> SchemaTables =
@@ -289,6 +291,8 @@ public sealed class GraphSqlQueryEngine
 
         // Layer 2: Engine-level SQLite authorizer allowing ONLY read-only SELECT / READ / safe functions
         var handle = conn.Handle!;
+        // Cap maximum string/blob allocation per SQL value to 4 MB to prevent OOM DoS (e.g. printf/hex bombs).
+        raw.sqlite3_limit(handle, raw.SQLITE_LIMIT_LENGTH, 4 * 1024 * 1024);
         var deadlineMs = Environment.TickCount64 + (long)Math.Ceiling(effectiveTimeout.TotalMilliseconds);
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeoutCts.CancelAfter(effectiveTimeout);

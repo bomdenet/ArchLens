@@ -1135,7 +1135,9 @@ try
                 excludeDegradedProjects: !includeDegraded,
                 rootNamespace: effectiveRootNamespace);
 
-            IReadOnlyList<AnalyzerDiagnostic> filteredAnalyzerDiagnostics = snapshot.Graph.AnalyzerDiagnostics;
+            IReadOnlyList<AnalyzerDiagnostic> filteredAnalyzerDiagnostics = snapshot.Graph.AnalyzerDiagnostics
+                .Where(d => d.Severity >= RuleSeverity.Warning)
+                .ToList();
             List<string>? skippedAnalyzerDegraded = null;
             if (includeAnalyzers && !includeDegraded &&
                 snapshot.Graph.LoadStatus is { Degraded: true, DegradedProjects: { Count: > 0 } degProjs } &&
@@ -1967,7 +1969,7 @@ try
                 : null;
             if (jsonOutput)
             {
-                var qLs = snapshot.Graph.LoadStatus is { } ls && (ls.Degraded || ls.Approximate) ? ls : null;
+                var qLs = snapshot.Graph.LoadStatus;
                 object payload = qLs is not null || capNote is not null
                     ? new
                     {
@@ -2038,7 +2040,7 @@ try
                 Console.Error.WriteLine($"Warning: {wsWarn}");
             }
             var extraDetectors = plugins.EntryPointDetectors.Count > 0 ? plugins.EntryPointDetectors : null;
-            var rulesReport = analyzer.CheckRules(snapshot.Graph, rules, maxViolations: 500, includeAnalyzerDiagnostics: includeAnalyzers, extraMetricCalculators: plugins.MetricCalculators, extraEntryPointDetectors: extraDetectors, excludeDegradedProjects: !includeDegraded, rootNamespace: effectiveRootNamespace);
+            var rulesReport = analyzer.CheckRules(snapshot.Graph, rules, maxViolations: 500, includeAnalyzerDiagnostics: includeAnalyzers, extraMetricCalculators: plugins.MetricCalculators, extraEntryPointDetectors: extraDetectors, excludeDegradedProjects: !includeDegraded, rootNamespace: effectiveRootNamespace, minAnalyzerSeverity: RuleSeverity.Warning);
             var diReport = analyzer.AnalyzeDi(snapshot.Graph);
             var reportAck = new List<DeadCodeAcknowledgement>();
             var reportExcl = new List<string>();
@@ -2118,20 +2120,38 @@ try
             var (resolvedNode, ambiguous) = ArchitectureAnalyzerService.ResolveNodeWithAmbiguity(snapshot.Graph, positional[1]);
             if (ambiguous.Count > 1)
             {
-                Console.Error.WriteLine($"Ambiguous symbol '{positional[1]}' matched {ambiguous.Count} symbols. Pass a fully-qualified name:");
-                foreach (var c in ambiguous.Take(15))
+                var hasDupFullName = ambiguous.GroupBy(c => c.FullName, StringComparer.Ordinal).Any(g => g.Count() > 1);
+                var candidateNames = ambiguous.Take(15).Select(c => hasDupFullName ? c.Id : c.FullName).ToList();
+                var msg = $"Ambiguous symbol '{positional[1]}' matched {ambiguous.Count} symbols. Pass a fully-qualified name{(hasDupFullName ? " (with ProjectName:: prefix)" : "")}.";
+                if (jsonOutput)
                 {
-                    Console.Error.WriteLine($"  - {c.FullName}");
+                    WriteOutput(JsonSerializer.Serialize(new { error = "ambiguous_symbol", message = msg, candidates = candidateNames }, jsonOpts), outputFile);
                 }
-                if (ambiguous.Count > 15)
+                else
                 {
-                    Console.Error.WriteLine($"  ... ({ambiguous.Count - 15} more matching symbol(s) omitted; showing 15 of {ambiguous.Count})");
+                    Console.Error.WriteLine(msg);
+                    foreach (var name in candidateNames)
+                    {
+                        Console.Error.WriteLine($"  - {name}");
+                    }
+                    if (ambiguous.Count > 15)
+                    {
+                        Console.Error.WriteLine($"  ... ({ambiguous.Count - 15} more matching symbol(s) omitted; showing 15 of {ambiguous.Count})");
+                    }
                 }
                 return 2;
             }
             if (resolvedNode is null)
             {
-                Console.Error.WriteLine($"Symbol '{positional[1]}' not found.");
+                var msg = $"Symbol '{positional[1]}' not found.";
+                if (jsonOutput)
+                {
+                    WriteOutput(JsonSerializer.Serialize(new { error = "symbol_not_found", message = msg }, jsonOpts), outputFile);
+                }
+                else
+                {
+                    Console.Error.WriteLine(msg);
+                }
                 return 1;
             }
 
@@ -2208,20 +2228,38 @@ try
             var (resolvedNode, ambiguous) = ArchitectureAnalyzerService.ResolveNodeWithAmbiguity(snapshot.Graph, positional[1]);
             if (ambiguous.Count > 1)
             {
-                Console.Error.WriteLine($"Ambiguous symbol '{positional[1]}' matched {ambiguous.Count} symbols. Pass a fully-qualified name:");
-                foreach (var c in ambiguous.Take(15))
+                var hasDupFullName = ambiguous.GroupBy(c => c.FullName, StringComparer.Ordinal).Any(g => g.Count() > 1);
+                var candidateNames = ambiguous.Take(15).Select(c => hasDupFullName ? c.Id : c.FullName).ToList();
+                var msg = $"Ambiguous symbol '{positional[1]}' matched {ambiguous.Count} symbols. Pass a fully-qualified name{(hasDupFullName ? " (with ProjectName:: prefix)" : "")}.";
+                if (jsonOutput)
                 {
-                    Console.Error.WriteLine($"  - {c.FullName}");
+                    WriteOutput(JsonSerializer.Serialize(new { error = "ambiguous_symbol", message = msg, candidates = candidateNames }, jsonOpts), outputFile);
                 }
-                if (ambiguous.Count > 15)
+                else
                 {
-                    Console.Error.WriteLine($"  ... ({ambiguous.Count - 15} more matching symbol(s) omitted; showing 15 of {ambiguous.Count})");
+                    Console.Error.WriteLine(msg);
+                    foreach (var name in candidateNames)
+                    {
+                        Console.Error.WriteLine($"  - {name}");
+                    }
+                    if (ambiguous.Count > 15)
+                    {
+                        Console.Error.WriteLine($"  ... ({ambiguous.Count - 15} more matching symbol(s) omitted; showing 15 of {ambiguous.Count})");
+                    }
                 }
                 return 2;
             }
             if (resolvedNode is null)
             {
-                Console.Error.WriteLine($"Symbol '{positional[1]}' not found.");
+                var msg = $"Symbol '{positional[1]}' not found.";
+                if (jsonOutput)
+                {
+                    WriteOutput(JsonSerializer.Serialize(new { error = "symbol_not_found", message = msg }, jsonOpts), outputFile);
+                }
+                else
+                {
+                    Console.Error.WriteLine(msg);
+                }
                 return 1;
             }
 
@@ -2490,7 +2528,7 @@ try
                                 : (explicitSubRootNs ?? rootNamespaceOption ?? subYamlRootNs ?? effectiveRootNamespace);
                             var subIncludeDegraded = includeDegraded || subOpts.ContainsKey("include-degraded");
                             var subIncludeAnalyzers = topLevelIncludeAnalyzers || subOpts.ContainsKey("include-analyzers");
-                            var checkRes = analyzer.CheckRules(snapshot.Graph, subRules, int.MaxValue, subIncludeAnalyzers, plugins.MetricCalculators, extraDetectors, !subIncludeDegraded, subRootNs);
+                            var checkRes = analyzer.CheckRules(snapshot.Graph, subRules, int.MaxValue, subIncludeAnalyzers, plugins.MetricCalculators, extraDetectors, !subIncludeDegraded, subRootNs, minAnalyzerSeverity: RuleSeverity.Warning);
                             batchResults[resultKey] = subOpts.ContainsKey("summary-only")
                                 ? new
                                 {
@@ -2763,7 +2801,14 @@ try
 catch (Exception ex)
 {
     var friendlyMsg = FormatFriendlyCliErrorMessage(ex);
-    WriteFailureSarifIfRequested(sarifOutput, command, outputFile, friendlyMsg);
+    try
+    {
+        WriteFailureSarifIfRequested(sarifOutput, command, outputFile, friendlyMsg);
+    }
+    catch (Exception writeEx)
+    {
+        Console.Error.WriteLine($"Error: {writeEx.Message}");
+    }
     if (jsonOutput && !sarifOutput)
     {
         var errorCode = IsSdkNotFoundException(ex)
@@ -2777,7 +2822,15 @@ catch (Exception ex)
                 InvalidOperationException => "invalid_operation",
                 _ => "error"
             };
-        WriteOutput(JsonSerializer.Serialize(new { error = errorCode, message = friendlyMsg }, jsonOpts), outputFile);
+        var errorPayload = JsonSerializer.Serialize(new { error = errorCode, message = friendlyMsg }, jsonOpts);
+        try
+        {
+            WriteOutput(errorPayload, outputFile);
+        }
+        catch
+        {
+            Console.Out.WriteLine(errorPayload);
+        }
     }
     WriteFriendlyCliError(ex);
     return 2;

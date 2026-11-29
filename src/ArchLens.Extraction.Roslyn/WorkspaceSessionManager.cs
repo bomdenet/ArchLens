@@ -12,13 +12,18 @@ namespace ArchLens.Extraction.Roslyn;
 /// </summary>
 public sealed class WorkspaceSessionManager : IDisposable
 {
+    private static readonly StringComparer PathKeyComparer =
+        OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
+            ? StringComparer.OrdinalIgnoreCase
+            : StringComparer.Ordinal;
+
     private readonly IReadOnlyList<ICodeGraphExtractor> _extractors;
     private readonly IPersistentGraphCache? _persistentCache;
-    private readonly ConcurrentDictionary<string, CacheEntry> _entries = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, ArchitectureSnapshot> _baselineSnapshots = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, byte> _explicitBaselineKeys = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, SemaphoreSlim> _locks = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, SemaphoreSlim> _targetLocks = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, CacheEntry> _entries = new(PathKeyComparer);
+    private readonly ConcurrentDictionary<string, ArchitectureSnapshot> _baselineSnapshots = new(PathKeyComparer);
+    private readonly ConcurrentDictionary<string, byte> _explicitBaselineKeys = new(PathKeyComparer);
+    private readonly ConcurrentDictionary<string, SemaphoreSlim> _locks = new(PathKeyComparer);
+    private readonly ConcurrentDictionary<string, SemaphoreSlim> _targetLocks = new(PathKeyComparer);
     private int _disposed;
 
     public WorkspaceSessionManager(
