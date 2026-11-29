@@ -7039,6 +7039,195 @@ public sealed class EvaluationFixesTests
         }
     }
 
+    [Fact]
+    public async Task Cycle16Fixes_McpDefaultBaselineSymlink_CanonicalJson_RelativeRulesPath_DirBuildProps_ExternalImportCache_IlGeneratedRefs()
+    {
+        var tempDir = CreateTempDir();
+        try
+        {
+            // 1. MCP default .archlens-baseline.json symlink escape, canonical .json symlink bypass, and workspace-relative rulesPath
+            var wsDir = Path.Combine(tempDir, "ws");
+            var outsideDir = Path.Combine(tempDir, "outside");
+            Directory.CreateDirectory(wsDir);
+            Directory.CreateDirectory(outsideDir);
+            var outsideBaseline = Path.Combine(outsideDir, "other.json");
+            File.WriteAllText(outsideBaseline, "{\"sentinel\":\"keep\"}");
+            File.WriteAllText(Path.Combine(wsDir, "local-rules.yaml"), """
+                version: 1
+                exclude:
+                  - "Ws.Excluded*"
+                rules: []
+                """);
+
+            var stubGraph = new CodeGraph(
+                wsDir,
+                [
+                    new CodeNode("Ws.ExcludedType", "ExcludedType", "Ws.ExcludedType", NodeKind.Type, "Ws", "Ws", TypeKind.Class, AccessibilityKind.Internal),
+                    new CodeNode("Ws.LiveType", "LiveType", "Ws.LiveType", NodeKind.Type, "Ws", "Ws", TypeKind.Class, AccessibilityKind.Public)
+                ],
+                [],
+                [new ArchLens.Model.ProjectInfo("Ws", "Ws.csproj", "net10.0", [], [], 2, 1)]);
+            var sessions = new WorkspaceSessionManager([new StubGraphExtractor(stubGraph)]);
+            var tools = new ArchLensTools(sessions, new ArchitectureAnalyzerService(), new GraphSqlQueryEngine(), [new YamlRuleSetProvider()]);
+
+            // Relative rulesPath resolves against target workspace root (not CWD)
+            var dcRes = await tools.AnalyzeDeadCodeAsync(wsDir, rulesPath: "local-rules.yaml", profile: "app");
+            Assert.NotEqual(true, dcRes.IsError);
+            var dcText = ((ModelContextProtocol.Protocol.TextContentBlock)dcRes.Content[0]).Text;
+            Assert.DoesNotContain("Ws.ExcludedType", dcText, StringComparison.Ordinal);
+
+            try
+            {
+                // Default .archlens-baseline.json symlink pointing outside workspace must be rejected
+                File.CreateSymbolicLink(Path.Combine(wsDir, BaselineStore.DefaultFileName), outsideBaseline);
+                var defEscape = await tools.DiffAgainstBaselineAsync(wsDir, saveBaseline: true);
+                Assert.True(defEscape.IsError);
+                Assert.Equal("{\"sentinel\":\"keep\"}", File.ReadAllText(outsideBaseline));
+
+                // In-workspace .json symlink targeting non-.json file must be rejected
+                var injectedCs = Path.Combine(wsDir, "Injected.cs");
+                File.CreateSymbolicLink(Path.Combine(wsDir, "evil.json"), injectedCs);
+                var extBypass = await tools.DiffAgainstBaselineAsync(wsDir, baselineFile: "evil.json", saveBaseline: true);
+                Assert.True(extBypass.IsError);
+                Assert.False(File.Exists(injectedCs));
+            }
+            catch (UnauthorizedAccessException)
+            {
+                // Skip symlink assertions on environments without symlink privileges
+            }
+
+            // 2. Ancestor Directory.Build.props <PackageReference Include="xunit"> marks project as test project in Roslyn & IL
+            WriteFile(tempDir, "DirPropsSln/DirProps.slnx", """
+                <Solution>
+                  <Project Path="src/Core/Core.csproj" />
+                  <Project Path="tests/SpecHelper/SpecHelper.csproj" />
+                </Solution>
+                """);
+            WriteFile(tempDir, "DirPropsSln/src/Core/Core.csproj", """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+                </Project>
+                """);
+            WriteFile(tempDir, "DirPropsSln/src/Core/CoreType.cs", "namespace Core { public sealed class CoreType { } }");
+            WriteFile(tempDir, "DirPropsSln/tests/Directory.Build.props", """
+                <Project>
+                  <ItemGroup>
+                    <PackageReference Include="xunit" Version="2.9.0" />
+                  </ItemGroup>
+                </Project>
+                """);
+            WriteFile(tempDir, "DirPropsSln/tests/SpecHelper/SpecHelper.csproj", """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+                  <ItemGroup><ProjectReference Include="../../src/Core/Core.csproj" /></ItemGroup>
+                </Project>
+                """);
+            WriteFile(tempDir, "DirPropsSln/tests/SpecHelper/Helper.cs", "namespace SpecHelper { public sealed class Helper { } }");
+            using (var roslyn = new RoslynCodeGraphExtractor(keepWorkspacesWarm: false))
+            {
+                var prodOnly = await roslyn.ExtractAsync(Path.Combine(tempDir, "DirPropsSln", "DirProps.slnx"));
+                Assert.Single(prodOnly.Graph.Projects);
+                Assert.Equal("Core", prodOnly.Graph.Projects[0].Name);
+                Assert.Equal(1, prodOnly.Graph.ExcludedTestProjectCount);
+            }
+
+            // 3. Persistent SQLite cache invalidates when an external <Import Project="../shared/ext.props" /> changes
+            WriteFile(tempDir, "ExtImport/shared/ext.props", """
+                <Project>
+                  <PropertyGroup><DefineConstants>$(DefineConstants);EXT_V1</DefineConstants></PropertyGroup>
+                </Project>
+                """);
+            WriteFile(tempDir, "ExtImport/app/App.csproj", """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+                  <Import Project="../shared/ext.props" />
+                </Project>
+                """);
+            WriteFile(tempDir, "ExtImport/app/Worker.cs", """
+                namespace ExtImport
+                {
+                    public sealed class Worker { }
+                #if EXT_V2
+                    public sealed class AddedByExtProps { }
+                #endif
+                }
+                """);
+            var cacheDb = Path.Combine(tempDir, "ext-import-cache.db");
+            var appCsproj = Path.Combine(tempDir, "ExtImport", "app", "App.csproj");
+            using (var cache = new SqliteGraphCache(cacheDb))
+            using (var ext1 = new RoslynCodeGraphExtractor(keepWorkspacesWarm: false))
+            using (var sm1 = new WorkspaceSessionManager([ext1], cache))
+            {
+                var snap1 = await sm1.GetOrLoadAsync(appCsproj);
+                Assert.Null(snap1.Graph.FindNode("ExtImport.AddedByExtProps"));
+            }
+
+            var extPropsPath = Path.Combine(tempDir, "ExtImport", "shared", "ext.props");
+            File.WriteAllText(extPropsPath, """
+                <Project>
+                  <PropertyGroup><DefineConstants>$(DefineConstants);EXT_V2</DefineConstants></PropertyGroup>
+                </Project>
+                """);
+            File.SetLastWriteTimeUtc(extPropsPath, DateTime.UtcNow.AddSeconds(5));
+
+            using (var cache = new SqliteGraphCache(cacheDb))
+            using (var ext2 = new RoslynCodeGraphExtractor(keepWorkspacesWarm: false))
+            using (var sm2 = new WorkspaceSessionManager([ext2], cache))
+            {
+                var snap2 = await sm2.GetOrLoadAsync(appCsproj);
+                Assert.NotNull(snap2.Graph.FindNode("ExtImport.AddedByExtProps"));
+            }
+
+            // 4. IL backend propagates calledByGeneratedCode for internal types referenced by generated .g.cs code
+            WriteFile(tempDir, "IlGen/IlGen.csproj", """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+                </Project>
+                """);
+            WriteFile(tempDir, "IlGen/LiveTypes.cs", """
+                namespace IlGen
+                {
+                    public sealed class EntryApi { }
+                    internal sealed class GeneratedTarget { public int Value() => 42; }
+                    internal sealed class TrulyUnusedInternal { }
+                }
+                """);
+            WriteFile(tempDir, "IlGen/Registry.g.cs", """
+                // <auto-generated />
+                namespace IlGen
+                {
+                    internal static class GeneratedRegistry
+                    {
+                        public static int Run() => new GeneratedTarget().Value();
+                    }
+                }
+                """);
+            var buildProc = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = "dotnet",
+                Arguments = $"build \"{Path.Combine(tempDir, "IlGen", "IlGen.csproj")}\" -nologo -v q",
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            })!;
+            await buildProc.WaitForExitAsync();
+            Assert.Equal(0, buildProc.ExitCode);
+
+            var ilExtractor = new MetadataCodeGraphExtractor();
+            var ilSnap = await ilExtractor.ExtractAsync(Path.Combine(tempDir, "IlGen", "IlGen.csproj"));
+            var genTargetNode = ilSnap.Graph.FindNode("IlGen.GeneratedTarget");
+            Assert.NotNull(genTargetNode);
+            Assert.Equal("true", genTargetNode!.Metadata?["calledByGeneratedCode"]);
+
+            var ilDc = new ArchitectureAnalyzerService().AnalyzeDeadCode(ilSnap.Graph, NodeKind.Type, profile: "lib");
+            Assert.DoesNotContain(ilDc.Candidates, c => c.NodeId == "IlGen.GeneratedTarget");
+            Assert.Contains(ilDc.Candidates, c => c.NodeId == "IlGen.TrulyUnusedInternal");
+        }
+        finally
+        {
+            TryDeleteDir(tempDir);
+        }
+    }
+
     private sealed class FixedMethodCustomMetricCalculator : ICustomMetricCalculator
     {
         public string MetricName => "custom_score";

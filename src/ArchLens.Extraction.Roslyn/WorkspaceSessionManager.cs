@@ -139,6 +139,10 @@ public sealed class WorkspaceSessionManager : IDisposable
                                             {
                                                 if (seenRoots.Add(ld)) mergedRoots.Add(ld);
                                             }
+                                            foreach (var imp in CsprojMetadataReader.ReadImportedProjectFiles(csproj))
+                                            {
+                                                mergedExtras.Add(imp);
+                                            }
                                         }
                                     }
                                     catch { }
@@ -469,6 +473,7 @@ public sealed class WorkspaceSessionManager : IDisposable
 
             var (linkedFiles, linkedDirs) = CsprojMetadataReader.ReadLinkedCompilePaths(csproj);
             extraFiles.AddRange(linkedFiles);
+            extraFiles.AddRange(CsprojMetadataReader.ReadImportedProjectFiles(csproj));
             roots.AddRange(linkedDirs);
 
             var meta = CsprojMetadataReader.Read(csproj);

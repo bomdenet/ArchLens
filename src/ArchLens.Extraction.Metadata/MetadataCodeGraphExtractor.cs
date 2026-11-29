@@ -292,6 +292,7 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
 
             if (context.AssemblyAttrReferencedTypes.Count > 0 ||
                 context.RazorViewReferencedTypes.Count > 0 ||
+                context.GeneratedCodeReferencedTypes.Count > 0 ||
                 context.CalledFromMemberBodyByTarget.Count > 0)
             {
                 for (var i = 0; i < context.Nodes.Count; i++)
@@ -312,6 +313,10 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
                         if (context.RazorViewReferencedTypes.Contains(existing.Id))
                         {
                             EnsureMeta()["referencedByRazorView"] = "true";
+                        }
+                        if (context.GeneratedCodeReferencedTypes.Contains(existing.Id))
+                        {
+                            EnsureMeta()["calledByGeneratedCode"] = "true";
                         }
                     }
                     else if (existing.Kind == NodeKind.Method &&
@@ -466,13 +471,20 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
                 if (!ctx.Options.IncludeGeneratedCode)
                 {
                     var skippedNs = reader.GetString(td.Namespace);
+                    var skippedName = reader.GetString(td.Name);
                     if (skippedNs.StartsWith("__Blazor.", StringComparison.Ordinal))
                     {
                         HoistBlazorTypeInferenceReferences(asm, th, td, skippedNs, ctx);
                     }
                     else if (skippedNs.StartsWith("AspNetCoreGeneratedDocument", StringComparison.Ordinal))
                     {
-                        HoistRazorViewReferences(asm, th, td, ctx);
+                        CollectReferencedTypesFromSkippedType(asm, th, td, ctx, ctx.RazorViewReferencedTypes);
+                    }
+                    else if (skippedName != "<Module>" &&
+                             !skippedName.StartsWith('<') &&
+                             !IsSystemPolyfillType(asm, td, skippedNs, skippedName, ctx.GeneratedPathCache, ctx.RootDir))
+                    {
+                        CollectReferencedTypesFromSkippedType(asm, th, td, ctx, ctx.GeneratedCodeReferencedTypes);
                     }
                 }
                 continue;
@@ -554,11 +566,12 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
         }
     }
 
-    private static void HoistRazorViewReferences(
+    private static void CollectReferencedTypesFromSkippedType(
         LoadedAssembly asm,
         TypeDefinitionHandle th,
         TypeDefinition td,
-        ExtractionContext ctx)
+        ExtractionContext ctx,
+        HashSet<string> targetSet)
     {
         var reader = asm.Reader;
         void RecordTypeRef(string? rawFormatted)
@@ -569,7 +582,7 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
                 var resolved = ResolveKnownOrCollidingTypeId(part, ctx);
                 if (ctx.KnownTypeIds.Contains(resolved))
                 {
-                    ctx.RazorViewReferencedTypes.Add(resolved);
+                    targetSet.Add(resolved);
                 }
             }
         }
@@ -580,6 +593,15 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
         }
 
         var provider = new SignatureTypeProvider();
+        foreach (var fh in td.GetFields())
+        {
+            try
+            {
+                RecordTypeRef(reader.GetFieldDefinition(fh).DecodeSignature(provider, null));
+            }
+            catch { }
+        }
+
         foreach (var mh in td.GetMethods())
         {
             var md = reader.GetMethodDefinition(mh);
@@ -598,25 +620,30 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
                 var ilRes = IlBodyAnalyzer.Analyze(body, reader, th);
                 foreach (var (token, _) in ilRes.References)
                 {
-                    string? targetType = token.Kind switch
-                    {
-                        HandleKind.TypeDefinition or HandleKind.TypeReference or HandleKind.TypeSpecification =>
-                            MetadataNameFormatter.FormatEntityHandleType(reader, token),
-                        HandleKind.MemberReference =>
-                            MetadataNameFormatter.FormatEntityHandleType(reader, reader.GetMemberReference((MemberReferenceHandle)token).Parent),
-                        HandleKind.MethodDefinition =>
-                            MetadataNameFormatter.FormatTypeDefinition(reader, reader.GetMethodDefinition((MethodDefinitionHandle)token).GetDeclaringType()),
-                        HandleKind.MethodSpecification =>
-                            TryGetMethodSpecOwnerType(reader, (MethodSpecificationHandle)token),
-                        HandleKind.FieldDefinition =>
-                            MetadataNameFormatter.FormatTypeDefinition(reader, reader.GetFieldDefinition((FieldDefinitionHandle)token).GetDeclaringType()),
-                        _ => null
-                    };
-                    RecordTypeRef(targetType);
+                    RecordIlTokenTypeReference(reader, token, RecordTypeRef);
                 }
             }
             catch { }
         }
+    }
+
+    private static void RecordIlTokenTypeReference(MetadataReader reader, EntityHandle token, Action<string?> recordTypeRef)
+    {
+        string? targetType = token.Kind switch
+        {
+            HandleKind.TypeDefinition or HandleKind.TypeReference or HandleKind.TypeSpecification =>
+                MetadataNameFormatter.FormatEntityHandleType(reader, token),
+            HandleKind.MemberReference =>
+                MetadataNameFormatter.FormatEntityHandleType(reader, reader.GetMemberReference((MemberReferenceHandle)token).Parent),
+            HandleKind.MethodDefinition =>
+                MetadataNameFormatter.FormatTypeDefinition(reader, reader.GetMethodDefinition((MethodDefinitionHandle)token).GetDeclaringType()),
+            HandleKind.MethodSpecification =>
+                TryGetMethodSpecOwnerType(reader, (MethodSpecificationHandle)token),
+            HandleKind.FieldDefinition =>
+                MetadataNameFormatter.FormatTypeDefinition(reader, reader.GetFieldDefinition((FieldDefinitionHandle)token).GetDeclaringType()),
+            _ => null
+        };
+        recordTypeRef(targetType);
     }
 
     private static string? TryGetMethodSpecOwnerType(MetadataReader reader, MethodSpecificationHandle msh)
@@ -1253,6 +1280,31 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
                     foreach (var (token, depKind) in ilResult.References)
                     {
                         ResolveAndRecordIlToken(reader, typeId, token, depKind, edgeLoc, ctx);
+                    }
+                }
+                else
+                {
+                    void RecordGenRef(string? rawFormatted)
+                    {
+                        if (string.IsNullOrWhiteSpace(rawFormatted)) return;
+                        foreach (var part in EnumerateFormattedTypeAndGenericArgs(DemangleFileLocalTypeId(rawFormatted, ctx.FileLocalRawToCanonical)))
+                        {
+                            var resolved = ResolveKnownOrCollidingTypeId(part, ctx);
+                            if (ctx.KnownTypeIds.Contains(resolved) && !string.Equals(resolved, typeId, StringComparison.Ordinal))
+                            {
+                                ctx.GeneratedCodeReferencedTypes.Add(resolved);
+                            }
+                        }
+                    }
+
+                    if (decodedSig.HasValue)
+                    {
+                        RecordGenRef(decodedSig.Value.ReturnType);
+                        foreach (var pt in decodedSig.Value.ParameterTypes) RecordGenRef(pt);
+                    }
+                    foreach (var (token, _) in ilResult.References)
+                    {
+                        RecordIlTokenTypeReference(reader, token, RecordGenRef);
                     }
                 }
             }
@@ -4102,43 +4154,13 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
 
         try
         {
-            var docs = LoadCsprojDocumentsWithImports(csprojPath);
+            var docs = LoadCsprojDocumentsWithImportsAndDirectoryBuildProps(csprojPath);
             var isTestProp = docs
                 .SelectMany(d => d.Doc.Descendants())
                 .FirstOrDefault(e => e.Name.LocalName == "IsTestProject")?.Value?.Trim();
-            if (isTestProp is not null)
+            if (isTestProp is not null && string.Equals(isTestProp, "true", StringComparison.OrdinalIgnoreCase))
             {
-                if (string.Equals(isTestProp, "true", StringComparison.OrdinalIgnoreCase))
-                {
-                    return true;
-                }
-            }
-            else
-            {
-                var dir = Path.GetDirectoryName(Path.GetFullPath(csprojPath));
-                while (!string.IsNullOrWhiteSpace(dir))
-                {
-                    var propsPath = Path.Combine(dir, "Directory.Build.props");
-                    if (File.Exists(propsPath))
-                    {
-                        try
-                        {
-                            var propsDoc = XDocument.Load(propsPath);
-                            var inherited = propsDoc.Descendants()
-                                .FirstOrDefault(e => e.Name.LocalName == "IsTestProject")?.Value?.Trim();
-                            if (inherited is not null)
-                            {
-                                if (string.Equals(inherited, "true", StringComparison.OrdinalIgnoreCase))
-                                {
-                                    return true;
-                                }
-                                break;
-                            }
-                        }
-                        catch { }
-                    }
-                    dir = Directory.GetParent(dir)?.FullName;
-                }
+                return true;
             }
 
             return docs
@@ -4154,6 +4176,34 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
                              pkg.Equals("Microsoft.NET.Test.Sdk", StringComparison.OrdinalIgnoreCase)));
         }
         catch { return false; }
+    }
+
+    private static List<(string FilePath, XDocument Doc)> LoadCsprojDocumentsWithImportsAndDirectoryBuildProps(string csprojPath)
+    {
+        var docs = LoadCsprojDocumentsWithImports(csprojPath);
+        var dir = Path.GetDirectoryName(Path.GetFullPath(csprojPath));
+        while (!string.IsNullOrWhiteSpace(dir))
+        {
+            var propsPath = Path.Combine(dir, "Directory.Build.props");
+            if (File.Exists(propsPath))
+            {
+                docs.AddRange(LoadCsprojDocumentsWithImports(propsPath));
+                try
+                {
+                    var content = File.ReadAllText(propsPath);
+                    if (!content.Contains("GetPathOfFileAbove", StringComparison.OrdinalIgnoreCase))
+                    {
+                        break;
+                    }
+                }
+                catch
+                {
+                    break;
+                }
+            }
+            dir = Directory.GetParent(dir)?.FullName;
+        }
+        return docs;
     }
 
     private static bool IsMatchingPortablePdb(PEReader peReader, MetadataReaderProvider pdbProvider)
@@ -4207,7 +4257,7 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
 
             try
             {
-                foreach (var (docPath, doc) in LoadCsprojDocumentsWithImports(current))
+                foreach (var (docPath, doc) in LoadCsprojDocumentsWithImportsAndDirectoryBuildProps(current))
                 {
                     var baseDir = Path.GetDirectoryName(docPath) ?? currentDir;
                     foreach (var pref in doc.Descendants().Where(e => e.Name.LocalName.Equals("ProjectReference", StringComparison.OrdinalIgnoreCase)))
@@ -4250,7 +4300,7 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
         var refs = new List<string>();
         try
         {
-            var docs = LoadCsprojDocumentsWithImports(csprojPath);
+            var docs = LoadCsprojDocumentsWithImportsAndDirectoryBuildProps(csprojPath);
             foreach (var (_, doc) in docs)
             {
                 foreach (var pref in doc.Descendants().Where(e => e.Name.LocalName.Equals("ProjectReference", StringComparison.OrdinalIgnoreCase)))
@@ -4648,6 +4698,7 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
         public HashSet<string> NamespacesSeen { get; } = new(StringComparer.Ordinal);
         public HashSet<string> AssemblyAttrReferencedTypes { get; } = new(StringComparer.Ordinal);
         public HashSet<string> RazorViewReferencedTypes { get; } = new(StringComparer.Ordinal);
+        public HashSet<string> GeneratedCodeReferencedTypes { get; } = new(StringComparer.Ordinal);
         public Dictionary<string, HashSet<string>> CalledFromMemberBodyByTarget { get; } = new(StringComparer.Ordinal);
     }
 

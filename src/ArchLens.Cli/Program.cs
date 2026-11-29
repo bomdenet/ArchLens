@@ -353,7 +353,9 @@ try
 
         if (File.Exists(outPath) && !options.ContainsKey("force"))
         {
-            Console.Error.WriteLine($"File already exists: '{outPath}'. Pass --force to overwrite.");
+            var errMsg = $"File already exists: '{outPath}'. Pass --force to overwrite.";
+            WriteJsonCliErrorIfRequested(jsonOutput, sarifOutput, "file_exists", errMsg, jsonOpts);
+            Console.Error.WriteLine(errMsg);
             return 2;
         }
         if (string.IsNullOrWhiteSpace(outputFile) && !options.ContainsKey("force"))
@@ -364,7 +366,9 @@ try
                 var altPath = Path.Combine(outDir, altName);
                 if (File.Exists(altPath))
                 {
-                    Console.Error.WriteLine($"Config file already exists: '{altPath}'. Pass --force to create '{outPath}' anyway or --output to choose a different path.");
+                    var errMsg = $"Config file already exists: '{altPath}'. Pass --force to create '{outPath}' anyway or --output to choose a different path.";
+                    WriteJsonCliErrorIfRequested(jsonOutput, sarifOutput, "file_exists", errMsg, jsonOpts);
+                    Console.Error.WriteLine(errMsg);
                     return 2;
                 }
             }
@@ -407,6 +411,7 @@ try
             {
                 var errMsg = $"Baseline path '{fullDiffBaseline}' is a directory. Pass a .archlens-baseline.json file path.";
                 WriteFailureSarifIfRequested(sarifOutput, command, outputFile, errMsg);
+                WriteJsonCliErrorIfRequested(jsonOutput, sarifOutput, "invalid_argument", errMsg, jsonOpts);
                 Console.Error.WriteLine(errMsg);
                 return 2;
             }
@@ -414,6 +419,7 @@ try
             {
                 var errMsg = $"Baseline file not found: '{fullDiffBaseline}'. Run 'archlens baseline <path>' first or check the '--baseline' path.";
                 WriteFailureSarifIfRequested(sarifOutput, command, outputFile, errMsg);
+                WriteJsonCliErrorIfRequested(jsonOutput, sarifOutput, "path_not_found", errMsg, jsonOpts);
                 Console.Error.WriteLine(errMsg);
                 return 2;
             }
@@ -426,6 +432,7 @@ try
             {
                 var errMsg = $"No baseline file found (expected '{BaselineStore.DefaultFileName}'). Run 'archlens baseline <path>' first or pass '--baseline <file>'.";
                 WriteFailureSarifIfRequested(sarifOutput, command, outputFile, errMsg);
+                WriteJsonCliErrorIfRequested(jsonOutput, sarifOutput, "path_not_found", errMsg, jsonOpts);
                 Console.Error.WriteLine(errMsg);
                 return 2;
             }
@@ -441,12 +448,16 @@ try
         var fullReportBaseline = Path.GetFullPath(explicitReportBaseline.Trim());
         if (Directory.Exists(fullReportBaseline))
         {
-            Console.Error.WriteLine($"Baseline path '{fullReportBaseline}' is a directory. Pass a .archlens-baseline.json file path.");
+            var errMsg = $"Baseline path '{fullReportBaseline}' is a directory. Pass a .archlens-baseline.json file path.";
+            WriteJsonCliErrorIfRequested(jsonOutput, sarifOutput, "invalid_argument", errMsg, jsonOpts);
+            Console.Error.WriteLine(errMsg);
             return 2;
         }
         if (!File.Exists(fullReportBaseline))
         {
-            Console.Error.WriteLine($"Baseline file not found: '{fullReportBaseline}'. Run 'archlens baseline <path>' first or omit --baseline.");
+            var errMsg = $"Baseline file not found: '{fullReportBaseline}'. Run 'archlens baseline <path>' first or omit --baseline.";
+            WriteJsonCliErrorIfRequested(jsonOutput, sarifOutput, "path_not_found", errMsg, jsonOpts);
+            Console.Error.WriteLine(errMsg);
             return 2;
         }
     }
@@ -457,6 +468,7 @@ try
     {
         var errMsg = $"Plugins directory not found: '{Path.GetFullPath(explicitPluginsOpt)}'.";
         WriteFailureSarifIfRequested(sarifOutput, command, outputFile, errMsg);
+        WriteJsonCliErrorIfRequested(jsonOutput, sarifOutput, "path_not_found", errMsg, jsonOpts);
         Console.Error.WriteLine(errMsg);
         return 2;
     }
@@ -472,19 +484,24 @@ try
     {
         if (command == "di")
         {
-            Console.Error.WriteLine("Error: 'di' analysis requires Roslyn source extraction (--backend roslyn on a .slnx/.sln/.csproj/source directory); IL backend does not extract IServiceCollection registrations.");
+            var errMsg = "'di' analysis requires Roslyn source extraction (--backend roslyn on a .slnx/.sln/.csproj/source directory); IL backend does not extract IServiceCollection registrations.";
+            WriteJsonCliErrorIfRequested(jsonOutput, sarifOutput, "unsupported", errMsg, jsonOpts);
+            Console.Error.WriteLine($"Error: {errMsg}");
             return 2;
         }
         if (command == "analyzers")
         {
             var errMsg = "'analyzers' requires Roslyn source extraction (--backend roslyn on a .slnx/.sln/.csproj/source directory); IL backend does not run Roslyn DiagnosticAnalyzers.";
             WriteFailureSarifIfRequested(sarifOutput, command, outputFile, errMsg);
+            WriteJsonCliErrorIfRequested(jsonOutput, sarifOutput, "unsupported", errMsg, jsonOpts);
             Console.Error.WriteLine($"Error: {errMsg}");
             return 2;
         }
         if (command == "report")
         {
-            Console.Error.WriteLine("Error: 'report' requires Roslyn source extraction (--backend roslyn on a .slnx/.sln/.csproj/source directory); IL backend does not extract DI registrations or full source metrics for HTML reports.");
+            var errMsg = "'report' requires Roslyn source extraction (--backend roslyn on a .slnx/.sln/.csproj/source directory); IL backend does not extract DI registrations or full source metrics for HTML reports.";
+            WriteJsonCliErrorIfRequested(jsonOutput, sarifOutput, "unsupported", errMsg, jsonOpts);
+            Console.Error.WriteLine($"Error: {errMsg}");
             return 2;
         }
     }
@@ -510,6 +527,7 @@ try
             {
                 var errMsg = "'--preset' value cannot be empty. Supported presets: clean-architecture, vertical-slice, modular-monolith, ddd.";
                 WriteFailureSarifIfRequested(sarifOutput, command, outputFile, errMsg);
+                WriteJsonCliErrorIfRequested(jsonOutput, sarifOutput, "invalid_argument", errMsg, jsonOpts);
                 Console.Error.WriteLine($"Error: {errMsg}");
                 return 2;
             }
@@ -534,6 +552,7 @@ try
             {
                 var errMsg = "'--rules' path cannot be empty. Pass an existing .archlens.yaml/.yml file or omit '--rules' to auto-discover.";
                 WriteFailureSarifIfRequested(sarifOutput, command, outputFile, errMsg);
+                WriteJsonCliErrorIfRequested(jsonOutput, sarifOutput, "invalid_argument", errMsg, jsonOpts);
                 Console.Error.WriteLine($"Error: {errMsg}");
                 return 2;
             }
@@ -542,6 +561,7 @@ try
             {
                 var errMsg = $"Rules file not found: '{fullRules}'.";
                 WriteFailureSarifIfRequested(sarifOutput, command, outputFile, errMsg);
+                WriteJsonCliErrorIfRequested(jsonOutput, sarifOutput, "path_not_found", errMsg, jsonOpts);
                 Console.Error.WriteLine(errMsg);
                 Console.Error.WriteLine("Hint: Pass an existing .archlens.yaml/.yml file to --rules, or omit --rules to auto-discover.");
                 return 2;
@@ -550,6 +570,7 @@ try
             {
                 var errMsg = $"Unsupported rules file format '{fullRules}'. Expected a .yaml or .yml file.";
                 WriteFailureSarifIfRequested(sarifOutput, command, outputFile, errMsg);
+                WriteJsonCliErrorIfRequested(jsonOutput, sarifOutput, "invalid_data", errMsg, jsonOpts);
                 Console.Error.WriteLine($"Error: {errMsg}");
                 return 2;
             }
@@ -567,6 +588,7 @@ try
                 {
                     var errMsg = $"Rules file '{fullRules}' defines 0 rules and no preset. Add at least one rule or 'preset:' entry, or omit --rules to use built-in defaults.";
                     WriteFailureSarifIfRequested(sarifOutput, command, outputFile, errMsg);
+                    WriteJsonCliErrorIfRequested(jsonOutput, sarifOutput, "invalid_data", errMsg, jsonOpts);
                     Console.Error.WriteLine($"Error: {errMsg}");
                     return 2;
                 }
@@ -661,12 +683,16 @@ try
             var fullRules = Path.GetFullPath(explicitBaselineRules.Trim());
             if (!File.Exists(fullRules))
             {
-                Console.Error.WriteLine($"Error: Rules file not found: '{fullRules}'.");
+                var errMsg = $"Rules file not found: '{fullRules}'.";
+                WriteJsonCliErrorIfRequested(jsonOutput, sarifOutput, "path_not_found", errMsg, jsonOpts);
+                Console.Error.WriteLine($"Error: {errMsg}");
                 return 2;
             }
             if (!yamlProvider.CanLoad(fullRules))
             {
-                Console.Error.WriteLine($"Error: Unsupported rules file format '{fullRules}'. Expected a .yaml or .yml file.");
+                var errMsg = $"Unsupported rules file format '{fullRules}'. Expected a .yaml or .yml file.";
+                WriteJsonCliErrorIfRequested(jsonOutput, sarifOutput, "invalid_data", errMsg, jsonOpts);
+                Console.Error.WriteLine($"Error: {errMsg}");
                 return 2;
             }
             var baselineRules = yamlProvider.LoadRules(fullRules, baselineRootNsOpt, baselinePresetTokens,
@@ -1370,19 +1396,25 @@ try
             {
                 if (string.IsNullOrWhiteSpace(explicitDcRules))
                 {
-                    Console.Error.WriteLine("Error: '--rules' path cannot be empty. Pass an existing .archlens.yaml/.yml file or omit '--rules' to auto-discover.");
+                    var errMsg = "'--rules' path cannot be empty. Pass an existing .archlens.yaml/.yml file or omit '--rules' to auto-discover.";
+                    WriteJsonCliErrorIfRequested(jsonOutput, sarifOutput, "invalid_argument", errMsg, jsonOpts);
+                    Console.Error.WriteLine($"Error: {errMsg}");
                     return 2;
                 }
                 var fullDcRules = Path.GetFullPath(explicitDcRules);
                 if (!File.Exists(fullDcRules))
                 {
-                    Console.Error.WriteLine($"Error: Rules file not found: '{fullDcRules}'.");
+                    var errMsg = $"Rules file not found: '{fullDcRules}'.";
+                    WriteJsonCliErrorIfRequested(jsonOutput, sarifOutput, "path_not_found", errMsg, jsonOpts);
+                    Console.Error.WriteLine($"Error: {errMsg}");
                     Console.Error.WriteLine("Hint: Pass an existing .archlens.yaml/.yml file to --rules, or omit --rules to auto-discover.");
                     return 2;
                 }
                 if (!yamlProvider.CanLoad(fullDcRules))
                 {
-                    Console.Error.WriteLine($"Error: Unsupported rules file format '{fullDcRules}'. Expected a .yaml or .yml file.");
+                    var errMsg = $"Unsupported rules file format '{fullDcRules}'. Expected a .yaml or .yml file.";
+                    WriteJsonCliErrorIfRequested(jsonOutput, sarifOutput, "invalid_data", errMsg, jsonOpts);
+                    Console.Error.WriteLine($"Error: {errMsg}");
                     return 2;
                 }
                 discoveredConfig = fullDcRules;
@@ -2129,7 +2161,7 @@ try
                 var msg = $"Ambiguous symbol '{positional[1]}' matched {ambiguous.Count} symbols. Pass a fully-qualified name{(hasDupFullName ? " (with ProjectName:: prefix)" : "")}.";
                 if (jsonOutput)
                 {
-                    WriteOutput(JsonSerializer.Serialize(new { error = "ambiguous_symbol", message = msg, candidates = candidateNames }, jsonOpts), outputFile);
+                    Console.Out.WriteLine(JsonSerializer.Serialize(new { error = "ambiguous_symbol", message = msg, candidates = candidateNames }, jsonOpts));
                 }
                 else
                 {
@@ -2150,7 +2182,7 @@ try
                 var msg = $"Symbol '{positional[1]}' not found.";
                 if (jsonOutput)
                 {
-                    WriteOutput(JsonSerializer.Serialize(new { error = "symbol_not_found", message = msg }, jsonOpts), outputFile);
+                    Console.Out.WriteLine(JsonSerializer.Serialize(new { error = "symbol_not_found", message = msg }, jsonOpts));
                 }
                 else
                 {
@@ -2237,7 +2269,7 @@ try
                 var msg = $"Ambiguous symbol '{positional[1]}' matched {ambiguous.Count} symbols. Pass a fully-qualified name{(hasDupFullName ? " (with ProjectName:: prefix)" : "")}.";
                 if (jsonOutput)
                 {
-                    WriteOutput(JsonSerializer.Serialize(new { error = "ambiguous_symbol", message = msg, candidates = candidateNames }, jsonOpts), outputFile);
+                    Console.Out.WriteLine(JsonSerializer.Serialize(new { error = "ambiguous_symbol", message = msg, candidates = candidateNames }, jsonOpts));
                 }
                 else
                 {
@@ -2258,7 +2290,7 @@ try
                 var msg = $"Symbol '{positional[1]}' not found.";
                 if (jsonOutput)
                 {
-                    WriteOutput(JsonSerializer.Serialize(new { error = "symbol_not_found", message = msg }, jsonOpts), outputFile);
+                    Console.Out.WriteLine(JsonSerializer.Serialize(new { error = "symbol_not_found", message = msg }, jsonOpts));
                 }
                 else
                 {
@@ -3259,6 +3291,14 @@ static List<string> CollectWorkspaceSelectionWarnings(CodeGraph graph) =>
         .Select(d => d.Message)
         .Distinct(StringComparer.Ordinal)
         .ToList();
+
+static void WriteJsonCliErrorIfRequested(bool jsonOutput, bool sarifOutput, string errorCode, string message, JsonSerializerOptions jsonOpts)
+{
+    if (jsonOutput && !sarifOutput)
+    {
+        Console.Out.WriteLine(JsonSerializer.Serialize(new { error = errorCode, message }, jsonOpts));
+    }
+}
 
 static void WriteFailureSarifIfRequested(bool sarifOutput, string? command, string? outputFile, string message)
 {

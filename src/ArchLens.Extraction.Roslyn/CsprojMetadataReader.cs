@@ -24,6 +24,14 @@ internal static class CsprojMetadataReader
                 return new CsprojMetadata(null, [], [], [], null, false, null);
             }
 
+            // Include effective ancestor Directory.Build.props (MSBuild auto-imports nearest Directory.Build.props,
+            // continuing upward only when GetPathOfFileAbove is present) so inherited PackageReference / ProjectReference / IsTestProject apply.
+            var allDocs = new List<XDocument>(docs);
+            foreach (var buildPropsPath in FindEffectiveAncestorDirectoryBuildProps(csprojPath))
+            {
+                allDocs.AddRange(LoadProjectDocumentsWithImports(buildPropsPath, selectedTargetFramework));
+            }
+
             var tfms = new List<string>();
             foreach (var doc in docs)
             {
@@ -51,7 +59,7 @@ internal static class CsprojMetadataReader
                 }
             }
 
-            var packages = docs
+            var packages = allDocs
                 .SelectMany(d => d.Descendants())
                 .Where(e => e.Name.LocalName == "PackageReference" &&
                             MatchesTargetFrameworkConditions(e, selectedTargetFramework))
@@ -62,7 +70,7 @@ internal static class CsprojMetadataReader
                 .OrderBy(x => x, StringComparer.OrdinalIgnoreCase)
                 .ToList();
 
-            var projRefs = docs
+            var projRefs = allDocs
                 .SelectMany(d => d.Descendants())
                 .Where(e => e.Name.LocalName == "ProjectReference" &&
                             !IsAnalyzerOnlyProjectReference(e) &&
@@ -85,33 +93,12 @@ internal static class CsprojMetadataReader
                 .Select(e => e.Value?.Trim())
                 .FirstOrDefault(v => !string.IsNullOrWhiteSpace(v) && !v.Contains("$(", StringComparison.Ordinal));
 
-            var isTestProp = docs
+            var isTestProp = allDocs
                 .SelectMany(d => d.Descendants())
                 .Where(e => e.Name.LocalName == "IsTestProject" && MatchesTargetFrameworkConditions(e, selectedTargetFramework))
                 .Select(e => e.Value?.Trim())
                 .FirstOrDefault(v => !string.IsNullOrWhiteSpace(v));
             var isTestProject = string.Equals(isTestProp, "true", StringComparison.OrdinalIgnoreCase);
-            if (isTestProp is null)
-            {
-                foreach (var propsPath in FindAncestorDirectoryBuildProps(csprojPath))
-                {
-                    try
-                    {
-                        var propsDoc = XDocument.Load(propsPath);
-                        var inherited = propsDoc.Descendants()
-                            .FirstOrDefault(e => e.Name.LocalName == "IsTestProject")?.Value?.Trim();
-                        if (inherited is not null)
-                        {
-                            isTestProject = string.Equals(inherited, "true", StringComparison.OrdinalIgnoreCase);
-                            break;
-                        }
-                    }
-                    catch
-                    {
-                        // Ignore unreadable props file
-                    }
-                }
-            }
 
             return new CsprojMetadata(tfms.FirstOrDefault(), tfms, packages, projRefs, rootNs, isTestProject, assemblyName);
         }
@@ -119,6 +106,82 @@ internal static class CsprojMetadataReader
         {
             return new CsprojMetadata(null, [], [], [], null, false, null);
         }
+    }
+
+    public static IReadOnlyList<string> ReadImportedProjectFiles(string csprojPath)
+    {
+        var imported = new List<string>();
+        var comparer = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
+            ? StringComparer.OrdinalIgnoreCase
+            : StringComparer.Ordinal;
+        var visited = new HashSet<string>(comparer);
+
+        void Visit(string filePath, bool recordSelf, int depth)
+        {
+            if (depth > 16) return;
+            var fullPath = Path.GetFullPath(filePath);
+            if (!visited.Add(fullPath) || !File.Exists(fullPath)) return;
+            if (recordSelf)
+            {
+                imported.Add(fullPath);
+            }
+
+            XDocument doc;
+            try
+            {
+                doc = XDocument.Load(fullPath);
+            }
+            catch
+            {
+                return;
+            }
+
+            var dir = Path.GetDirectoryName(fullPath);
+            if (string.IsNullOrWhiteSpace(dir)) return;
+
+            foreach (var importEl in doc.Descendants().Where(e => e.Name.LocalName == "Import"))
+            {
+                var rawProj = importEl.Attribute("Project")?.Value?.Trim();
+                if (string.IsNullOrWhiteSpace(rawProj)) continue;
+
+                var expanded = rawProj.Replace("$(MSBuildThisFileDirectory)", dir + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+                if (expanded.Contains("$(", StringComparison.Ordinal)) continue;
+
+                var normalized = expanded.Replace('\\', Path.DirectorySeparatorChar).Replace('/', Path.DirectorySeparatorChar);
+                var resolved = Path.IsPathRooted(normalized) ? normalized : Path.Combine(dir, normalized);
+                Visit(resolved, recordSelf: true, depth + 1);
+            }
+        }
+
+        Visit(csprojPath, recordSelf: false, 0);
+        foreach (var buildPropsPath in FindEffectiveAncestorDirectoryBuildProps(csprojPath))
+        {
+            Visit(buildPropsPath, recordSelf: false, 0);
+        }
+        return imported;
+    }
+
+    private static List<string> FindEffectiveAncestorDirectoryBuildProps(string csprojPath)
+    {
+        var results = new List<string>();
+        var allAncestors = FindAncestorDirectoryBuildProps(csprojPath);
+        foreach (var propsPath in allAncestors)
+        {
+            results.Add(propsPath);
+            try
+            {
+                var content = File.ReadAllText(propsPath);
+                if (!content.Contains("GetPathOfFileAbove", StringComparison.OrdinalIgnoreCase))
+                {
+                    break;
+                }
+            }
+            catch
+            {
+                break;
+            }
+        }
+        return results;
     }
 
     private static List<XDocument> LoadProjectDocumentsWithImports(string entryPath, string? selectedTargetFramework)

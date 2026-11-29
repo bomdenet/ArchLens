@@ -62,6 +62,38 @@ public sealed class FeedbackTests
     }
 
     [Fact]
+    public void PrepareMultiline_PreservesTabsAndRedactsAdvancedSecretPatterns()
+    {
+        var input = string.Join("\n", [
+            "prefix\tghp_1234567890abcdef123456",
+            "header\tBearer eyJhbGciOiJIUzI1NiJ9.payload.sig",
+            "env\tsk-proj-1234567890abcdef1234",
+            "aws\tAKIAIOSFODNN7EXAMPLE",
+            "PROXY_AUTHORIZATION=Basic dXNlcjpzZWNyZXRwYXNz",
+            "x_api_token: Basic dXNlcjpzZWNyZXRwYXNz",
+            "Authorization: AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/2026, Signature=deadbeefcafebabe1234567890",
+            "Test yaml_secret_names: api_key: 'my_yaml_secret'",
+            "escaped_json_quotes_secret: {\"password\": \"my\\\"hiddenval\\\"secret\"}",
+            "log=\"{\\\"token\\\": \\\"nested_secret_999\\\"}\"",
+            "https://alice:p@ssword123@github.com/org/repo.git"
+        ]);
+
+        var cleaned = FeedbackSanitizer.PrepareMultiline(input, FeedbackSanitizer.MaxDetailsLength);
+
+        Assert.DoesNotContain("ghp_1234567890abcdef123456", cleaned, StringComparison.Ordinal);
+        Assert.DoesNotContain("eyJhbGciOiJIUzI1NiJ9", cleaned, StringComparison.Ordinal);
+        Assert.DoesNotContain("sk-proj-1234567890abcdef1234", cleaned, StringComparison.Ordinal);
+        Assert.DoesNotContain("AKIAIOSFODNN7EXAMPLE", cleaned, StringComparison.Ordinal);
+        Assert.DoesNotContain("dXNlcjpzZWNyZXRwYXNz", cleaned, StringComparison.Ordinal);
+        Assert.DoesNotContain("deadbeefcafebabe1234567890", cleaned, StringComparison.Ordinal);
+        Assert.DoesNotContain("my_yaml_secret", cleaned, StringComparison.Ordinal);
+        Assert.DoesNotContain("hiddenval", cleaned, StringComparison.Ordinal);
+        Assert.DoesNotContain("nested_secret_999", cleaned, StringComparison.Ordinal);
+        Assert.DoesNotContain("ssword123", cleaned, StringComparison.Ordinal);
+        Assert.Contains("https://<redacted>@github.com/org/repo.git", cleaned, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void Fingerprint_IsStableAcrossCaseAndWhitespace()
     {
         var first = FeedbackReport.ComputeFingerprint("bug", "hotspots", "Wrong  LOC\ncount reported");

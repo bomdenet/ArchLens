@@ -77,7 +77,8 @@ public static partial class FeedbackSanitizer
 
         var normalized = value
             .Replace("\r\n", "\n", StringComparison.Ordinal)
-            .Replace('\r', '\n');
+            .Replace('\r', '\n')
+            .Replace('\t', ' ');
         normalized = ControlCharsExceptNewline().Replace(normalized, string.Empty);
         normalized = StripHtmlCommentDelimiters(normalized);
         normalized = Redact(normalized);
@@ -108,7 +109,7 @@ public static partial class FeedbackSanitizer
     [GeneratedRegex(@"[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]")]
     private static partial Regex ControlChars();
 
-    [GeneratedRegex(@"[\u0000-\u0009\u000B\u000C\u000E-\u001F\u007F\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]")]
+    [GeneratedRegex(@"[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]")]
     private static partial Regex ControlCharsExceptNewline();
 
     [GeneratedRegex(@"\b(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{16,}\b")]
@@ -123,16 +124,16 @@ public static partial class FeedbackSanitizer
     [GeneratedRegex(@"\bAKIA[0-9A-Z]{16}\b")]
     private static partial Regex AwsAccessKey();
 
-    [GeneratedRegex(@"([A-Za-z][A-Za-z0-9+.\-]*://)[^/\s@]+@")]
+    [GeneratedRegex(@"([A-Za-z][A-Za-z0-9+.\-]*://)[^/\s]+@")]
     private static partial Regex UrlCredentials();
 
-    [GeneratedRegex(@"(?i)""?'?\b(authorization)\b""?'?\s*[:=]\s*(?:""(?:\\.|[^""\\\r\n])*""|'(?:\\.|[^'\\\r\n])*'|(?:bearer|basic|token|apikey|digest|negotiate|ntlm)\s+[^\s,}\]]+|[^\s,}\]]+)")]
+    [GeneratedRegex(@"(?i)(?:\\?""|')?([A-Za-z0-9_-]*authorization[A-Za-z0-9_-]*)(?:\\?""|')?\s*[:=]\s*(?:\\?""(?:\\.|[^""\\\r\n])*""|'(?:\\.|[^'\\\r\n])*'|aws4-hmac-sha256(?:\s+[A-Za-z0-9_-]+=[^\s,}\]]+,?)+|(?:bearer|basic|token|apikey|digest|negotiate|ntlm)\s+[^\s,}\]]+|(?![A-Za-z0-9_-]+\s*[:=])[^\s,{[\]}]+)")]
     private static partial Regex AuthorizationHeader();
 
     [GeneratedRegex(@"(?i)\bbearer\s+[A-Za-z0-9._\-+/=]{10,}")]
     private static partial Regex BearerToken();
 
-    [GeneratedRegex(@"(?i)""?'?([A-Za-z0-9_-]*(?:token|password|passwd|secret|api[-_ ]?key|authorization)[A-Za-z0-9_-]*)""?'?\s*[:=]\s*(?:""(?:\\.|[^""\\\r\n])*""|'(?:\\.|[^'\\\r\n])*'|[^\s,}\]]+)")]
+    [GeneratedRegex(@"(?i)(?:\\?""|')?([A-Za-z0-9_-]*(?:token|password|passwd|secret|api[-_ ]?key|authorization|signature)[A-Za-z0-9_-]*)(?:\\?""|')?\s*[:=]\s*(?:\\?""(?:\\.|[^""\\\r\n])*""|'(?:\\.|[^'\\\r\n])*'|(?:bearer|basic|token|apikey|digest)\s+[^\s,}\]]+|(?![A-Za-z0-9_-]+\s*[:=])[^\s,{[\]}]+)")]
     private static partial Regex SecretAssignment();
 
     [GeneratedRegex(@"[A-Za-z]:\\Users\\[^\\\s""']+")]

@@ -214,7 +214,7 @@ public sealed class ArchLensTools(
             string? explicitRulesFullPath = null;
             if (!string.IsNullOrWhiteSpace(rulesPath))
             {
-                explicitRulesFullPath = Path.GetFullPath(rulesPath);
+                explicitRulesFullPath = ResolveWorkspaceRulesPath(rulesPath, path);
                 if (!File.Exists(explicitRulesFullPath))
                 {
                     throw new InvalidDataException($"Rules file not found: '{explicitRulesFullPath}'.");
@@ -728,9 +728,9 @@ public sealed class ArchLensTools(
 
             if (saveBaseline)
             {
-                var savePath = !string.IsNullOrWhiteSpace(baselineFile)
-                    ? ResolveWorkspaceBaselineSavePath(baselineFile, current.Graph.RootPath)
-                    : Path.Combine(current.Graph.RootPath, BaselineStore.DefaultFileName);
+                var savePath = ResolveWorkspaceBaselineSavePath(
+                    !string.IsNullOrWhiteSpace(baselineFile) ? baselineFile : BaselineStore.DefaultFileName,
+                    current.Graph.RootPath);
                 BaselineStore.Save(savePath, current);
                 sessions.SetBaseline(path, current, opts);
                 return McpResponseFormatter.Ok(new
@@ -877,6 +877,23 @@ public sealed class ArchLensTools(
             : Path.GetDirectoryName(full) ?? Directory.GetCurrentDirectory();
     }
 
+    private static string ResolveWorkspaceRulesPath(string rulesPath, string targetPath)
+    {
+        if (Path.IsPathRooted(rulesPath))
+        {
+            return Path.GetFullPath(rulesPath);
+        }
+
+        var workspaceCandidate = Path.GetFullPath(Path.Combine(ResolveTargetWorkspaceRoot(targetPath), rulesPath));
+        if (File.Exists(workspaceCandidate))
+        {
+            return workspaceCandidate;
+        }
+
+        var cwdCandidate = Path.GetFullPath(rulesPath);
+        return File.Exists(cwdCandidate) ? cwdCandidate : workspaceCandidate;
+    }
+
     private static string ResolveWorkspaceBaselineSavePath(string baselineFile, string workspaceRoot)
     {
         var fullSavePath = Path.IsPathRooted(baselineFile)
@@ -888,10 +905,15 @@ public sealed class ArchLensTools(
             throw new ArgumentException($"Parameter 'baselineFile' must end with '.json' when saving a baseline (received '{baselineFile}').");
         }
 
+        var canonicalSavePath = ResolveCanonicalPath(fullSavePath);
+        if (!canonicalSavePath.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new ArgumentException($"Parameter 'baselineFile' must resolve to a '.json' file when saving a baseline (resolved '{canonicalSavePath}').");
+        }
+
         if (!string.IsNullOrWhiteSpace(workspaceRoot))
         {
             var canonicalRoot = ResolveCanonicalPath(workspaceRoot);
-            var canonicalSavePath = ResolveCanonicalPath(fullSavePath);
             var rootWithSep = canonicalRoot.EndsWith(Path.DirectorySeparatorChar)
                 ? canonicalRoot
                 : canonicalRoot + Path.DirectorySeparatorChar;
@@ -902,10 +924,9 @@ public sealed class ArchLensTools(
             {
                 throw new ArgumentException($"Parameter 'baselineFile' must resolve inside the target workspace '{canonicalRoot}' when saving a baseline via MCP.");
             }
-            return canonicalSavePath;
         }
 
-        return fullSavePath;
+        return canonicalSavePath;
     }
 
     private static string ResolveCanonicalPath(string path, int depth = 0)
@@ -1083,7 +1104,7 @@ public sealed class ArchLensTools(
         IReadOnlyList<string>? effectivePresetsForFingerprint = presetTokensList;
         if (!string.IsNullOrWhiteSpace(explicitRulesPath))
         {
-            var fullExplicit = Path.GetFullPath(explicitRulesPath);
+            var fullExplicit = ResolveWorkspaceRulesPath(explicitRulesPath, targetPath);
             if (!File.Exists(fullExplicit))
             {
                 throw new InvalidDataException($"Rules file not found: '{fullExplicit}'. Verify rulesPath points to an existing .archlens.yaml/.yml file, or omit rulesPath to auto-discover or use a preset.");
