@@ -6724,7 +6724,7 @@ public sealed class EvaluationFixesTests
                 Assert.True(fileEscape.IsError);
                 Assert.False(File.Exists(Path.Combine(outsideDir, "dangling-target.json")));
             }
-            catch (UnauthorizedAccessException)
+            catch (Exception ex) when (ex is UnauthorizedAccessException || (ex is IOException && ex.HResult == unchecked((int)0x80070522)))
             {
                 // Skip symlink creation assertions on environments without symlink privileges
             }
@@ -7091,7 +7091,7 @@ public sealed class EvaluationFixesTests
                 Assert.True(extBypass.IsError);
                 Assert.False(File.Exists(injectedCs));
             }
-            catch (UnauthorizedAccessException)
+            catch (Exception ex) when (ex is UnauthorizedAccessException || (ex is IOException && ex.HResult == unchecked((int)0x80070522)))
             {
                 // Skip symlink assertions on environments without symlink privileges
             }

@@ -257,11 +257,15 @@ public sealed class ArchitectureAnalyzerService
             "ctor" or "constructor_params" or
             "complexity" or "cyclomatic" or "cyclomatic_complexity" or "total_complexity" or "total_cyclomatic";
 
-        if (!isBuiltIn && !metricsMap.Values.Any(m => HasValidCustomMetric(m, sortBy!)))
+        var registeredCustomMetrics = _metricsEngine.GetRegisteredCustomMetricNames(extraMetricCalculators);
+        if (!isBuiltIn &&
+            !registeredCustomMetrics.Contains(sortBy!) &&
+            !metricsMap.Values.Any(m => HasValidCustomMetric(m, sortBy!)))
         {
             var customNames = metricsMap.Values
                 .Where(m => m.CustomMetrics is { Count: > 0 })
                 .SelectMany(m => m.CustomMetrics!.Keys)
+                .Concat(registeredCustomMetrics)
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .OrderBy(k => k, StringComparer.OrdinalIgnoreCase)
                 .ToList();
@@ -342,7 +346,7 @@ public sealed class ArchitectureAnalyzerService
                 {
                     NoDeadCodeRule deadCodeRule => deadCodeRule.Evaluate(graph, typeMetrics, mergedDetectors, acknowledgedDeadCode),
                     NoCyclesRule noCyclesRule => noCyclesRule.EvaluateWithSuppressed(graph, typeMetrics, suppressedCycles, seenSuppressed),
-                    MaxMetricRule metric => metric.Evaluate(graph, typeMetrics, acknowledgedViolations, extraMetricCalculators),
+                    MaxMetricRule metric => metric.Evaluate(graph, typeMetrics, acknowledgedViolations, extraMetricCalculators, _metricsEngine),
                     GodClassRule godClass => godClass.Evaluate(graph, typeMetrics, acknowledgedViolations),
                     _ => rule.Evaluate(graph, typeMetrics)
                 };
@@ -533,14 +537,15 @@ public sealed class ArchitectureAnalyzerService
                 .ToList()
             : null;
 
+        var clampedMax = Math.Max(1, maxViolations);
         return new RuleCheckReport(
             RulesEvaluated: evaluatedRules.Count,
             TotalViolations: ordered.Count,
             ErrorCount: ordered.Count(v => v.Severity == RuleSeverity.Error),
             WarningCount: ordered.Count(v => v.Severity == RuleSeverity.Warning),
             InfoCount: ordered.Count(v => v.Severity == RuleSeverity.Info),
-            Truncated: ordered.Count > maxViolations,
-            Violations: ordered.Take(Math.Max(1, maxViolations)).ToList(),
+            Truncated: ordered.Count > clampedMax,
+            Violations: ordered.Take(clampedMax).ToList(),
             SkippedDegradedProjects: skippedDegradedProjects,
             SuppressedCycles: suppressedCycles.Count > 0 ? suppressedCycles : null,
             EvaluatedRules: evaluatedRules,
@@ -1041,6 +1046,11 @@ public sealed class ArchitectureAnalyzerService
                 return $"{v.RuleId}|{cycleKey}";
             }
 
+            if (v.Details is not null && v.Details.TryGetValue("dependencyTypeId", out var depTypeId) && !string.IsNullOrEmpty(depTypeId))
+            {
+                return $"{v.RuleId}|{v.NodeId}|{depTypeId}|{v.TargetNodeId}";
+            }
+
             if (!string.IsNullOrEmpty(v.NodeId) && !string.IsNullOrEmpty(v.TargetNodeId))
             {
                 return $"{v.RuleId}|{v.NodeId}|{v.TargetNodeId}";
@@ -1048,18 +1058,22 @@ public sealed class ArchitectureAnalyzerService
 
             if (!string.IsNullOrEmpty(v.NodeId) &&
                 (v.Message.StartsWith("Metric '", StringComparison.Ordinal) ||
-                 v.Message.StartsWith("God class candidate '", StringComparison.Ordinal)))
+                 v.Message.StartsWith("God class candidate '", StringComparison.Ordinal) ||
+                 v.Message.StartsWith("Potentially dead ", StringComparison.Ordinal)))
             {
                 return $"{v.RuleId}|{v.NodeId}";
             }
 
             return $"{v.RuleId}|{v.NodeId}|{v.TargetNodeId}|{v.Message}";
         }
+        static bool IsConfigErrorViolation(RuleViolation v) =>
+            v.Details is not null && v.Details.TryGetValue("configError", out var ce) && ce == "true";
+
         var baseVKeys = baseViolations.Select(ViolationKey).ToHashSet(StringComparer.Ordinal);
         var currVKeys = currViolations.Select(ViolationKey).ToHashSet(StringComparer.Ordinal);
 
         var newViolations = currViolations.Where(v => !baseVKeys.Contains(ViolationKey(v))).ToList();
-        var resolvedViolations = baseViolations.Where(v => !currVKeys.Contains(ViolationKey(v))).ToList();
+        var resolvedViolations = baseViolations.Where(v => !IsConfigErrorViolation(v) && !currVKeys.Contains(ViolationKey(v))).ToList();
 
         var diffNotes = new List<string>();
         bool? baselineRulesDiffer = null;
@@ -1118,7 +1132,7 @@ public sealed class ArchitectureAnalyzerService
             Note: diffNotes.Count > 0 ? string.Join(" ", diffNotes) : null,
             BaselineViolationCount: baseViolations.Count,
             CurrentViolationCount: currViolations.Count,
-            ConfigurationError: incompatibleMethodBaseline || (currReport?.ConfigurationError ?? false),
+            ConfigurationError: incompatibleMethodBaseline || (baseReport?.ConfigurationError ?? false) || (currReport?.ConfigurationError ?? false),
             BaselineRulesDiffer: baselineRulesDiffer);
     }
 
@@ -1185,6 +1199,13 @@ public sealed class ArchitectureAnalyzerService
                                           MethodHeader(m.FullName).EndsWith("." + query, StringComparison.OrdinalIgnoreCase)).ToList();
         if (bySuffix.Count == 1) return (bySuffix[0], []);
         if (bySuffix.Count > 1) return (null, bySuffix.OrderBy(m => m.FullName, StringComparer.Ordinal).ToList());
+
+        // Match generic type/method names when caller omits type parameters (e.g. "Imp.Box.Unwrap" -> "Imp.Box<T>.Unwrap()")
+        var byStrippedHeader = methods.Where(m =>
+            StripGenericParameters(MethodHeader(m.FullName)).Equals(query, StringComparison.OrdinalIgnoreCase) ||
+            StripGenericParameters(MethodHeader(m.FullName)).EndsWith("." + query, StringComparison.OrdinalIgnoreCase)).ToList();
+        if (byStrippedHeader.Count == 1) return (byStrippedHeader[0], []);
+        if (byStrippedHeader.Count > 1) return (null, byStrippedHeader.OrderBy(m => m.FullName, StringComparer.Ordinal).ToList());
 
         var byContains = methods.Where(m => MethodHeader(m.FullName).Contains(query, StringComparison.OrdinalIgnoreCase)).ToList();
         if (byContains.Count == 1) return (byContains[0], []);
@@ -1260,6 +1281,8 @@ public sealed class ArchitectureAnalyzerService
             ?? methods.FirstOrDefault(m => m.Name.Equals(query, StringComparison.OrdinalIgnoreCase))
             ?? methods.FirstOrDefault(m => m.FullName.EndsWith("." + query, StringComparison.OrdinalIgnoreCase) ||
                                            MethodHeader(m.FullName).EndsWith("." + query, StringComparison.OrdinalIgnoreCase))
+            ?? methods.FirstOrDefault(m => StripGenericParameters(MethodHeader(m.FullName)).Equals(query, StringComparison.OrdinalIgnoreCase) ||
+                                           StripGenericParameters(MethodHeader(m.FullName)).EndsWith("." + query, StringComparison.OrdinalIgnoreCase))
             ?? methods.FirstOrDefault(m => MethodHeader(m.FullName).Contains(query, StringComparison.OrdinalIgnoreCase));
     }
 

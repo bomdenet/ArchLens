@@ -65,9 +65,11 @@ public sealed class WorkspaceSessionManager : IDisposable
                 if (!forceFull && existing.Extractor is IIncrementalCodeGraphExtractor incremental)
                 {
                     var targetGate = _targetLocks.GetOrAdd(ResolveCanonicalTargetPath(targetPath), _ => new SemaphoreSlim(1, 1));
-                    await targetGate.WaitAsync(cancellationToken);
+                    var acquiredTargetGate = false;
                     try
                     {
+                        await targetGate.WaitAsync(cancellationToken);
+                        acquiredTargetGate = true;
                         var updated = await incremental.ExtractIncrementalAsync(
                             targetPath, existing.Snapshot, changedFiles, options, cancellationToken);
                         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
@@ -82,7 +84,10 @@ public sealed class WorkspaceSessionManager : IDisposable
                     }
                     finally
                     {
-                        targetGate.Release();
+                        if (acquiredTargetGate)
+                        {
+                            targetGate.Release();
+                        }
                     }
                 }
 
@@ -116,8 +121,8 @@ public sealed class WorkspaceSessionManager : IDisposable
                         evaluatedWatchedRoots = true;
                         var hasStored = roots.Count > 0 || extras.Count > 0;
                         var mergedRoots = new List<string>(hasStored ? roots : tracker.RootDirectories);
-                        var seenRoots = new HashSet<string>(mergedRoots, StringComparer.OrdinalIgnoreCase);
-                        var mergedExtras = new HashSet<string>(hasStored ? extras : tracker.ExtraFiles, StringComparer.OrdinalIgnoreCase);
+                        var seenRoots = new HashSet<string>(mergedRoots, PathKeyComparer);
+                        var mergedExtras = new HashSet<string>(hasStored ? extras : tracker.ExtraFiles, PathKeyComparer);
                         // Re-scan ancestor build/config files and linked <Compile Include> wildcards so newly created
                         // ancestor props/.editorconfig or external linked source directories invalidate warm cache entries.
                         if (!isSingleBinaryTarget)
@@ -435,7 +440,7 @@ public sealed class WorkspaceSessionManager : IDisposable
             roots.Add(snapshot.Graph.RootPath);
         }
 
-        var visitedCsprojs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var visitedCsprojs = new HashSet<string>(PathKeyComparer);
         var queue = new Queue<string>();
 
         foreach (var proj in snapshot.Graph.Projects)

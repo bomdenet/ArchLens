@@ -105,6 +105,29 @@ public sealed class ForbidDependencyRule : IArchitectureRule
         {
             if (edge.Kind == DependencyKind.ProjectReference)
             {
+                if (!hasTargetNamespaces && hasTargetProjects &&
+                    (_fromPatterns.Count == 0 || _fromPatterns.All(p => p.Trim() is "*" or "**")) &&
+                    (_excludeFromPatterns is null || _excludeFromPatterns.Count == 0))
+                {
+                    var fromProj = graph.FindNode(edge.FromId);
+                    var toProj = graph.FindNode(edge.ToId);
+                    if (fromProj is { Kind: NodeKind.Project } && toProj is { Kind: NodeKind.Project })
+                    {
+                        if (_fromProjectPatterns is { Count: > 0 } && !GlobMatcher.MatchesAny(fromProj.ProjectName, _fromProjectPatterns)) continue;
+                        if (_excludeFromProjectPatterns is { Count: > 0 } && GlobMatcher.MatchesAny(fromProj.ProjectName, _excludeFromProjectPatterns)) continue;
+                        if (!MatchesForbiddenOutsideSelf(fromProj.ProjectName, toProj.ProjectName, _fromProjectPatterns, _toProjectPatterns!)) continue;
+                        if (!seenPairs.Add((fromProj.Id, toProj.Id))) continue;
+
+                        yield return new RuleViolation(
+                            RuleId: Id,
+                            RuleName: Name,
+                            Severity: Severity,
+                            Message: $"Forbidden project dependency: '{fromProj.ProjectName}' references '{toProj.ProjectName}' (ProjectReference).",
+                            NodeId: fromProj.Id,
+                            TargetNodeId: toProj.Id,
+                            Location: edge.Location ?? fromProj.Location);
+                    }
+                }
                 continue;
             }
 
@@ -135,17 +158,27 @@ public sealed class ForbidDependencyRule : IArchitectureRule
                 continue;
             }
 
-            // Exclude internal edges where BOTH source and target stay inside the overlapping source/target zone
-            // (e.g. from: "Contoso.*", to: ["Contoso.Ai.*"] excludes Contoso.Ai.A -> Contoso.Ai.B,
-            // while narrower from: "App.Features.Cart.*", to: ["App.Features.*"] STILL flags Cart -> Orders).
+            // Exclude internal edges where BOTH source and target stay inside the overlapping source/target zone.
+            // When both namespace and project target selectors are set, require both to match the target and only exempt
+            // an internal edge when the namespace check itself stays inside the overlapping zone.
             if (hasTargetNamespaces && !MatchesForbiddenOutsideSelf(from.FullName, to.FullName, _fromPatterns, _forbiddenTargets))
             {
                 continue;
             }
 
-            if (hasTargetProjects && !MatchesForbiddenOutsideSelf(from.ProjectName, to.ProjectName, _fromProjectPatterns, _toProjectPatterns!))
+            if (hasTargetProjects)
             {
-                continue;
+                if (hasTargetNamespaces)
+                {
+                    if (!GlobMatcher.MatchesAny(to.ProjectName, _toProjectPatterns!))
+                    {
+                        continue;
+                    }
+                }
+                else if (!MatchesForbiddenOutsideSelf(from.ProjectName, to.ProjectName, _fromProjectPatterns, _toProjectPatterns!))
+                {
+                    continue;
+                }
             }
 
             if (!seenPairs.Add((from.Id, to.Id)))
@@ -197,7 +230,8 @@ public sealed class AllowOnlyDependenciesRule(
     RuleSeverity severity,
     string fromPattern,
     IReadOnlyList<string> allowedTargets,
-    IReadOnlyList<string>? fromProjectPatterns = null) : IArchitectureRule
+    IReadOnlyList<string>? fromProjectPatterns = null,
+    IReadOnlyList<string>? excludeFromPatterns = null) : IArchitectureRule
 {
     public string Id { get; } = id;
     public string Name { get; } = name;
@@ -211,6 +245,7 @@ public sealed class AllowOnlyDependenciesRule(
         {
             if (!GlobMatcher.IsMatch(node.FullName, fromPattern)) continue;
             if (fromProjectPatterns is { Count: > 0 } && !GlobMatcher.MatchesAny(node.ProjectName, fromProjectPatterns)) continue;
+            if (excludeFromPatterns is { Count: > 0 } && GlobMatcher.MatchesAny(node.FullName, excludeFromPatterns)) continue;
             count++;
         }
         return count;
@@ -240,6 +275,11 @@ public sealed class AllowOnlyDependenciesRule(
             }
 
             if (fromProjectPatterns is { Count: > 0 } && !GlobMatcher.MatchesAny(from.ProjectName, fromProjectPatterns))
+            {
+                continue;
+            }
+
+            if (excludeFromPatterns is { Count: > 0 } && GlobMatcher.MatchesAny(from.FullName, excludeFromPatterns))
             {
                 continue;
             }
@@ -310,22 +350,6 @@ public sealed class NoCyclesRule(
         Dictionary<string, int>? suppressedCounts,
         HashSet<(string Reason, string CycleKey)>? seenSuppressed = null)
     {
-        Dictionary<string, HashSet<string>>? projectsByNamespace = null;
-        if (crossProjectOnly && Scope == NodeKind.Namespace)
-        {
-            projectsByNamespace = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
-            foreach (var t in graph.GetNodes(NodeKind.Type))
-            {
-                if (string.IsNullOrWhiteSpace(t.Namespace)) continue;
-                if (!projectsByNamespace.TryGetValue(t.Namespace, out var set))
-                {
-                    set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                    projectsByNamespace[t.Namespace] = set;
-                }
-                set.Add(t.ProjectName);
-            }
-        }
-
         void RecordSuppressed(string reason, CycleInfo cycle)
         {
             if (suppressedCounts is null) return;
@@ -364,42 +388,12 @@ public sealed class NoCyclesRule(
                 continue;
             }
 
-            if (projectsByNamespace is not null)
-            {
-                int distinctProjects;
-                if (cycle.Nodes.Contains("(global)", StringComparer.Ordinal) && cycle.SampleEdges is { Count: > 0 })
-                {
-                    var globalCycleProjects = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                    foreach (var sample in cycle.SampleEdges)
-                    {
-                        var fromProj = graph.FindNode(sample.FromType)?.ProjectName;
-                        var toProj = graph.FindNode(sample.ToType)?.ProjectName;
-                        if (!string.IsNullOrWhiteSpace(fromProj)) globalCycleProjects.Add(fromProj);
-                        if (!string.IsNullOrWhiteSpace(toProj)) globalCycleProjects.Add(toProj);
-                    }
-                    foreach (var ns in cycle.Nodes)
-                    {
-                        if (string.Equals(ns, "(global)", StringComparison.Ordinal)) continue;
-                        if (projectsByNamespace.TryGetValue(ns, out var set))
-                        {
-                            foreach (var p in set) globalCycleProjects.Add(p);
-                        }
-                    }
-                    distinctProjects = globalCycleProjects.Count;
-                }
-                else
-                {
-                    distinctProjects = cycle.Nodes
-                        .SelectMany(ns => projectsByNamespace.TryGetValue(ns, out var set) ? set : [])
-                        .Distinct(StringComparer.OrdinalIgnoreCase)
-                        .Count();
-                }
+            var participatingProjects = CollectCycleParticipatingProjects(graph, Scope, cycle);
 
-                if (distinctProjects <= 1)
-                {
-                    RecordSuppressed("intra_project", cycle);
-                    continue;
-                }
+            if (crossProjectOnly && Scope != NodeKind.Project && participatingProjects.Count <= 1)
+            {
+                RecordSuppressed("intra_project", cycle);
+                continue;
             }
 
             var pathDisplay = cycle.CyclePath is { Count: >= 2 }
@@ -419,41 +413,6 @@ public sealed class NoCyclesRule(
                         ? $"{e.FromType} -> {e.ToType} ({e.Location.ToShortString()})"
                         : $"{e.FromType} -> {e.ToType}"))
                 : string.Empty;
-
-            var participatingProjects = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            if (cycle.SampleEdges is { Count: > 0 })
-            {
-                foreach (var se in cycle.SampleEdges)
-                {
-                    if (graph.FindNode(se.FromType)?.ProjectName is { Length: > 0 } fp) participatingProjects.Add(fp);
-                    if (graph.FindNode(se.ToType)?.ProjectName is { Length: > 0 } tp) participatingProjects.Add(tp);
-                }
-            }
-            if (participatingProjects.Count == 0)
-            {
-                if (Scope == NodeKind.Project)
-                {
-                    participatingProjects.UnionWith(cycle.Nodes);
-                }
-                else if (Scope == NodeKind.Namespace)
-                {
-                    var nsSet = cycle.Nodes.ToHashSet(StringComparer.Ordinal);
-                    foreach (var t in graph.GetNodes(NodeKind.Type))
-                    {
-                        if (t.Namespace is not null && nsSet.Contains(t.Namespace) && !string.IsNullOrWhiteSpace(t.ProjectName))
-                        {
-                            participatingProjects.Add(t.ProjectName);
-                        }
-                    }
-                }
-                else
-                {
-                    foreach (var nId in cycle.Nodes)
-                    {
-                        if (graph.FindNode(nId)?.ProjectName is { Length: > 0 } p) participatingProjects.Add(p);
-                    }
-                }
-            }
 
             var firstLoc = cycle.SampleEdges?.FirstOrDefault(e => e.Location is not null)?.Location;
             var cycleKey = CycleDetector.GetCycleKey(cycle);
@@ -485,6 +444,55 @@ public sealed class NoCyclesRule(
                 Location: firstLoc,
                 Details: details);
         }
+    }
+
+    private static HashSet<string> CollectCycleParticipatingProjects(CodeGraph graph, NodeKind scope, CycleInfo cycle)
+    {
+        var projects = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (scope == NodeKind.Project)
+        {
+            projects.UnionWith(cycle.Nodes);
+            return projects;
+        }
+
+        var memberSet = cycle.Nodes.ToHashSet(StringComparer.Ordinal);
+        if (scope == NodeKind.Namespace)
+        {
+            foreach (var edge in graph.Edges)
+            {
+                if (edge.Kind == DependencyKind.ProjectReference) continue;
+                var from = graph.FindNode(edge.FromId);
+                var to = graph.FindNode(edge.ToId);
+                if (from is not { Kind: NodeKind.Type } || to is not { Kind: NodeKind.Type }) continue;
+                if (string.IsNullOrWhiteSpace(from.Namespace) || string.IsNullOrWhiteSpace(to.Namespace)) continue;
+                if (string.Equals(from.Namespace, to.Namespace, StringComparison.Ordinal)) continue;
+                if (!memberSet.Contains(from.Namespace) || !memberSet.Contains(to.Namespace)) continue;
+
+                if (!string.IsNullOrWhiteSpace(from.ProjectName)) projects.Add(from.ProjectName);
+                if (!string.IsNullOrWhiteSpace(to.ProjectName)) projects.Add(to.ProjectName);
+            }
+        }
+        else
+        {
+            foreach (var nodeId in cycle.Nodes)
+            {
+                if (graph.FindNode(nodeId)?.ProjectName is { Length: > 0 } p)
+                {
+                    projects.Add(p);
+                }
+            }
+        }
+
+        if (projects.Count == 0 && cycle.SampleEdges is { Count: > 0 })
+        {
+            foreach (var se in cycle.SampleEdges)
+            {
+                if (graph.FindNode(se.FromType)?.ProjectName is { Length: > 0 } fp) projects.Add(fp);
+                if (graph.FindNode(se.ToType)?.ProjectName is { Length: > 0 } tp) projects.Add(tp);
+            }
+        }
+
+        return projects;
     }
 }
 
@@ -573,7 +581,8 @@ public sealed class MaxMetricRule : IArchitectureRule
         CodeGraph graph,
         IReadOnlyDictionary<string, NodeMetrics> metrics,
         List<AcknowledgedRuleViolation>? acknowledged,
-        IEnumerable<ICustomMetricCalculator>? extraMetricCalculators = null)
+        IEnumerable<ICustomMetricCalculator>? extraMetricCalculators = null,
+        MetricsEngine? metricsEngine = null)
     {
         var normalizedMetric = _metricName.ToLowerInvariant();
         var isApproximateIl = graph.LoadStatus?.Approximate == true;
@@ -612,24 +621,27 @@ public sealed class MaxMetricRule : IArchitectureRule
             yield break;
         }
 
+        var effectiveMetricsEngine = metricsEngine ?? new MetricsEngine();
         IEnumerable<NodeMetrics> sourceMetrics = metrics.Values;
         if (_scope == NodeKind.Method && graph.MethodsIncluded)
         {
-            sourceMetrics = new MetricsEngine().CalculateMethodMetrics(graph, extraMetricCalculators).Values;
+            sourceMetrics = effectiveMetricsEngine.CalculateMethodMetrics(graph, extraMetricCalculators).Values;
         }
         else if (_scope == NodeKind.Namespace)
         {
-            sourceMetrics = new MetricsEngine().CalculateNamespaceMetrics(graph, extraMetricCalculators).Values;
+            sourceMetrics = effectiveMetricsEngine.CalculateNamespaceMetrics(graph, extraMetricCalculators).Values;
         }
 
         var sourceList = sourceMetrics.ToList();
         var isBuiltInMetric = normalizedMetric is
             "cyclomatic_complexity" or "max_method_cyclomatic_complexity" or "total_cyclomatic_complexity" or
             "cognitive_complexity" or "max_method_cognitive_complexity" or "total_cognitive_complexity" or
-            "lcom4" or "efferent_coupling" or "ce" or "afferent_coupling" or "ca" or
-            "instability" or "line_count" or "loc" or "constructor_params" or "ctor_params";
+            "lcom4" or "cohesion" or "efferent_coupling" or "ce" or "afferent_coupling" or "ca" or
+            "instability" or "line_count" or "loc" or "constructor_params" or "ctor_params" or "ctor";
 
+        var registeredCustomNames = effectiveMetricsEngine.GetRegisteredCustomMetricNames(extraMetricCalculators);
         if (!isBuiltInMetric &&
+            !registeredCustomNames.Contains(_metricName) &&
             !sourceList.Any(m => m.CustomMetrics is not null && m.CustomMetrics.ContainsKey(_metricName)))
         {
             yield return new RuleViolation(
@@ -674,12 +686,12 @@ public sealed class MaxMetricRule : IArchitectureRule
                 "total_cyclomatic_complexity" => m.CyclomaticComplexity,
                 "cognitive_complexity" or "max_method_cognitive_complexity" => m.MaxMethodCognitiveComplexity,
                 "total_cognitive_complexity" => m.CognitiveComplexity,
-                "lcom4" => m.Lcom4,
+                "lcom4" or "cohesion" => m.Lcom4,
                 "efferent_coupling" or "ce" => m.EfferentCoupling,
                 "afferent_coupling" or "ca" => m.AfferentCoupling,
                 "instability" => m.Instability,
                 "line_count" or "loc" => m.LineCount,
-                "constructor_params" or "ctor_params" => m.ConstructorParameterCount,
+                "constructor_params" or "ctor_params" or "ctor" => m.ConstructorParameterCount,
                 _ => m.CustomMetrics is not null && m.CustomMetrics.TryGetValue(_metricName, out var customVal)
                     ? customVal
                     : null
@@ -725,8 +737,11 @@ public sealed class MaxMetricRule : IArchitectureRule
 
     internal static bool ShouldExcludeEfOrGeneratedNode(CodeGraph graph, NodeMetrics m, string normalizedMetric)
     {
-        var node = graph.FindNode(m.NodeId);
-        var filePath = m.Location?.FilePath ?? node?.Location?.FilePath ?? string.Empty;
+        var rawNode = graph.FindNode(m.NodeId);
+        var node = rawNode is { Kind: NodeKind.Method, ContainingTypeId: { Length: > 0 } ownerId }
+            ? graph.FindNode(ownerId) ?? rawNode
+            : rawNode;
+        var filePath = m.Location?.FilePath ?? rawNode?.Location?.FilePath ?? node?.Location?.FilePath ?? string.Empty;
         var normPath = filePath.Replace('\\', '/');
 
         if ((node is not null && EntryPointDetectors.HasMetadataFlag(node, "isMigration")) ||
@@ -744,7 +759,7 @@ public sealed class MaxMetricRule : IArchitectureRule
             return true;
         }
 
-        if (normalizedMetric == "lcom4" &&
+        if (normalizedMetric is "lcom4" or "cohesion" &&
             ((node is not null && EntryPointDetectors.HasMetadataFlag(node, "isDbContext")) ||
              (node is not null && EntryPointDetectors.HasMetadataFlag(node, "isXamlClass")) ||
              (node is not null && EntryPointDetectors.HasMetadataFlag(node, "isRazorComponent")) ||
@@ -755,7 +770,7 @@ public sealed class MaxMetricRule : IArchitectureRule
             return true;
         }
 
-        if (normalizedMetric is "constructor_params" or "ctor_params" &&
+        if (normalizedMetric is "constructor_params" or "ctor_params" or "ctor" &&
             node is not null &&
             (node.TypeKind == TypeKind.Record || EntryPointDetectors.HasMetadataFlag(node, "isDataType")))
         {
@@ -957,7 +972,12 @@ public sealed class NoCaptiveDependenciesRule(
                 Message: $"Captive dependency: {issue.DependencyPath}",
                 NodeId: issue.ConsumerTypeId,
                 TargetNodeId: issue.ResolvedImplementationTypeId,
-                Location: issue.Location);
+                Location: issue.Location,
+                Details: new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["dependencyTypeId"] = issue.DependencyTypeId,
+                    ["dependencyPath"] = issue.DependencyPath
+                });
         }
     }
 }

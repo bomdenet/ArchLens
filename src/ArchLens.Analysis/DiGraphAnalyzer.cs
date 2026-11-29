@@ -58,10 +58,17 @@ public static class DiGraphAnalyzer
         {
             var containerScope = rootReg.ContainerScope;
             var consumerImplId = rootReg.ImplementationTypeId;
-            var visitedImpls = new HashSet<string>(StringComparer.Ordinal) { consumerImplId };
+            var rootSubst = BuildGenericSubstitutionForImpl(rootReg.ServiceTypeId, consumerImplId, graph);
+            var resolvedRootImplId = rootSubst is { Count: > 0 }
+                ? SubstituteTypeArguments(consumerImplId, rootSubst)
+                : consumerImplId;
+            var visitedImpls = new HashSet<(string ResolvedImplId, string? ServiceTypeId, string? ServiceKey, bool IsFactory, string? LocFile, int LocLine)>
+            {
+                (resolvedRootImplId, rootReg.ServiceTypeId, rootReg.ServiceKey, rootReg.IsFactoryOrInstance, rootReg.Location?.FilePath, rootReg.Location?.Line ?? 0)
+            };
             var visitedActivated = new HashSet<string>(StringComparer.Ordinal);
             var queue = new Queue<(string CurrentImplId, string Path, IReadOnlyList<string>? FactoryDeps, bool IsFactoryOrInstance, bool ViaActivatorUtilities, HashSet<string>? SuppliedArgTypes, IReadOnlyDictionary<string, string>? GenericSubst)>();
-            queue.Enqueue((consumerImplId, $"{consumerImplId} (Singleton)", rootReg.FactoryDependencyTypeIds, rootReg.IsFactoryOrInstance, false, null, null));
+            queue.Enqueue((consumerImplId, $"{resolvedRootImplId} (Singleton)", rootReg.FactoryDependencyTypeIds, rootReg.IsFactoryOrInstance, false, null, rootSubst));
 
             while (queue.Count > 0)
             {
@@ -105,8 +112,11 @@ public static class DiGraphAnalyzer
                             : activatedTypeId;
                         if (visitedActivated.Add(activateKey))
                         {
+                            var activatedNode = FindTypeNode(graph, activatedTypeId);
+                            var activatedImplId = activatedNode?.Id ?? activatedTypeId;
+                            var activateSubst = BuildGenericSubstitutionForImpl(activatedTypeId, activatedImplId, graph);
                             var nextPath = $"{currentPath} -> ActivatorUtilities.CreateInstance<{activatedTypeId}>()";
-                            queue.Enqueue((activatedTypeId, nextPath, null, false, true, nextSupplied, null));
+                            queue.Enqueue((activatedImplId, nextPath, null, false, true, nextSupplied, activateSubst));
                         }
                         continue;
                     }
@@ -119,7 +129,9 @@ public static class DiGraphAnalyzer
                     var targetRegs = ResolveRegistrations(paramTypeId, isCollection, serviceKey, containerScope, regsByService, openGenericRegs);
                     foreach (var targetReg in targetRegs)
                     {
-                        var childSubst = BuildGenericSubstitution(paramTypeId, targetReg.ServiceTypeId, targetReg.ImplementationTypeId, graph);
+                        var childSubst = BuildGenericSubstitution(paramTypeId, targetReg.ServiceTypeId, targetReg.ImplementationTypeId, graph)
+                            ?? BuildGenericSubstitutionForImpl(paramTypeId, targetReg.ImplementationTypeId, graph)
+                            ?? BuildGenericSubstitutionForImpl(targetReg.ServiceTypeId, targetReg.ImplementationTypeId, graph);
                         var resolvedImplId = childSubst is { Count: > 0 }
                             ? SubstituteTypeArguments(targetReg.ImplementationTypeId, childSubst)
                             : targetReg.ImplementationTypeId;
@@ -140,11 +152,16 @@ public static class DiGraphAnalyzer
                                     Location: rootReg.Location ?? consumerNode?.Location));
                             }
                         }
-                        else if (targetReg.Lifetime is ServiceLifetimeKind.Transient or ServiceLifetimeKind.Singleton &&
-                                 visitedImpls.Add(resolvedImplId))
+                        else if (targetReg.Lifetime is ServiceLifetimeKind.Transient or ServiceLifetimeKind.Singleton)
                         {
-                            var nextPath = $"{currentPath} -> {depLabel} => {resolvedImplId} ({targetReg.Lifetime})";
-                            queue.Enqueue((targetReg.ImplementationTypeId, nextPath, targetReg.FactoryDependencyTypeIds, targetReg.IsFactoryOrInstance, false, null, childSubst));
+                            var stateKey = targetReg.IsFactoryOrInstance
+                                ? (resolvedImplId, targetReg.ServiceTypeId, targetReg.ServiceKey, true, targetReg.Location?.FilePath, targetReg.Location?.Line ?? 0)
+                                : (resolvedImplId, (string?)null, (string?)null, false, (string?)null, 0);
+                            if (visitedImpls.Add(stateKey))
+                            {
+                                var nextPath = $"{currentPath} -> {depLabel} => {resolvedImplId} ({targetReg.Lifetime})";
+                                queue.Enqueue((targetReg.ImplementationTypeId, nextPath, targetReg.FactoryDependencyTypeIds, targetReg.IsFactoryOrInstance, false, null, childSubst));
+                            }
                         }
                     }
                 }
@@ -173,27 +190,57 @@ public static class DiGraphAnalyzer
                              string.Equals(kv.Key.ContainerScope, containerScope, StringComparison.Ordinal))
                 .SelectMany(kv => kv.Value)
                 .ToList();
-            if (keyedMatches.Count > 0)
-            {
-                return isCollection ? keyedMatches : [keyedMatches[^1]];
-            }
 
+            List<DiRegistration>? openKeyedMatches = null;
             if (TryParseGenericSignature(paramTypeId, out var anyGenericKey))
             {
-                var openKeyedMatches = openGenericRegs
+                openKeyedMatches = openGenericRegs
                     .Where(kv => string.Equals(kv.Key.BaseName, anyGenericKey.BaseName, StringComparison.Ordinal) &&
                                  kv.Key.Arity == anyGenericKey.Arity &&
                                  kv.Key.ServiceKey is not null &&
                                  string.Equals(kv.Key.ContainerScope, containerScope, StringComparison.Ordinal))
                     .SelectMany(kv => kv.Value)
                     .ToList();
-                if (openKeyedMatches.Count > 0)
-                {
-                    return isCollection ? openKeyedMatches : [openKeyedMatches[^1]];
-                }
             }
 
+            if (isCollection)
+            {
+                if (openKeyedMatches is { Count: > 0 })
+                {
+                    keyedMatches.AddRange(openKeyedMatches);
+                }
+                return keyedMatches;
+            }
+
+            if (keyedMatches.Count > 0) return [keyedMatches[^1]];
+            if (openKeyedMatches is { Count: > 0 }) return [openKeyedMatches[^1]];
             return [];
+        }
+
+        if (isCollection)
+        {
+            var combined = new List<DiRegistration>();
+            if (regsByService.TryGetValue((paramTypeId, serviceKey, containerScope), out var exactCol))
+            {
+                combined.AddRange(exactCol);
+            }
+            if (serviceKey is not null && regsByService.TryGetValue((paramTypeId, "<any-key>", containerScope), out var anyKeyExactCol))
+            {
+                combined.AddRange(anyKeyExactCol);
+            }
+            if (TryParseGenericSignature(paramTypeId, out var genColKey))
+            {
+                if (openGenericRegs.TryGetValue((genColKey.BaseName, genColKey.Arity, serviceKey, containerScope), out var openCol))
+                {
+                    combined.AddRange(openCol);
+                }
+                if (serviceKey is not null &&
+                    openGenericRegs.TryGetValue((genColKey.BaseName, genColKey.Arity, "<any-key>", containerScope), out var anyKeyOpenCol))
+                {
+                    combined.AddRange(anyKeyOpenCol);
+                }
+            }
+            return combined;
         }
 
         if (regsByService.TryGetValue((paramTypeId, serviceKey, containerScope), out var exact))
@@ -272,7 +319,7 @@ public static class DiGraphAnalyzer
             }
 
             var result = trailingBranches.Values.ToList();
-            if (result.Count == 1)
+            if (!HasExhaustiveIfElsePair(trailingBranches.Keys))
             {
                 result.Add(priorUnconditional);
             }
@@ -859,6 +906,84 @@ public static class DiGraphAnalyzer
         subst is { Count: > 0 }
             ? (SubstituteTypeArguments(entry.TypeId, subst), entry.IsCollection, entry.ServiceKey, entry.IsOptional)
             : entry;
+
+    private static bool HasExhaustiveIfElsePair(IEnumerable<string> branchScopes)
+    {
+        var seenTrue = new HashSet<string>(StringComparer.Ordinal);
+        var seenElse = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var scope in branchScopes)
+        {
+            var bar = scope.IndexOf('|');
+            if (bar < 0) continue;
+            var remainder = scope[(bar + 1)..];
+            // Only direct top-level if/else pairs (no nested '/') guarantee full execution coverage
+            if (remainder.Contains('/', StringComparison.Ordinal) || !remainder.StartsWith("if:", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            var filePrefix = scope[..(bar + 1)];
+            if (remainder.EndsWith(":T", StringComparison.Ordinal))
+            {
+                var key = filePrefix + remainder[..^2];
+                if (seenElse.Contains(key)) return true;
+                seenTrue.Add(key);
+            }
+            else if (remainder.EndsWith(":E", StringComparison.Ordinal))
+            {
+                var key = filePrefix + remainder[..^2];
+                if (seenTrue.Contains(key)) return true;
+                seenElse.Add(key);
+            }
+        }
+        return false;
+    }
+
+    private static Dictionary<string, string>? BuildGenericSubstitutionForImpl(
+        string closedSourceTypeId,
+        string implTypeId,
+        CodeGraph graph)
+    {
+        if (!TryParseGenericSignature(closedSourceTypeId, out var closedSig) ||
+            TryParseOpenGenericSignature(closedSourceTypeId, graph, out _))
+        {
+            return null;
+        }
+
+        var concreteArgs = ExtractGenericArgs(closedSourceTypeId);
+        if (concreteArgs.Count == 0 || concreteArgs.Any(string.IsNullOrEmpty))
+        {
+            return null;
+        }
+
+        var implArgs = ExtractGenericArgs(implTypeId);
+        if (implArgs.Count == 0 || implArgs.All(string.IsNullOrEmpty) || !TryParseOpenGenericSignature(implTypeId, graph, out _))
+        {
+            var implNode = FindTypeNode(graph, implTypeId);
+            if (implNode is not null)
+            {
+                implArgs = ExtractGenericArgs(implNode.Id);
+            }
+        }
+
+        if (implArgs.Count != concreteArgs.Count)
+        {
+            return null;
+        }
+
+        var map = new Dictionary<string, string>(StringComparer.Ordinal);
+        for (var i = 0; i < implArgs.Count; i++)
+        {
+            var paramName = implArgs[i];
+            if (!string.IsNullOrEmpty(paramName) &&
+                !string.Equals(paramName, concreteArgs[i], StringComparison.Ordinal))
+            {
+                map[paramName] = concreteArgs[i];
+            }
+        }
+
+        return map.Count > 0 ? map : null;
+    }
 
     private static Dictionary<string, string>? BuildGenericSubstitution(
         string requestedTypeId,

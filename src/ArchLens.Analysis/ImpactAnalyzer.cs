@@ -167,9 +167,10 @@ public static class ImpactAnalyzer
         }
 
         Dictionary<string, List<string>>? implementingMethodsByContract = null;
+        Dictionary<(string StrippedTypeId, string StrippedName, int ParamCount), List<CodeNode>>? methodsByContractKey = null;
         if (targetKind == NodeKind.Method)
         {
-            var methodsByContractKey = new Dictionary<(string StrippedTypeId, string StrippedName, int ParamCount), List<CodeNode>>();
+            methodsByContractKey = new Dictionary<(string StrippedTypeId, string StrippedName, int ParamCount), List<CodeNode>>();
             foreach (var m in graph.GetNodes(NodeKind.Method))
             {
                 if (string.IsNullOrWhiteSpace(m.ContainingTypeId)) continue;
@@ -221,36 +222,54 @@ public static class ImpactAnalyzer
                 baseClassConsumerReverseAdj is not null &&
                 expandedContracts.Add(current))
             {
-                foreach (var edge in graph.GetOutgoing(current))
+                // Walk direct AND transitive Inherits/Implements ancestors so polymorphic consumers of
+                // grand-base classes or super-interfaces are included in the blast radius.
+                var visitedAncestors = new HashSet<string>(StringComparer.Ordinal) { current };
+                var ancestorQueue = new Queue<string>();
+                ancestorQueue.Enqueue(current);
+                while (ancestorQueue.Count > 0)
                 {
-                    if (edge.Kind is not (DependencyKind.Implements or DependencyKind.Inherits))
+                    var ancSource = ancestorQueue.Dequeue();
+                    foreach (var edge in graph.GetOutgoing(ancSource))
                     {
-                        continue;
-                    }
-                    var contractNode = graph.FindNode(edge.ToId);
-                    var isExtractedContract = contractNode is not null && (contractNode.LineCount > 0 || contractNode.Location is not null);
-                    // Skip marker interfaces (0 members) and pure data base classes (0 method complexity, e.g. BaseEntity { int Id }).
-                    if (isExtractedContract && edge.Kind == DependencyKind.Implements &&
-                        contractNode!.TypeKind == TypeKind.Interface && contractNode.MemberCount == 0)
-                    {
-                        continue;
-                    }
-                    if (isExtractedContract && edge.Kind == DependencyKind.Inherits &&
-                        contractNode!.CyclomaticComplexity == 0)
-                    {
-                        continue;
-                    }
-
-                    var consumerMap = edge.Kind == DependencyKind.Inherits
-                        ? baseClassConsumerReverseAdj
-                        : contractConsumerReverseAdj;
-                    if (consumerMap.TryGetValue(edge.ToId, out var polyTypeConsumers))
-                    {
-                        foreach (var (dep, category) in polyTypeConsumers)
+                        if (edge.Kind is not (DependencyKind.Implements or DependencyKind.Inherits))
                         {
-                            if (visited.TryAdd(dep, (depth + 1, category)))
+                            continue;
+                        }
+                        if (!visitedAncestors.Add(edge.ToId))
+                        {
+                            continue;
+                        }
+                        ancestorQueue.Enqueue(edge.ToId);
+
+                        var contractNode = graph.FindNode(edge.ToId);
+                        var isExtractedContract = contractNode is not null && (contractNode.LineCount > 0 || contractNode.Location is not null);
+                        // Skip marker interfaces (0 members) and pure data base classes (isDataType with 0 complexity, e.g. BaseEntity { int Id }),
+                        // while preserving pure abstract polymorphic base classes (e.g. abstract class PaymentStrategy { abstract Task ChargeAsync(); }).
+                        if (isExtractedContract && edge.Kind == DependencyKind.Implements &&
+                            contractNode!.TypeKind == TypeKind.Interface && contractNode.MemberCount == 0)
+                        {
+                            continue;
+                        }
+                        if (isExtractedContract && edge.Kind == DependencyKind.Inherits &&
+                            contractNode!.CyclomaticComplexity == 0 &&
+                            (EntryPointDetectors.HasMetadataFlag(contractNode, "isDataType") ||
+                             (!contractNode.IsAbstract && contractNode.MemberCount == 0)))
+                        {
+                            continue;
+                        }
+
+                        var consumerMap = edge.Kind == DependencyKind.Inherits
+                            ? baseClassConsumerReverseAdj
+                            : contractConsumerReverseAdj;
+                        if (consumerMap.TryGetValue(edge.ToId, out var polyTypeConsumers))
+                        {
+                            foreach (var (dep, category) in polyTypeConsumers)
                             {
-                                queue.Enqueue((dep, depth + 1));
+                                if (visited.TryAdd(dep, (depth + 1, category)))
+                                {
+                                    queue.Enqueue((dep, depth + 1));
+                                }
                             }
                         }
                     }
@@ -264,7 +283,7 @@ public static class ImpactAnalyzer
                 if (expandedContracts.Add(current) && graph.FindNode(current) is { } currentNode)
                 {
                     var contractCallerMap = methodCallerReverseAdj ?? reverseAdj;
-                    foreach (var contractMethodId in FindImplementedContractMethods(graph, currentNode))
+                    foreach (var contractMethodId in FindImplementedContractMethods(graph, currentNode, methodsByContractKey))
                     {
                         if (contractCallerMap.TryGetValue(contractMethodId, out var polyDependents))
                         {
@@ -519,10 +538,17 @@ public static class ImpactAnalyzer
             return result;
         }
 
-        // Handle explicit interface implementations like "IGameEngine.ApplyMove(Move)"
+        // Handle explicit interface implementations like "IGameEngine.ApplyMove(Move)" while ignoring dots inside generic args (<Ns.Foo>)
         var parenIdx = suffix.IndexOf('(');
         var namePart = parenIdx > 0 ? suffix[..parenIdx] : suffix;
-        var lastDot = namePart.LastIndexOf('.');
+        var lastDot = -1;
+        var angleDepth = 0;
+        for (var i = 0; i < namePart.Length; i++)
+        {
+            if (namePart[i] == '<') angleDepth++;
+            else if (namePart[i] == '>') angleDepth = Math.Max(0, angleDepth - 1);
+            else if (namePart[i] == '.' && angleDepth == 0) lastDot = i;
+        }
         var unqualifiedSuffix = lastDot >= 0 ? suffix[(lastDot + 1)..] : suffix;
         var unqualifiedParen = unqualifiedSuffix.IndexOf('(');
         var unqualifiedName = unqualifiedParen > 0 ? unqualifiedSuffix[..unqualifiedParen] : unqualifiedSuffix;

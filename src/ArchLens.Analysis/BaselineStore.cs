@@ -254,9 +254,14 @@ public static class BaselineStore
             warnings.Add($"current snapshot was captured from a degraded workspace ({currDegraded.ProjectsLoaded}/{currDegraded.ProjectsExpected} projects loaded cleanly)");
         }
 
-        var baseTfms = baseline.Graph.Projects
-            .Where(p => !string.IsNullOrWhiteSpace(p.TargetFramework))
-            .ToDictionary(p => p.Name, p => p.TargetFramework!, StringComparer.OrdinalIgnoreCase);
+        var baseTfms = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var p in baseline.Graph.Projects)
+        {
+            if (!string.IsNullOrWhiteSpace(p.TargetFramework))
+            {
+                baseTfms.TryAdd(p.Name, p.TargetFramework!);
+            }
+        }
         var tfmMismatches = current.Graph.Projects
             .Where(p => !string.IsNullOrWhiteSpace(p.TargetFramework) &&
                         baseTfms.TryGetValue(p.Name, out var bTfm) &&

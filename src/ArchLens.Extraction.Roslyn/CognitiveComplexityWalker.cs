@@ -98,72 +98,91 @@ public sealed class CognitiveComplexityWalker : CSharpSyntaxWalker
     public override void VisitSwitchStatement(SwitchStatementSyntax node)
     {
         Complexity += 1 + _nesting;
+        Visit(node.Expression);
         _nesting++;
-        base.VisitSwitchStatement(node);
+        foreach (var section in node.Sections)
+        {
+            Visit(section);
+        }
         _nesting--;
     }
 
     public override void VisitSwitchExpression(SwitchExpressionSyntax node)
     {
         Complexity += 1 + _nesting;
+        Visit(node.GoverningExpression);
         _nesting++;
-        base.VisitSwitchExpression(node);
+        foreach (var arm in node.Arms)
+        {
+            Visit(arm);
+        }
         _nesting--;
     }
 
     public override void VisitForStatement(ForStatementSyntax node)
     {
         Complexity += 1 + _nesting;
+        Visit(node.Declaration);
+        foreach (var init in node.Initializers) Visit(init);
+        Visit(node.Condition);
+        foreach (var inc in node.Incrementors) Visit(inc);
         _nesting++;
-        base.VisitForStatement(node);
+        Visit(node.Statement);
         _nesting--;
     }
 
     public override void VisitForEachStatement(ForEachStatementSyntax node)
     {
         Complexity += 1 + _nesting;
+        Visit(node.Expression);
         _nesting++;
-        base.VisitForEachStatement(node);
+        Visit(node.Statement);
         _nesting--;
     }
 
     public override void VisitForEachVariableStatement(ForEachVariableStatementSyntax node)
     {
         Complexity += 1 + _nesting;
+        Visit(node.Expression);
         _nesting++;
-        base.VisitForEachVariableStatement(node);
+        Visit(node.Statement);
         _nesting--;
     }
 
     public override void VisitWhileStatement(WhileStatementSyntax node)
     {
         Complexity += 1 + _nesting;
+        Visit(node.Condition);
         _nesting++;
-        base.VisitWhileStatement(node);
+        Visit(node.Statement);
         _nesting--;
     }
 
     public override void VisitDoStatement(DoStatementSyntax node)
     {
         Complexity += 1 + _nesting;
+        Visit(node.Condition);
         _nesting++;
-        base.VisitDoStatement(node);
+        Visit(node.Statement);
         _nesting--;
     }
 
     public override void VisitCatchClause(CatchClauseSyntax node)
     {
         Complexity += 1 + _nesting;
+        Visit(node.Filter);
         _nesting++;
-        base.VisitCatchClause(node);
+        Visit(node.Block);
         _nesting--;
     }
 
     public override void VisitConditionalExpression(ConditionalExpressionSyntax node)
     {
         Complexity += 1 + _nesting;
+        Visit(node.Condition);
         _nesting++;
-        base.VisitConditionalExpression(node);
+        Visit(node.WhenTrue);
+        Visit(node.WhenFalse);
         _nesting--;
     }
 
@@ -226,7 +245,8 @@ public sealed class CognitiveComplexityWalker : CSharpSyntaxWalker
                 var invokedSym = _semanticModel.GetSymbolInfo(node).Symbol as IMethodSymbol;
                 if (invokedSym is not null)
                 {
-                    var normalizedInvoked = invokedSym.OriginalDefinition.PartialDefinitionPart ?? invokedSym.OriginalDefinition;
+                    var baseInvoked = invokedSym.ReducedFrom ?? invokedSym;
+                    var normalizedInvoked = baseInvoked.OriginalDefinition.PartialDefinitionPart ?? baseInvoked.OriginalDefinition;
                     var normalizedEnclosing = _enclosingMethod.PartialDefinitionPart ?? _enclosingMethod;
                     if (SymbolEqualityComparer.Default.Equals(normalizedInvoked, normalizedEnclosing))
                     {

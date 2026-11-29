@@ -175,11 +175,8 @@ public static class ArchLensPrompts
         {
             try
             {
-                var hasTopLevelSource =
-                    Directory.GetFiles(trimmed, "*.slnx", SearchOption.TopDirectoryOnly).Length > 0 ||
-                    Directory.GetFiles(trimmed, "*.sln", SearchOption.TopDirectoryOnly).Length > 0 ||
-                    Directory.GetFiles(trimmed, "*.csproj", SearchOption.TopDirectoryOnly).Length > 0;
-                if (!hasTopLevelSource &&
+                var hasSource = new ArchLens.Extraction.Roslyn.RoslynCodeGraphExtractor().CanHandle(trimmed);
+                if (!hasSource &&
                     (Directory.GetFiles(trimmed, "*.dll", SearchOption.TopDirectoryOnly).Length > 0 ||
                      Directory.GetFiles(trimmed, "*.exe", SearchOption.TopDirectoryOnly).Length > 0))
                 {

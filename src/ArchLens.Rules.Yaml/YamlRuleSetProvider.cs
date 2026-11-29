@@ -331,7 +331,7 @@ public sealed class YamlRuleSetProvider : IRuleSetProvider
             {
                 "forbid_dependency" => BuildForbidDependencyRule(id, name, description, severity, entry, globalExclude),
 
-                "allow_only_dependencies" => BuildAllowOnlyDependenciesRule(id, name, description, severity, entry),
+                "allow_only_dependencies" => BuildAllowOnlyDependenciesRule(id, name, description, severity, entry, globalExclude),
 
                 "no_cycles" => BuildNoCyclesRule(id, name, description, severity, entry),
 
@@ -397,10 +397,11 @@ public sealed class YamlRuleSetProvider : IRuleSetProvider
             throw new InvalidOperationException($"Rule '{id}' (forbid_dependency) requires at least one entry in 'to' or 'to_project'/'to_projects'.");
         }
 
-        ValidateGlobs(id, [entry.From], fromProjects, toPatterns, toProjects, mergedExcludeFrom, excludeFromProjects);
+        var trimmedFrom = string.IsNullOrWhiteSpace(entry.From) ? null : entry.From.Trim();
+        ValidateGlobs(id, [trimmedFrom], fromProjects, toPatterns, toProjects, mergedExcludeFrom, excludeFromProjects);
         return new ForbidDependencyRule(
             id, name, description, severity,
-            entry.From ?? "*",
+            trimmedFrom ?? "*",
             toPatterns,
             mergedExcludeFrom,
             fromProjects,
@@ -409,7 +410,7 @@ public sealed class YamlRuleSetProvider : IRuleSetProvider
     }
 
     private static AllowOnlyDependenciesRule BuildAllowOnlyDependenciesRule(
-        string id, string name, string description, RuleSeverity severity, RuleEntry entry)
+        string id, string name, string description, RuleSeverity severity, RuleEntry entry, List<string>? globalExclude)
     {
         if (entry.Exclude is { Count: > 0 } || entry.ExcludeFrom is { Count: > 0 } ||
             !string.IsNullOrWhiteSpace(entry.ExcludeFromProject) || entry.ExcludeFromProjects is { Count: > 0 })
@@ -430,18 +431,20 @@ public sealed class YamlRuleSetProvider : IRuleSetProvider
             throw new InvalidOperationException($"Rule '{id}' (allow_only_dependencies) requires at least one entry in 'allow'.");
         }
 
-        ValidateGlobs(id, [entry.From], fromProjects, allowed);
-        return new AllowOnlyDependenciesRule(id, name, description, severity, entry.From ?? "*", allowed, fromProjects);
+        var trimmedFrom = string.IsNullOrWhiteSpace(entry.From) ? null : entry.From.Trim();
+        ValidateGlobs(id, [trimmedFrom], fromProjects, allowed, globalExclude);
+        return new AllowOnlyDependenciesRule(id, name, description, severity, trimmedFrom ?? "*", allowed, fromProjects, globalExclude);
     }
 
     private static NoCyclesRule BuildNoCyclesRule(
         string id, string name, string description, RuleSeverity severity, RuleEntry entry)
     {
-        GlobMatcher.ValidatePattern(entry.Target, $"rule '{id}'");
+        var trimmedTarget = string.IsNullOrWhiteSpace(entry.Target) ? null : entry.Target.Trim();
+        GlobMatcher.ValidatePattern(trimmedTarget, $"rule '{id}'");
         return new NoCyclesRule(
             id, name, description, severity,
             ParseScope(entry.Scope),
-            entry.Target,
+            trimmedTarget,
             excludeMigrations: !(entry.IncludeMigrations ?? false),
             crossProjectOnly: entry.CrossProjectOnly ?? false,
             excludeParentChild: !(entry.IncludeParentChild ?? false));
@@ -848,7 +851,8 @@ public sealed class YamlRuleSetProvider : IRuleSetProvider
 
     private static readonly HashSet<string> ValidLayerNames = new(StringComparer.OrdinalIgnoreCase)
     {
-        "domain", "application", "infrastructure", "presentation"
+        "domain", "application", "infrastructure", "persistence", "presentation", "web", "api",
+        "shared", "common", "features", "modules", "buildingblocks", "building_blocks"
     };
 
     private static IReadOnlyDictionary<string, IReadOnlyList<string>>? NormalizeLayerMapping(
@@ -872,9 +876,10 @@ public sealed class YamlRuleSetProvider : IRuleSetProvider
             if (!ValidLayerNames.Contains(trimmedKey))
             {
                 throw new InvalidOperationException(
-                    $"Unknown layer name '{trimmedKey}' in 'layers:'. Supported layer keys: domain, application, infrastructure, presentation.");
+                    $"Unknown layer name '{trimmedKey}' in 'layers:'. Supported layer keys: domain, application, infrastructure, persistence, presentation, web, api, shared, common, features, modules, building_blocks.");
             }
-            if (!seenKeys.Add(trimmedKey))
+            var canonicalKey = trimmedKey.Replace("_", string.Empty, StringComparison.Ordinal);
+            if (!seenKeys.Add(canonicalKey))
             {
                 throw new InvalidOperationException(
                     $"Duplicate layer key '{trimmedKey}' in 'layers:' (layer names are case-insensitive). Combine all patterns under a single '{trimmedKey.ToLowerInvariant()}:' entry.");

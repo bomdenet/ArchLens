@@ -1,6 +1,7 @@
 using System.Globalization;
 using ArchLens.Model;
 using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 
 namespace ArchLens.Extraction.Roslyn;
@@ -178,6 +179,35 @@ internal static class DiRegistrationExtractor
                     registeredBranchesByServiceImpl.Remove(key);
                 }
             }
+            else
+            {
+                foreach (var key in registeredBranchesByService.Keys
+                    .Where(k => (removeServiceTypeId is null || string.Equals(k.Service, removeServiceTypeId, StringComparison.Ordinal)) &&
+                                (!matchKey || string.Equals(k.ServiceKey, removeServiceKey, StringComparison.Ordinal)) &&
+                                string.Equals(k.ContainerScope, removeContainerScope, StringComparison.Ordinal))
+                    .ToList())
+                {
+                    var scopes = registeredBranchesByService[key];
+                    scopes.RemoveAll(s => IsSameOrEnclosingBranch(branchScope, s));
+                    if (scopes.Count == 0)
+                    {
+                        registeredBranchesByService.Remove(key);
+                    }
+                }
+                foreach (var key in registeredBranchesByServiceImpl.Keys
+                    .Where(k => (removeServiceTypeId is null || string.Equals(k.Service, removeServiceTypeId, StringComparison.Ordinal)) &&
+                                (!matchKey || string.Equals(k.ServiceKey, removeServiceKey, StringComparison.Ordinal)) &&
+                                string.Equals(k.ContainerScope, removeContainerScope, StringComparison.Ordinal))
+                    .ToList())
+                {
+                    var scopes = registeredBranchesByServiceImpl[key];
+                    scopes.RemoveAll(s => IsSameOrEnclosingBranch(branchScope, s));
+                    if (scopes.Count == 0)
+                    {
+                        registeredBranchesByServiceImpl.Remove(key);
+                    }
+                }
+            }
         }
 
         // Group DI registrations and in-source IServiceCollection helper invocations by enclosing method/top-level unit
@@ -207,7 +237,7 @@ internal static class DiRegistrationExtractor
             var root = tree.GetRoot();
             var semanticModel = getSemanticModel(tree);
 
-            foreach (var invocation in root.DescendantNodes().OfType<InvocationExpressionSyntax>())
+            foreach (var invocation in CollectInvocationsInExecutionOrder(root))
             {
                 var methodName = GetInvokedMethodName(invocation);
                 if (methodName is null)
@@ -1106,8 +1136,9 @@ internal static class DiRegistrationExtractor
                 ? (ServiceLifetimeKind.Scoped, ServiceLifetimeKind.Singleton)
                 : TryExtractDbContextLifetimes(invocation.ArgumentList.Arguments, semanticModel);
             var contextTypeId = SymbolDependencyExtractor.GetConstructedTypeId(serviceType);
-            var contextImplId = SymbolDependencyExtractor.GetTypeId(serviceType);
-            var optionsTypeId = $"Microsoft.EntityFrameworkCore.DbContextOptions<{contextTypeId}>";
+            var contextImplId = SymbolDependencyExtractor.GetTypeId(implType);
+            var optionsTargetId = SymbolDependencyExtractor.GetConstructedTypeId(implType);
+            var optionsTypeId = $"Microsoft.EntityFrameworkCore.DbContextOptions<{optionsTargetId}>";
             return
             [
                 new DiRegistration(
@@ -1391,6 +1422,19 @@ internal static class DiRegistrationExtractor
 
                 ScanFactoryBody(lambda.Body, rootProviderParamSymbols, rootProviderParamNames, semanticModel, getSemanticModel, deps, seen, visitedMethods, depth: 0);
             }
+            else if (arg.Expression is AnonymousMethodExpressionSyntax anonMethod)
+            {
+                var rootProviderParamSymbols = new HashSet<ISymbol>(SymbolEqualityComparer.Default);
+                var rootProviderParamNames = new HashSet<string>(StringComparer.Ordinal);
+                if (anonMethod.ParameterList is { Parameters.Count: > 0 })
+                {
+                    var firstParam = anonMethod.ParameterList.Parameters[0];
+                    if (semanticModel.GetDeclaredSymbol(firstParam) is { } aSym) rootProviderParamSymbols.Add(aSym);
+                    rootProviderParamNames.Add(firstParam.Identifier.ValueText);
+                }
+
+                ScanFactoryBody(anonMethod.Block, rootProviderParamSymbols, rootProviderParamNames, semanticModel, getSemanticModel, deps, seen, visitedMethods, depth: 0);
+            }
             else if (arg.Expression is IdentifierNameSyntax or MemberAccessExpressionSyntax)
             {
                 var symInfo = semanticModel.GetSymbolInfo(arg.Expression);
@@ -1398,7 +1442,7 @@ internal static class DiRegistrationExtractor
                     ?? symInfo.CandidateSymbols.OfType<IMethodSymbol>().FirstOrDefault();
                 if (methodSym is not null && methodSym.Parameters.Length > 0 && IsServiceProviderType(methodSym.Parameters[0].Type))
                 {
-                    ScanFactoryHelperMethod(methodSym, providerParamIndex: 0, getSemanticModel, deps, seen, visitedMethods, depth: 0);
+                    ScanFactoryHelperMethod(methodSym, providerParamIndex: 0, semanticModel.Compilation, getSemanticModel, deps, seen, visitedMethods, depth: 0);
                 }
             }
         }
@@ -1409,6 +1453,7 @@ internal static class DiRegistrationExtractor
     private static void ScanFactoryHelperMethod(
         IMethodSymbol helperMethod,
         int providerParamIndex,
+        Compilation compilation,
         Func<SyntaxTree, SemanticModel> getSemanticModel,
         List<string> deps,
         HashSet<string> seen,
@@ -1424,6 +1469,7 @@ internal static class DiRegistrationExtractor
         {
             foreach (var syntaxRef in target.DeclaringSyntaxReferences)
             {
+                if (!compilation.ContainsSyntaxTree(syntaxRef.SyntaxTree)) continue;
                 var syntax = syntaxRef.GetSyntax();
                 SyntaxNode? body = syntax switch
                 {
@@ -1596,7 +1642,7 @@ internal static class DiRegistrationExtractor
                     if (createdType is not null)
                     {
                         var suppliedTypes = CollectActivatorSuppliedArgTypes(innerInv, semanticModel, IsRootProviderExpr);
-                        var targetId = SymbolDependencyExtractor.GetTypeId(createdType);
+                        var targetId = SymbolDependencyExtractor.GetConstructedTypeId(createdType);
                         var entry = suppliedTypes.Count > 0
                             ? $"activate:{targetId}|supplied:{string.Join(",", suppliedTypes)}"
                             : $"activate:{targetId}";
@@ -1635,7 +1681,7 @@ internal static class DiRegistrationExtractor
                             : matchingArgIdx;
                         if (targetParamIdx >= 0)
                         {
-                            ScanFactoryHelperMethod(sym, targetParamIdx, getSemanticModel, deps, seen, visitedMethods, depth);
+                            ScanFactoryHelperMethod(sym, targetParamIdx, semanticModel.Compilation, getSemanticModel, deps, seen, visitedMethods, depth);
                         }
                     }
                 }
@@ -2058,7 +2104,7 @@ internal static class DiRegistrationExtractor
             }
             else
             {
-                foreach (var ret in body.DescendantNodes().OfType<ReturnStatementSyntax>())
+                foreach (var ret in body.DescendantNodes(n => n == body || n is not (AnonymousFunctionExpressionSyntax or LocalFunctionStatementSyntax)).OfType<ReturnStatementSyntax>())
                 {
                     if (ret.Expression is null) continue;
                     var t = model.GetTypeInfo(ret.Expression).Type as INamedTypeSymbol;
@@ -2103,7 +2149,10 @@ internal static class DiRegistrationExtractor
 
         if (lambda.Block is not null)
         {
-            var ret = lambda.Block.DescendantNodes().OfType<ReturnStatementSyntax>().FirstOrDefault(r => r.Expression is not null);
+            var ret = lambda.Block
+                .DescendantNodes(n => n == lambda.Block || n is not (AnonymousFunctionExpressionSyntax or LocalFunctionStatementSyntax))
+                .OfType<ReturnStatementSyntax>()
+                .FirstOrDefault(r => r.Expression is not null);
             if (ret?.Expression is not null)
             {
                 return semanticModel.GetTypeInfo(ret.Expression).Type as INamedTypeSymbol;
@@ -2248,6 +2297,27 @@ internal static class DiRegistrationExtractor
                     }
                 }
             }
+        }
+    }
+
+    private static List<InvocationExpressionSyntax> CollectInvocationsInExecutionOrder(SyntaxNode root)
+    {
+        var collector = new ExecutionOrderInvocationCollector();
+        collector.Visit(root);
+        return collector.Invocations;
+    }
+
+    private sealed class ExecutionOrderInvocationCollector : CSharpSyntaxWalker
+    {
+        public List<InvocationExpressionSyntax> Invocations { get; } = [];
+
+        public override void VisitInvocationExpression(InvocationExpressionSyntax node)
+        {
+            // Visit receiver chains and arguments before recording the outer call so fluent chains
+            // (e.g. services.AddScoped<A>().TryAddSingleton<B>()) are processed in runtime execution order.
+            Visit(node.Expression);
+            Visit(node.ArgumentList);
+            Invocations.Add(node);
         }
     }
 

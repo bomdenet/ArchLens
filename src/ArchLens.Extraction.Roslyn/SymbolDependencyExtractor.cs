@@ -82,6 +82,9 @@ internal static class SymbolDependencyExtractor
                 };
                 paramTypes.Add(extRefPrefix + extParam.Type.ToDisplayString(ConstructedTypeIdFormat));
             }
+            var staticExtReceiverPrefix = original.IsStatic && original.ContainingType.ExtensionParameter is { } staticExtParam
+                ? $"extension({staticExtParam.Type.ToDisplayString(ConstructedTypeIdFormat)})."
+                : string.Empty;
             foreach (var p in original.Parameters)
             {
                 paramTypes.Add((p.RefKind switch
@@ -93,7 +96,7 @@ internal static class SymbolDependencyExtractor
                     _ => p.IsParams ? "params " : ""
                 }) + p.Type.ToDisplayString(ConstructedTypeIdFormat));
             }
-            return $"{extOwnerId}.{original.Name}{typeParamSuffix}({string.Join(", ", paramTypes)})";
+            return $"{extOwnerId}.{staticExtReceiverPrefix}{original.Name}{typeParamSuffix}({string.Join(", ", paramTypes)})";
         }
 
         if (original.MethodKind == MethodKind.ExplicitInterfaceImplementation && original.ContainingType is { } expOwner)
@@ -651,7 +654,7 @@ internal static class SymbolDependencyExtractor
                     foreach (var node in root.DescendantNodes(descendIntoChildren: n =>
                                  ShouldDescendIntoNode(root, n) && !IsNameofInvocation(n)))
                     {
-                        if (node is ForEachStatementSyntax fe)
+                        if (node is CommonForEachStatementSyntax fe)
                         {
                             var feInfo = semanticModel.GetForEachStatementInfo(fe);
                             foreach (var m in new[] { feInfo.GetEnumeratorMethod, feInfo.MoveNextMethod, feInfo.CurrentProperty?.GetMethod, feInfo.DisposeMethod })
@@ -744,7 +747,7 @@ internal static class SymbolDependencyExtractor
 
         foreach (var member in typeDecl.Members)
         {
-            if (member is FieldDeclarationSyntax field)
+            if (member is FieldDeclarationSyntax field && !field.Modifiers.Any(SyntaxKind.StaticKeyword))
             {
                 foreach (var variable in field.Declaration.Variables)
                 {
@@ -754,7 +757,7 @@ internal static class SymbolDependencyExtractor
                     }
                 }
             }
-            else if (member is PropertyDeclarationSyntax prop && prop.Initializer is not null)
+            else if (member is PropertyDeclarationSyntax prop && prop.Initializer is not null && !prop.Modifiers.Any(SyntaxKind.StaticKeyword))
             {
                 yield return prop.Initializer;
             }
@@ -788,7 +791,7 @@ internal static class SymbolDependencyExtractor
                     }
                     break;
 
-                case ForEachStatementSyntax forEach:
+                case CommonForEachStatementSyntax forEach:
                     var feInfo = semanticModel.GetForEachStatementInfo(forEach);
                     var feLoc = ToSourceLocation(forEach.GetLocation(), rootDir);
                     if (feInfo.GetEnumeratorMethod is { } getEnum)
@@ -1053,6 +1056,43 @@ internal static class SymbolDependencyExtractor
         Dictionary<(string From, string To, DependencyKind Kind), (int Weight, SourceLocation? Location)> aggregator,
         bool includeGenerated = false)
     {
+        foreach (var tp in sourceType.TypeParameters)
+        {
+            foreach (var attr in tp.GetAttributes())
+            {
+                if (attr.AttributeClass is not null)
+                {
+                    RecordReferencedType(sourceId, attr.AttributeClass, DependencyKind.Attribute, primaryLoc, knownTypeIds, aggregator);
+                }
+            }
+        }
+
+        foreach (var nested in sourceType.GetTypeMembers())
+        {
+            if (nested is { IsExtension: true, ExtensionParameter: { } extParam })
+            {
+                var extLoc = GetPrimaryLocation(nested, rootDir, includeGenerated) ?? primaryLoc;
+                RecordReferencedType(sourceId, extParam.Type, DependencyKind.Parameter, extLoc, knownTypeIds, aggregator);
+                foreach (var attr in extParam.GetAttributes())
+                {
+                    if (attr.AttributeClass is not null)
+                    {
+                        RecordReferencedType(sourceId, attr.AttributeClass, DependencyKind.Attribute, extLoc, knownTypeIds, aggregator);
+                    }
+                }
+                foreach (var tp in nested.TypeParameters)
+                {
+                    foreach (var attr in tp.GetAttributes())
+                    {
+                        if (attr.AttributeClass is not null)
+                        {
+                            RecordReferencedType(sourceId, attr.AttributeClass, DependencyKind.Attribute, extLoc, knownTypeIds, aggregator);
+                        }
+                    }
+                }
+            }
+        }
+
         foreach (var member in GetEffectiveMembers(sourceType))
         {
             if (member.IsImplicitlyDeclared)
@@ -1274,6 +1314,18 @@ internal static class SymbolDependencyExtractor
                         break;
                     }
 
+                    case MemberBindingExpressionSyntax memberBinding when memberBinding.Parent is not InvocationExpressionSyntax:
+                    {
+                        var memberSymbol = semanticModel.GetSymbolInfo(memberBinding).Symbol;
+                        if (memberSymbol is IFieldSymbol or IPropertySymbol or IEventSymbol &&
+                            memberSymbol.ContainingType is not null)
+                        {
+                            RecordReferencedType(sourceId, memberSymbol.ContainingType, DependencyKind.FieldOrProperty,
+                                ToSourceLocation(memberBinding.GetLocation(), rootDir), knownTypeIds, aggregator);
+                        }
+                        break;
+                    }
+
                     case QualifiedNameSyntax qualifiedName when node.Parent is not QualifiedNameSyntax:
                         if (semanticModel.GetSymbolInfo(qualifiedName).Symbol is INamedTypeSymbol qualifiedType)
                         {
@@ -1342,6 +1394,25 @@ internal static class SymbolDependencyExtractor
         if (targetType is IArrayTypeSymbol arrayType)
         {
             RecordReferencedType(sourceId, arrayType.ElementType, kind, location, knownTypeIds, aggregator);
+            return;
+        }
+
+        if (targetType is IPointerTypeSymbol pointerType)
+        {
+            RecordReferencedType(sourceId, pointerType.PointedAtType, kind, location, knownTypeIds, aggregator);
+            return;
+        }
+
+        if (targetType is IFunctionPointerTypeSymbol fnPtr)
+        {
+            if (!fnPtr.Signature.ReturnsVoid)
+            {
+                RecordReferencedType(sourceId, fnPtr.Signature.ReturnType, kind, location, knownTypeIds, aggregator);
+            }
+            foreach (var p in fnPtr.Signature.Parameters)
+            {
+                RecordReferencedType(sourceId, p.Type, DependencyKind.Parameter, location, knownTypeIds, aggregator);
+            }
             return;
         }
 

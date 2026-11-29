@@ -58,8 +58,23 @@ public static class EntryPointDetectors
 
     internal static bool HasAnyAttribute(CodeNode node, IReadOnlySet<string> attributeNames) =>
         SplitMetadataList(node, "attributes").Any(a =>
-            attributeNames.Contains(a) ||
-            (a.EndsWith("Attribute", StringComparison.Ordinal) && attributeNames.Contains(a[..^"Attribute".Length])));
+        {
+            if (attributeNames.Contains(a) ||
+                (a.EndsWith("Attribute", StringComparison.Ordinal) && attributeNames.Contains(a[..^"Attribute".Length])))
+            {
+                return true;
+            }
+
+            var lastDot = a.LastIndexOf('.');
+            if (lastDot >= 0 && lastDot + 1 < a.Length)
+            {
+                var simple = a[(lastDot + 1)..];
+                return attributeNames.Contains(simple) ||
+                       (simple.EndsWith("Attribute", StringComparison.Ordinal) && attributeNames.Contains(simple[..^"Attribute".Length]));
+            }
+
+            return false;
+        });
 
     internal static bool HasAnyBaseTypeContaining(CodeNode node, IReadOnlyList<string> patterns) =>
         SplitMetadataList(node, "baseTypes").Any(bt =>
@@ -176,7 +191,11 @@ public sealed class AspNetEntryPointDetector : IEntryPointDetector
 {
     private static readonly HashSet<string> ControllerTypeAttributes = new(StringComparer.OrdinalIgnoreCase)
     {
-        "ApiController", "Controller", "Route",
+        "ApiController", "Controller", "Route"
+    };
+
+    private static readonly HashSet<string> McpTypeAttributes = new(StringComparer.OrdinalIgnoreCase)
+    {
         "McpServerToolType", "McpServerPromptType", "McpServerResourceType"
     };
 
@@ -224,6 +243,7 @@ public sealed class AspNetEntryPointDetector : IEntryPointDetector
         {
             return EntryPointDetectors.HasMetadataFlag(node, "hasEndpointMethods") ||
                    EntryPointDetectors.HasAnyAttribute(node, ControllerTypeAttributes) ||
+                   EntryPointDetectors.HasAnyAttribute(node, McpTypeAttributes) ||
                    EntryPointDetectors.HasAnyBaseTypeContaining(node, WebBaseTypes) ||
                    (node.TypeKind == TypeKind.Class && node.Name.EndsWith("Controller", StringComparison.Ordinal) && node.Accessibility == AccessibilityKind.Public);
         }
@@ -251,6 +271,11 @@ public sealed class AspNetEntryPointDetector : IEntryPointDetector
                     {
                         return true;
                     }
+                }
+                else if (EntryPointDetectors.HasAnyAttribute(parent, McpTypeAttributes) &&
+                         node.Metadata?.GetValueOrDefault("methodKind") == "Constructor")
+                {
+                    return true;
                 }
                 else if (EntryPointDetectors.HasMetadataFlag(parent, "isMinimalApiHandler") &&
                          (node.Metadata?.GetValueOrDefault("methodKind") == "Constructor" ||
@@ -281,17 +306,33 @@ public sealed class EfCoreAndFrameworkEntryPointDetector : IEntryPointDetector
         "IDesignTimeDbContextFactory<",
         "Microsoft.EntityFrameworkCore.Migrations.Migration",
         "Microsoft.EntityFrameworkCore.Infrastructure.ModelSnapshot",
-        "JsonSerializerContext"
+        "JsonSerializerContext",
+        "Microsoft.CodeAnalysis.IIncrementalGenerator",
+        "Microsoft.CodeAnalysis.ISourceGenerator",
+        "Microsoft.CodeAnalysis.Diagnostics.DiagnosticAnalyzer",
+        "Microsoft.CodeAnalysis.CodeFixes.CodeFixProvider",
+        "Microsoft.CodeAnalysis.CodeRefactorings.CodeRefactoringProvider"
     ];
 
     private static readonly HashSet<string> FrameworkTypeAttributes = new(StringComparer.OrdinalIgnoreCase)
     {
-        "EfCoreConverter", "EfCoreConverterAttribute"
+        "EfCoreConverter", "EfCoreConverterAttribute",
+        "Generator", "GeneratorAttribute",
+        "DiagnosticAnalyzer", "DiagnosticAnalyzerAttribute",
+        "ExportCodeFixProvider", "ExportCodeFixProviderAttribute",
+        "ExportCodeRefactoringProvider", "ExportCodeRefactoringProviderAttribute"
+    };
+
+    private static readonly HashSet<string> RuntimeEntryMethodAttributes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "ModuleInitializer", "ModuleInitializerAttribute",
+        "UnmanagedCallersOnly", "UnmanagedCallersOnlyAttribute"
     };
 
     private static readonly HashSet<string> FrameworkMethods = new(StringComparer.Ordinal)
     {
-        "Configure", "CreateDbContext", "Up", "Down", "BuildTargetModel"
+        "Configure", "CreateDbContext", "Up", "Down", "BuildTargetModel",
+        "Initialize", "Execute", "RegisterCodeFixesAsync", "ComputeRefactoringsAsync"
     };
 
     private static readonly HashSet<string> SerializerConstructorAttributes = new(StringComparer.OrdinalIgnoreCase)
@@ -305,19 +346,28 @@ public sealed class EfCoreAndFrameworkEntryPointDetector : IEntryPointDetector
     {
         if (node.Kind == NodeKind.Type)
         {
-            return EntryPointDetectors.HasMetadataFlag(node, "isMigration") ||
-                   EntryPointDetectors.HasMetadataFlag(node, "isJsonSerializerContext") ||
-                   EntryPointDetectors.HasMetadataFlag(node, "referencedByAssemblyAttribute") ||
-                   EntryPointDetectors.HasMetadataFlag(node, "referencedByRazorView") ||
-                   EntryPointDetectors.HasMetadataFlag(node, "calledByGeneratedCode") ||
-                   EntryPointDetectors.HasAnyAttribute(node, FrameworkTypeAttributes) ||
-                   EntryPointDetectors.HasAnyBaseTypeContaining(node, FrameworkBaseTypes);
+            if (EntryPointDetectors.HasMetadataFlag(node, "isMigration") ||
+                EntryPointDetectors.HasMetadataFlag(node, "isJsonSerializerContext") ||
+                EntryPointDetectors.HasMetadataFlag(node, "referencedByAssemblyAttribute") ||
+                EntryPointDetectors.HasMetadataFlag(node, "referencedByRazorView") ||
+                EntryPointDetectors.HasMetadataFlag(node, "calledByGeneratedCode") ||
+                EntryPointDetectors.HasMetadataFlag(node, "hasRuntimeEntryMethods") ||
+                EntryPointDetectors.HasAnyAttribute(node, FrameworkTypeAttributes) ||
+                EntryPointDetectors.HasAnyBaseTypeContaining(node, FrameworkBaseTypes))
+            {
+                return true;
+            }
+
+            return graph.GetNodes(NodeKind.Method)
+                .Any(m => string.Equals(m.ContainingTypeId, node.Id, StringComparison.Ordinal) &&
+                          EntryPointDetectors.HasAnyAttribute(m, RuntimeEntryMethodAttributes));
         }
 
         if (node.Kind == NodeKind.Method)
         {
             if (EntryPointDetectors.HasMetadataFlag(node, "referencedByRazorView") ||
-                EntryPointDetectors.HasMetadataFlag(node, "calledByGeneratedCode"))
+                EntryPointDetectors.HasMetadataFlag(node, "calledByGeneratedCode") ||
+                EntryPointDetectors.HasAnyAttribute(node, RuntimeEntryMethodAttributes))
             {
                 return true;
             }

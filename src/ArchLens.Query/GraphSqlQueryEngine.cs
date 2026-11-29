@@ -390,6 +390,14 @@ public sealed class GraphSqlQueryEngine
                     }
 
                     var value = reader.GetValue(i);
+                    if (value is double d && !double.IsFinite(d))
+                    {
+                        value = null;
+                    }
+                    else if (value is float f && !float.IsFinite(f))
+                    {
+                        value = null;
+                    }
                     totalPayloadBytes += value switch
                     {
                         string s => s.Length,

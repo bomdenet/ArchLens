@@ -23,12 +23,13 @@ public static class PluginLoader
         "god_class", "godclass"
     };
 
-    private static readonly HashSet<string> HostAssemblyPrefixes = new(StringComparer.OrdinalIgnoreCase)
+    private static readonly HashSet<string> HostAssemblyNames = new(StringComparer.OrdinalIgnoreCase)
     {
         "ArchLens.Model",
         "ArchLens.Analysis",
-        "ArchLens.Extraction.",
-        "ArchLens.Rules.",
+        "ArchLens.Extraction.Roslyn",
+        "ArchLens.Extraction.Metadata",
+        "ArchLens.Rules.Yaml",
         "ArchLens.Query",
         "ArchLens.Mcp",
         "ArchLens.Cli"
@@ -102,7 +103,10 @@ public static class PluginLoader
                 }
                 catch (ReflectionTypeLoadException rtle)
                 {
-                    exportedTypes = rtle.Types.Where(t => t is not null).Cast<Type>().ToArray();
+                    exportedTypes = rtle.Types
+                        .Where(t => t is not null && (t.IsPublic || t.IsNestedPublic))
+                        .Cast<Type>()
+                        .ToArray();
                     foreach (var loaderEx in rtle.LoaderExceptions.Where(e => e is not null))
                     {
                         diagnostics.Add($"Plugin '{Path.GetFileName(dllPath)}' partial type load warning: {loaderEx!.Message}");
@@ -209,13 +213,12 @@ public static class PluginLoader
 
     internal static bool IsHostAssemblyName(string? name) =>
         !string.IsNullOrWhiteSpace(name) &&
-        HostAssemblyPrefixes.Any(prefix =>
-            name.Equals(prefix, StringComparison.OrdinalIgnoreCase) ||
-            (prefix.EndsWith('.') && name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)));
+        HostAssemblyNames.Contains(name);
 
     internal sealed class PluginAssemblyLoadContext(string pluginPath, bool allowUnmanagedDlls)
         : AssemblyLoadContext(Path.GetFileNameWithoutExtension(pluginPath), isCollectible: true)
     {
+        private readonly string _pluginDir = Path.GetDirectoryName(Path.GetFullPath(pluginPath)) ?? string.Empty;
         private readonly AssemblyDependencyResolver _resolver = new(Path.GetFullPath(pluginPath));
 
         protected override Assembly? Load(AssemblyName assemblyName)
@@ -228,6 +231,14 @@ public static class PluginLoader
             }
 
             var resolvedPath = _resolver.ResolveAssemblyToPath(assemblyName);
+            if (resolvedPath is null && !string.IsNullOrWhiteSpace(assemblyName.Name) && !string.IsNullOrWhiteSpace(_pluginDir))
+            {
+                var siblingPath = Path.Combine(_pluginDir, $"{assemblyName.Name}.dll");
+                if (File.Exists(siblingPath))
+                {
+                    resolvedPath = siblingPath;
+                }
+            }
             return resolvedPath is not null ? LoadAssemblyWithoutLocking(this, resolvedPath) : null;
         }
 

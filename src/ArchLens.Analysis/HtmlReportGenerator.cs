@@ -86,7 +86,7 @@ public static class HtmlReportGenerator
         var isDegraded = snapshot.Graph.LoadStatus is { Degraded: true };
         sb.AppendLine("  <header>");
         sb.AppendLine($"    <h1>ArchLens Architecture Report</h1>");
-        sb.AppendLine($"    <p class=\"meta\">Target: <code>{Esc(snapshot.TargetPath)}</code> &bull; Snapshot: <code>{Esc(snapshot.SnapshotId)}</code> &bull; Captured: {Esc(snapshot.CapturedAt.ToString("yyyy-MM-dd HH:mm:ss 'UTC'"))}</p>");
+        sb.AppendLine($"    <p class=\"meta\">Target: <code>{Esc(snapshot.TargetPath)}</code> &bull; Snapshot: <code>{Esc(snapshot.SnapshotId)}</code> &bull; Captured: {Esc(snapshot.CapturedAt.ToUniversalTime().ToString("yyyy-MM-dd HH:mm:ss 'UTC'", CultureInfo.InvariantCulture))}</p>");
         sb.AppendLine("  </header>");
 
         if (snapshot.Graph.LoadStatus is { Degraded: true } loadStatus)
@@ -182,14 +182,19 @@ public static class HtmlReportGenerator
         var currTypes = current.Graph.GetNodes(NodeKind.Type).Count();
         var baseEdges = baseline.Graph.Edges.Count;
         var currEdges = current.Graph.Edges.Count;
-        var baseAvgCog = baseline.Graph.GetNodes(NodeKind.Type).Select(t => t.CognitiveComplexity).DefaultIfEmpty(0).Average();
-        var currAvgCog = current.Graph.GetNodes(NodeKind.Type).Select(t => t.CognitiveComplexity).DefaultIfEmpty(0).Average();
+        var useCyclomatic = baseline.Graph.LoadStatus?.Approximate == true || current.Graph.LoadStatus?.Approximate == true;
+        var baseAvgComp = baseline.Graph.GetNodes(NodeKind.Type)
+            .Select(t => useCyclomatic ? t.CyclomaticComplexity : t.CognitiveComplexity)
+            .DefaultIfEmpty(0).Average();
+        var currAvgComp = current.Graph.GetNodes(NodeKind.Type)
+            .Select(t => useCyclomatic ? t.CyclomaticComplexity : t.CognitiveComplexity)
+            .DefaultIfEmpty(0).Average();
 
         var bars = new (string Label, double BaseVal, double CurrVal)[]
         {
             ("Types", baseTypes, currTypes),
             ("Edges", baseEdges, currEdges),
-            ("Avg Cognitive", Math.Round(baseAvgCog, 1), Math.Round(currAvgCog, 1))
+            (useCyclomatic ? "Avg Cyclomatic" : "Avg Cognitive", Math.Round(baseAvgComp, 1), Math.Round(currAvgComp, 1))
         };
 
         sb.AppendLine("  <section class=\"card\">");
@@ -342,7 +347,8 @@ public static class HtmlReportGenerator
         sb.AppendLine("    </tbody></table></div>");
         if (dead.Candidates.Count > 100 || dead.Truncated)
         {
-            sb.AppendLine($"    <p class=\"meta\">Showing up to 100 of {dead.UnreferencedCount} dead code candidates.</p>");
+            var shown = Math.Min(dead.Candidates.Count, 100);
+            sb.AppendLine($"    <p class=\"meta\">Showing {shown} of {dead.UnreferencedCount} dead code candidates.</p>");
         }
         sb.AppendLine("  </section>");
     }

@@ -71,9 +71,9 @@ public static class ArchLensResources
         - `max_metric`: `metric`, `threshold`, `scope?` (`type` default, or `method`), `target?`, `exclude[]?`, `include_ef_and_generated?` (alias `include_generated_or_ef`; deprecated `include_infrastructure`), `acknowledge[]?` with `symbol`, `reason`, and optional `max_value`
           - Supported metrics: `max_method_cyclomatic_complexity` (alias `cyclomatic_complexity` — peak per-method CC, NOT type total), `total_cyclomatic_complexity` (matches `hotspots` `cyclomaticComplexity` / SQL `nodes.cyclomatic_complexity`), `max_method_cognitive_complexity` (alias `cognitive_complexity` — peak per-method cognitive), `total_cognitive_complexity` (matches `hotspots` `cognitiveComplexity`), `lcom4`, `efferent_coupling`/`ce`, `afferent_coupling`/`ca`, `instability`, `line_count`/`loc`, `constructor_params`, plus any custom metric name from `.archlens/plugins/*.dll`
         - `god_class`: `max_lines?` (500), `max_complexity?` (50), `max_coupling?` (20), `min_conditions?` (3), `target?`, `exclude[]?`, `include_ef_and_generated?`, `acknowledge[]?` with `symbol`, `reason`, and optional `max_lines`, `max_complexity`, and `max_coupling`
-        - `naming_convention`: `target`, `pattern` (glob wildcards `*` and `?` only — regex/bracket syntax is not supported), `type_kind?`
+        - `naming_convention`: `target`, `pattern` (glob wildcards `*` and `?` only — regex/bracket syntax is not supported), `type_kind?`, `exclude[]?`
         - `no_captive_dependencies`: flags Singleton -> Scoped (direct or via Transient) DI bugs
-        - `no_dead_code`: `scope` (`type | method`), `profile` (`auto` default, or `app | lib | strict`), `target?`, `treat_public_api_as_entry_point?`, `acknowledge[]?` (list of `{ symbol, reason }` objects)
+        - `no_dead_code`: `scope` (`type | method`), `profile` (`auto` default, or `app | lib | strict`), `target?`, `treat_public_api_as_entry_point?`, `exclude[]?`, `acknowledge[]?` (list of `{ symbol, reason }` objects)
 
         ## Dynamic Plugins (`.archlens/plugins/`)
         Place compiled `.dll` assemblies implementing `IArchitectureRule`, `ICustomMetricCalculator`, or `IEntryPointDetector`

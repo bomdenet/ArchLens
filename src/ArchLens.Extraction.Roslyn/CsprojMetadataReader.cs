@@ -24,13 +24,15 @@ internal static class CsprojMetadataReader
                 return new CsprojMetadata(null, [], [], [], null, false, null);
             }
 
-            // Include effective ancestor Directory.Build.props (MSBuild auto-imports nearest Directory.Build.props,
-            // continuing upward only when GetPathOfFileAbove is present) so inherited PackageReference / ProjectReference / IsTestProject apply.
-            var allDocs = new List<XDocument>(docs);
-            foreach (var buildPropsPath in FindEffectiveAncestorDirectoryBuildProps(csprojPath))
+            // Include effective ancestor Directory.Build.props BEFORE project documents (outermost -> nearest -> project)
+            // so MSBuild last-wins property evaluation allows .csproj to override Directory.Build.props.
+            var allDocs = new List<XDocument>();
+            var ancestorProps = FindEffectiveAncestorDirectoryBuildProps(csprojPath);
+            for (var i = ancestorProps.Count - 1; i >= 0; i--)
             {
-                allDocs.AddRange(LoadProjectDocumentsWithImports(buildPropsPath, selectedTargetFramework));
+                allDocs.AddRange(LoadProjectDocumentsWithImports(ancestorProps[i], selectedTargetFramework));
             }
+            allDocs.AddRange(docs);
 
             var tfms = new List<string>();
             foreach (var doc in docs)
@@ -81,23 +83,23 @@ internal static class CsprojMetadataReader
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToList();
 
-            var rootNs = docs
+            var rootNs = allDocs
                 .SelectMany(d => d.Descendants())
                 .Where(e => e.Name.LocalName == "RootNamespace" && MatchesTargetFrameworkConditions(e, selectedTargetFramework))
                 .Select(e => e.Value?.Trim())
-                .FirstOrDefault(v => !string.IsNullOrWhiteSpace(v) && !v.Contains("$(", StringComparison.Ordinal));
+                .LastOrDefault(v => !string.IsNullOrWhiteSpace(v) && !v.Contains("$(", StringComparison.Ordinal));
 
-            var assemblyName = docs
+            var assemblyName = allDocs
                 .SelectMany(d => d.Descendants())
                 .Where(e => e.Name.LocalName == "AssemblyName" && MatchesTargetFrameworkConditions(e, selectedTargetFramework))
                 .Select(e => e.Value?.Trim())
-                .FirstOrDefault(v => !string.IsNullOrWhiteSpace(v) && !v.Contains("$(", StringComparison.Ordinal));
+                .LastOrDefault(v => !string.IsNullOrWhiteSpace(v) && !v.Contains("$(", StringComparison.Ordinal));
 
             var isTestProp = allDocs
                 .SelectMany(d => d.Descendants())
                 .Where(e => e.Name.LocalName == "IsTestProject" && MatchesTargetFrameworkConditions(e, selectedTargetFramework))
                 .Select(e => e.Value?.Trim())
-                .FirstOrDefault(v => !string.IsNullOrWhiteSpace(v));
+                .LastOrDefault(v => !string.IsNullOrWhiteSpace(v));
             var isTestProject = string.Equals(isTestProp, "true", StringComparison.OrdinalIgnoreCase);
 
             return new CsprojMetadata(tfms.FirstOrDefault(), tfms, packages, projRefs, rootNs, isTestProject, assemblyName);
@@ -855,7 +857,23 @@ internal static class CsprojMetadataReader
         var r = ParseTfmVersion(requiredTfm);
         if (a is null || r is null) return true;
         if (a.Value.Family == r.Value.Family) return a.Value.Version >= r.Value.Version;
-        if (a.Value.Family == "net" && r.Value.Family == "netstandard") return true;
+        if (a.Value.Family == "net" && r.Value.Family == "netstandard")
+        {
+            if (r.Value.Version >= new Version(2, 1))
+                return a.Value.Version >= new Version(3, 0);
+            if (r.Value.Version >= new Version(2, 0))
+                return a.Value.Version >= new Version(2, 0);
+            return true;
+        }
+        if (a.Value.Family == "netfx" && r.Value.Family == "netstandard")
+        {
+            if (r.Value.Version >= new Version(2, 1)) return false;
+            if (r.Value.Version >= new Version(2, 0)) return a.Value.Version >= new Version(4, 6, 1);
+            if (r.Value.Version >= new Version(1, 4)) return a.Value.Version >= new Version(4, 6, 1);
+            if (r.Value.Version >= new Version(1, 3)) return a.Value.Version >= new Version(4, 6, 0);
+            if (r.Value.Version >= new Version(1, 2)) return a.Value.Version >= new Version(4, 5, 1);
+            return a.Value.Version >= new Version(4, 5, 0);
+        }
         return false;
     }
 

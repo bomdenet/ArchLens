@@ -1675,7 +1675,18 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
                 {
                     foreach (var method in CollectProjectMethods(type, entryPointMethod))
                     {
-                        knownMethodIds.Add(GetCanonicalMethodNodeId(method, item.NormalizedName));
+                        var impl = SymbolDependencyExtractor.ResolveImplementation(method);
+                        var isDelegateInvoke = type.TypeKind == Microsoft.CodeAnalysis.TypeKind.Delegate &&
+                                               SymbolEqualityComparer.Default.Equals(type.DelegateInvokeMethod, impl);
+                        if (!options.IncludeGeneratedCode &&
+                            !isDelegateInvoke &&
+                            impl.DeclaringSyntaxReferences.Length > 0 &&
+                            impl.DeclaringSyntaxReferences.All(r => GeneratedCodeClassifier.IsGeneratedSyntaxTree(r.SyntaxTree)) &&
+                            !IsAuthoredRazorCodeMethod(impl))
+                        {
+                            continue;
+                        }
+                        knownMethodIds.Add(GetCanonicalMethodNodeId(impl, item.NormalizedName));
                     }
                 }
             }
@@ -2835,6 +2846,11 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
             typeMetadata["hasEndpointMethods"] = "true";
         }
 
+        if (HasMethodWithAnyAttribute(type, RuntimeEntryMethodAttrNames))
+        {
+            typeMetadata["hasRuntimeEntryMethods"] = "true";
+        }
+
         if (entryPointMethod is not null && SymbolEqualityComparer.Default.Equals(entryPointMethod.ContainingType, type))
         {
             typeMetadata["isEntryPointMain"] = "true";
@@ -2884,9 +2900,14 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
             typeMetadata["isDataType"] = "true";
         }
 
-        var containingTypeId = type.ContainingType is not null
-            ? GetCanonicalTypeNodeId(type.ContainingType, projectName)
-            : null;
+        string? containingTypeId = null;
+        if (type.ContainingType is not null)
+        {
+            var rawOuterId = GetCanonicalTypeNodeId(type.ContainingType, projectName);
+            containingTypeId = collidingTypeIds?.Contains(rawOuterId) == true
+                ? $"{projectName}::{rawOuterId}"
+                : rawOuterId;
+        }
 
         nodes.Add(new CodeNode(
             Id: typeId,
@@ -2914,7 +2935,7 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
 
         if (options.IncludeMethods)
         {
-            var (interfaceImplMethods, externalInterfaceImplMethods) = CollectInterfaceImplementationContracts(type, knownTypeIds);
+            var (interfaceImplMethods, externalInterfaceImplMethods) = CollectInterfaceImplementationContracts(type, knownTypeIds, projectNameByAssemblyName);
             var debuggerDisplayMethods = SymbolDependencyExtractor.CollectDebuggerDisplayMethodNames(type);
 
             foreach (var method in CollectProjectMethods(type, entryPointMethod))
@@ -2972,7 +2993,7 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
                             SymbolDependencyExtractor.AddEdge(edgeAggregator, methodId, baseMethodId, DependencyKind.Inherits, null);
                         }
                         if (baseMethod.ContainingType is { } baseContainingType &&
-                            !IsInSolutionType(baseContainingType, knownTypeIds))
+                            !IsInSolutionType(baseContainingType, knownTypeIds, projectNameByAssemblyName))
                         {
                             implementsExternalContract = true;
                         }
@@ -2983,7 +3004,7 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
                 {
                     methodMeta["implementsInterface"] = "true";
                     if (externalInterfaceImplMethods.Contains(impl) ||
-                        impl.ExplicitInterfaceImplementations.Any(e => e.ContainingType is { } ect && !IsInSolutionType(ect, knownTypeIds)))
+                        impl.ExplicitInterfaceImplementations.Any(e => e.ContainingType is { } ect && !IsInSolutionType(ect, knownTypeIds, projectNameByAssemblyName)))
                     {
                         implementsExternalContract = true;
                     }
@@ -3107,13 +3128,14 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
 
     private static (HashSet<ISymbol> AllImpls, HashSet<ISymbol> ExternalImpls) CollectInterfaceImplementationContracts(
         INamedTypeSymbol type,
-        HashSet<string> knownTypeIds)
+        HashSet<string> knownTypeIds,
+        IReadOnlyDictionary<string, string>? projectNameByAssemblyName = null)
     {
         var allImpls = new HashSet<ISymbol>(SymbolEqualityComparer.Default);
         var externalImpls = new HashSet<ISymbol>(SymbolEqualityComparer.Default);
         foreach (var iface in type.AllInterfaces)
         {
-            var isExternalIface = !IsInSolutionType(iface, knownTypeIds);
+            var isExternalIface = !IsInSolutionType(iface, knownTypeIds, projectNameByAssemblyName);
             foreach (var member in iface.GetMembers().OfType<IMethodSymbol>())
             {
                 var impl = type.FindImplementationForInterfaceMember(member);
@@ -3130,9 +3152,29 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
         return (allImpls, externalImpls);
     }
 
-    private static bool IsInSolutionType(INamedTypeSymbol type, HashSet<string> knownTypeIds) =>
-        knownTypeIds.Contains(SymbolDependencyExtractor.GetTypeId(type)) ||
-        knownTypeIds.Contains(SymbolDependencyExtractor.GetTypeId(type.OriginalDefinition));
+    private static bool IsInSolutionType(
+        INamedTypeSymbol type,
+        HashSet<string> knownTypeIds,
+        IReadOnlyDictionary<string, string>? projectNameByAssemblyName = null)
+    {
+        var rawId = SymbolDependencyExtractor.GetTypeId(type);
+        if (knownTypeIds.Contains(rawId)) return true;
+        var origId = SymbolDependencyExtractor.GetTypeId(type.OriginalDefinition);
+        if (knownTypeIds.Contains(origId)) return true;
+
+        if (projectNameByAssemblyName is not null &&
+            type.OriginalDefinition.ContainingAssembly?.Name is { } asmName &&
+            projectNameByAssemblyName.TryGetValue(asmName, out var projName))
+        {
+            if (knownTypeIds.Contains($"{projName}::{rawId}") ||
+                knownTypeIds.Contains($"{projName}::{origId}"))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 
     private static string FormatAttributes(ISymbol symbol)
     {
@@ -3142,6 +3184,12 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
             .Distinct(StringComparer.Ordinal);
         return string.Join(",", attrs);
     }
+
+    private static readonly HashSet<string> RuntimeEntryMethodAttrNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "ModuleInitializerAttribute", "ModuleInitializer",
+        "UnmanagedCallersOnlyAttribute", "UnmanagedCallersOnly"
+    };
 
     private static readonly HashSet<string> TestMethodAttrNames = new(StringComparer.OrdinalIgnoreCase)
     {

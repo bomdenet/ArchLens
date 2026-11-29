@@ -43,8 +43,7 @@ public sealed class FeedbackOutbox(FeedbackOptions options)
                 var fileName = string.Create(
                     CultureInfo.InvariantCulture,
                     $"{report.CreatedAtUtc:yyyyMMddTHHmmssfff}-{report.Fingerprint}.json");
-                Write(Path.Combine(DirectoryPath, fileName), new PendingFeedback(report, 0, lastError));
-                return true;
+                return Write(Path.Combine(DirectoryPath, fileName), new PendingFeedback(report, 0, lastError));
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
@@ -141,7 +140,10 @@ public sealed class FeedbackOutbox(FeedbackOptions options)
     {
         try
         {
-            return JsonSerializer.Deserialize<PendingFeedback>(File.ReadAllText(path), JsonOptions);
+            var pending = JsonSerializer.Deserialize<PendingFeedback>(File.ReadAllText(path), JsonOptions);
+            return pending?.Report is null || string.IsNullOrWhiteSpace(pending.Report.Fingerprint)
+                ? null
+                : pending;
         }
         catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
         {
@@ -149,15 +151,20 @@ public sealed class FeedbackOutbox(FeedbackOptions options)
         }
     }
 
-    private void Write(string path, PendingFeedback pending)
+    private bool Write(string path, PendingFeedback pending)
     {
+        var tempPath = $"{path}.{Guid.NewGuid():N}.tmp";
         try
         {
-            File.WriteAllText(path, JsonSerializer.Serialize(pending, JsonOptions));
+            File.WriteAllText(tempPath, JsonSerializer.Serialize(pending, JsonOptions));
+            File.Move(tempPath, path, overwrite: true);
+            return true;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
+            TryDelete(tempPath);
             // Feedback must never break analysis; the caller reports the queue state, not an I/O stack trace.
+            return false;
         }
     }
 

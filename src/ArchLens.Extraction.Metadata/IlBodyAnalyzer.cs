@@ -72,7 +72,9 @@ internal static class IlBodyAnalyzer
             branches++;
         }
 
-        var hasComputeStringHash = false;
+        var hashLocalSlots = new HashSet<int>();
+        var justComputedStringHash = false;
+        var lastLoadedHashValue = false;
         var lastCalledMethod = string.Empty;
         var lastOpcodeWasHashConst = false;
         var skippedStateMachineDispatch = false;
@@ -102,7 +104,7 @@ internal static class IlBodyAnalyzer
 
             if (IsShortConditionalBranch(opcode))
             {
-                if (!inFinally && ShouldCountConditionalBranch(opcode, isStateMachine, hasComputeStringHash, lastCalledMethod, lastOpcodeWasHashConst, lastLoadedStateValue))
+                if (!inFinally && ShouldCountConditionalBranch(opcode, isStateMachine, lastLoadedHashValue, lastCalledMethod, lastOpcodeWasHashConst, lastLoadedStateValue))
                 {
                     branches++;
                 }
@@ -110,11 +112,13 @@ internal static class IlBodyAnalyzer
                 lastOpcodeWasHashConst = false;
                 lastLoadedStateValue = false;
                 justLoadedStateField = false;
+                justComputedStringHash = false;
+                lastLoadedHashValue = false;
                 SkipBytes(ref il, 1);
             }
             else if (IsLongConditionalBranch(opcode))
             {
-                if (!inFinally && ShouldCountConditionalBranch(opcode, isStateMachine, hasComputeStringHash, lastCalledMethod, lastOpcodeWasHashConst, lastLoadedStateValue))
+                if (!inFinally && ShouldCountConditionalBranch(opcode, isStateMachine, lastLoadedHashValue, lastCalledMethod, lastOpcodeWasHashConst, lastLoadedStateValue))
                 {
                     branches++;
                 }
@@ -122,6 +126,8 @@ internal static class IlBodyAnalyzer
                 lastOpcodeWasHashConst = false;
                 lastLoadedStateValue = false;
                 justLoadedStateField = false;
+                justComputedStringHash = false;
+                lastLoadedHashValue = false;
                 SkipBytes(ref il, 4);
             }
             else if (opcode == ILOpCode.Switch)
@@ -129,8 +135,8 @@ internal static class IlBodyAnalyzer
                 if (il.RemainingBytes < 4) break;
                 var count = il.ReadUInt32();
                 // Skip compiler-generated state dispatch switches in async/iterator MoveNext() (including nested try/finally resume switches),
-                // and skip hash-bucket switches emitted after ComputeStringHash (each string arm's op_Equality branch is counted).
-                var skipSwitch = (isStateMachine && (!skippedStateMachineDispatch || lastLoadedStateValue)) || hasComputeStringHash;
+                // and skip hash-bucket switches emitted directly on a ComputeStringHash value (each string arm's op_Equality branch is counted).
+                var skipSwitch = (isStateMachine && (!skippedStateMachineDispatch || lastLoadedStateValue)) || lastLoadedHashValue;
                 if (isStateMachine && !skippedStateMachineDispatch)
                 {
                     skippedStateMachineDispatch = true;
@@ -143,6 +149,8 @@ internal static class IlBodyAnalyzer
                 lastOpcodeWasHashConst = false;
                 lastLoadedStateValue = false;
                 justLoadedStateField = false;
+                justComputedStringHash = false;
+                lastLoadedHashValue = false;
                 var maxCount = (uint)(il.RemainingBytes / 4);
                 var safeCount = Math.Min(count, maxCount);
                 SkipBytes(ref il, (int)safeCount * 4);
@@ -160,7 +168,13 @@ internal static class IlBodyAnalyzer
                     lastCalledMethod = TryGetMethodName(token, reader) ?? string.Empty;
                     if (lastCalledMethod.Equals("ComputeStringHash", StringComparison.Ordinal))
                     {
-                        hasComputeStringHash = true;
+                        justComputedStringHash = true;
+                        lastLoadedHashValue = true;
+                    }
+                    else
+                    {
+                        justComputedStringHash = false;
+                        lastLoadedHashValue = false;
                     }
                     lastLoadedStateValue = false;
                     RecordIfLocalMethodOrProperty(token, reader, declaringTypeHandle, declaringTypeStructuralKey, baseTypeStructuralKey, localFields, localMethods);
@@ -168,6 +182,8 @@ internal static class IlBodyAnalyzer
                 else
                 {
                     lastCalledMethod = string.Empty;
+                    justComputedStringHash = false;
+                    lastLoadedHashValue = false;
                     if (opcode is ILOpCode.Ldfld or ILOpCode.Ldflda or ILOpCode.Stfld)
                     {
                         if (isStateMachine && opcode == ILOpCode.Ldfld)
@@ -204,9 +220,10 @@ internal static class IlBodyAnalyzer
                 if (il.RemainingBytes < 4) break;
                 var val = il.ReadInt32();
                 // Large 32-bit unsigned FNV-1a hash constants used by Roslyn's string-switch binary search tree
-                lastOpcodeWasHashConst = hasComputeStringHash && Math.Abs((long)val) > 65536;
+                lastOpcodeWasHashConst = lastLoadedHashValue && Math.Abs((long)val) > 65536;
                 lastCalledMethod = string.Empty;
                 justLoadedStateField = false;
+                justComputedStringHash = false;
             }
             else
             {
@@ -225,6 +242,32 @@ internal static class IlBodyAnalyzer
                         lastLoadedStateValue = false;
                     }
                     justLoadedStateField = false;
+                }
+
+                if (TryGetStlocIndex(opcode, il, out var storedHashSlot))
+                {
+                    if (justComputedStringHash || lastLoadedHashValue)
+                    {
+                        hashLocalSlots.Add(storedHashSlot);
+                    }
+                    else
+                    {
+                        hashLocalSlots.Remove(storedHashSlot);
+                    }
+                    justComputedStringHash = false;
+                }
+                else if (TryGetLdlocIndex(opcode, il, out var loadedHashSlot))
+                {
+                    lastLoadedHashValue = hashLocalSlots.Contains(loadedHashSlot);
+                    justComputedStringHash = false;
+                }
+                else if (opcode is not (ILOpCode.Dup or ILOpCode.Nop or ILOpCode.Sub or ILOpCode.Rem_un or ILOpCode.Ldc_i4_s or
+                         ILOpCode.Ldc_i4_0 or ILOpCode.Ldc_i4_1 or ILOpCode.Ldc_i4_2 or ILOpCode.Ldc_i4_3 or
+                         ILOpCode.Ldc_i4_4 or ILOpCode.Ldc_i4_5 or ILOpCode.Ldc_i4_6 or ILOpCode.Ldc_i4_7 or
+                         ILOpCode.Ldc_i4_8 or ILOpCode.Ldc_i4_m1 or ILOpCode.Ceq or ILOpCode.Cgt_un or ILOpCode.Clt_un))
+                {
+                    lastLoadedHashValue = false;
+                    justComputedStringHash = false;
                 }
 
                 // Preserve lastCalledMethod across simple stack/local store-load sequences (e.g. Debug builds: stloc; ldloc; brtrue)

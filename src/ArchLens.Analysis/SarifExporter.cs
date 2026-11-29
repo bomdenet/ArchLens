@@ -55,8 +55,10 @@ public static class SarifExporter
 
         var rulesById = new Dictionary<string, SarifReportingDescriptor>(StringComparer.Ordinal);
 
+        var violationRuleIds = new HashSet<string>(StringComparer.Ordinal);
         foreach (var v in violationList)
         {
+            violationRuleIds.Add(v.RuleId);
             if (!rulesById.ContainsKey(v.RuleId))
             {
                 rulesById[v.RuleId] = new SarifReportingDescriptor(
@@ -68,10 +70,11 @@ public static class SarifExporter
 
         foreach (var d in diagList)
         {
-            if (!rulesById.ContainsKey(d.Id))
+            var effectiveRuleId = violationRuleIds.Contains(d.Id) ? $"analyzer:{d.Id}" : d.Id;
+            if (!rulesById.ContainsKey(effectiveRuleId))
             {
-                rulesById[d.Id] = new SarifReportingDescriptor(
-                    Id: d.Id,
+                rulesById[effectiveRuleId] = new SarifReportingDescriptor(
+                    Id: effectiveRuleId,
                     ShortDescription: new SarifMessage(string.IsNullOrWhiteSpace(d.Title) ? d.Id : d.Title),
                     DefaultConfiguration: new SarifConfiguration(MapLevel(d.Severity)),
                     Properties: string.IsNullOrWhiteSpace(d.Category)
@@ -92,7 +95,7 @@ public static class SarifExporter
 
         void TryAddResult(string ruleId, string level, string message, SourceLocation? loc, string? projectName = null)
         {
-            var locations = BuildLocations(loc, originalUriBaseIds is not null ? "SRCROOT" : null);
+            var locations = BuildLocations(loc, originalUriBaseIds is not null ? "SRCROOT" : null, rootPath);
             var firstLoc = locations?[0].PhysicalLocation;
             var key = (ruleId, level, message, firstLoc?.ArtifactLocation.Uri, firstLoc?.Region.StartLine ?? 0, firstLoc?.Region.StartColumn ?? 0, projectName);
             if (seenResultKeys.Add(key))
@@ -116,7 +119,8 @@ public static class SarifExporter
 
         foreach (var d in diagList)
         {
-            TryAddResult(d.Id, MapLevel(d.Severity), d.Message, d.Location, d.ProjectName);
+            var effectiveRuleId = violationRuleIds.Contains(d.Id) ? $"analyzer:{d.Id}" : d.Id;
+            TryAddResult(effectiveRuleId, MapLevel(d.Severity), d.Message, d.Location, d.ProjectName);
         }
 
         var notifications = new List<SarifNotification>();
@@ -168,20 +172,68 @@ public static class SarifExporter
         _ => "note"
     };
 
-    private static List<SarifLocation>? BuildLocations(SourceLocation? loc, string? uriBaseId)
+    private static List<SarifLocation>? BuildLocations(SourceLocation? loc, string? uriBaseId, string? rootPath)
     {
         if (loc is null || string.IsNullOrWhiteSpace(loc.FilePath))
         {
             return null;
         }
 
-        var isAbsolute = Path.IsPathRooted(loc.FilePath);
-        var uri = EncodeArtifactUri(loc.FilePath);
+        var effectivePath = loc.FilePath;
+        var effectiveBaseId = uriBaseId;
+
+        if (!string.IsNullOrWhiteSpace(rootPath))
+        {
+            var fullRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(rootPath));
+            var cmp = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal;
+
+            if (Path.IsPathRooted(effectivePath))
+            {
+                try
+                {
+                    var fullFile = Path.GetFullPath(effectivePath);
+                    if (fullFile.StartsWith(fullRoot + Path.DirectorySeparatorChar, cmp))
+                    {
+                        effectivePath = Path.GetRelativePath(fullRoot, fullFile);
+                    }
+                    else
+                    {
+                        effectiveBaseId = null;
+                    }
+                }
+                catch
+                {
+                    effectiveBaseId = null;
+                }
+            }
+            else
+            {
+                var normRel = effectivePath.Replace('\\', '/');
+                if (normRel.StartsWith("../", StringComparison.Ordinal) || normRel == "..")
+                {
+                    // Per SARIF 2.1.0 §3.4.3/§3.4.4, avoid dot-segment relative URIs paired with uriBaseId.
+                    try
+                    {
+                        effectivePath = Path.GetFullPath(Path.Combine(fullRoot, effectivePath));
+                    }
+                    catch { }
+                    effectiveBaseId = null;
+                }
+            }
+        }
+        else if (Path.IsPathRooted(effectivePath))
+        {
+            effectiveBaseId = null;
+        }
+
+        var uri = EncodeArtifactUri(effectivePath);
         return
         [
             new SarifLocation(
                 new SarifPhysicalLocation(
-                    new SarifArtifactLocation(uri, isAbsolute ? null : uriBaseId),
+                    new SarifArtifactLocation(uri, Path.IsPathRooted(effectivePath) ? null : effectiveBaseId),
                     new SarifRegion(Math.Max(1, loc.Line), Math.Max(1, loc.Column))))
         ];
     }

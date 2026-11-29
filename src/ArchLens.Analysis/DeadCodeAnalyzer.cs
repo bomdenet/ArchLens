@@ -46,7 +46,7 @@ public sealed class DeadCodeAnalyzer
         HashSet<string>? inSolutionContractImplMethodIds = null;
         if (effectiveScope == NodeKind.Method)
         {
-            reachableTypes = ComputeReachableSet(graph, NodeKind.Type, detectors);
+            reachableTypes = ComputeReachableSet(graph, NodeKind.Type, detectors, acknowledged, excludePatterns);
             inSolutionContractImplMethodIds = WireInSolutionContractToImplEdges(graph, nodes, adjacency, reachableTypes);
         }
 
@@ -300,7 +300,7 @@ public sealed class DeadCodeAnalyzer
         HashSet<string> reachableTypes)
     {
         var methodIdsByOwnerAndSig = new Dictionary<(string OwnerId, string Sig), List<string>>();
-        var methodIdsByOwnerAndName = new Dictionary<(string OwnerId, string Name), List<string>>();
+        var methodIdsByOwnerAndNormNameArity = new Dictionary<(string OwnerId, string NormName, int ParamCount), List<string>>();
         foreach (var m in methodNodes)
         {
             if (string.IsNullOrEmpty(m.ContainingTypeId)) continue;
@@ -313,11 +313,12 @@ public sealed class DeadCodeAnalyzer
             }
             sigList.Add(m.Id);
 
-            var nameKey = (m.ContainingTypeId, m.Name);
-            if (!methodIdsByOwnerAndName.TryGetValue(nameKey, out var nameList))
+            var (normName, paramCount) = ExtractNormalizedNameAndArity(sig);
+            var nameArityKey = (m.ContainingTypeId, normName, paramCount);
+            if (!methodIdsByOwnerAndNormNameArity.TryGetValue(nameArityKey, out var nameList))
             {
                 nameList = [];
-                methodIdsByOwnerAndName[nameKey] = nameList;
+                methodIdsByOwnerAndNormNameArity[nameArityKey] = nameList;
             }
             nameList.Add(m.Id);
         }
@@ -378,9 +379,13 @@ public sealed class DeadCodeAnalyzer
                 {
                     matchedContractMethods.AddRange(exactMatches);
                 }
-                else if (methodIdsByOwnerAndName.TryGetValue((contractTypeId, m.Name), out var nameMatches))
+                else
                 {
-                    matchedContractMethods.AddRange(nameMatches);
+                    var (mNormName, mParamCount) = ExtractNormalizedNameAndArity(sig);
+                    if (methodIdsByOwnerAndNormNameArity.TryGetValue((contractTypeId, mNormName, mParamCount), out var nameMatches))
+                    {
+                        matchedContractMethods.AddRange(nameMatches);
+                    }
                 }
             }
 
@@ -640,7 +645,9 @@ public sealed class DeadCodeAnalyzer
     private static HashSet<string> ComputeReachableSet(
         CodeGraph graph,
         NodeKind scope,
-        IReadOnlyList<IEntryPointDetector> detectors)
+        IReadOnlyList<IEntryPointDetector> detectors,
+        IReadOnlyList<DeadCodeAcknowledgement>? acknowledged = null,
+        IReadOnlyList<string>? excludePatterns = null)
     {
         var nodes = graph.GetNodes(scope).ToList();
         var adjacency = graph.BuildAdjacency(scope);
@@ -649,6 +656,14 @@ public sealed class DeadCodeAnalyzer
         foreach (var node in nodes)
         {
             if (IsDetectedEntryPoint(detectors, node, graph))
+            {
+                seeds.Add(node.Id);
+                continue;
+            }
+
+            if (acknowledged is { Count: > 0 } &&
+                !(excludePatterns is { Count: > 0 } && GlobMatcher.MatchesAny(node.FullName, excludePatterns)) &&
+                FindMatchingAcknowledgement(node, acknowledged) is not null)
             {
                 seeds.Add(node.Id);
             }

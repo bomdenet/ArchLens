@@ -1,4 +1,5 @@
 using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 
 namespace ArchLens.Extraction.Roslyn;
@@ -87,7 +88,13 @@ public static class Lcom4Calculator
             {
                 continue;
             }
-            if (m.IsStatic || m.IsAbstract || m.IsImplicitlyDeclared)
+            if (m.IsStatic || m.IsAbstract || m.IsExtern || m.IsImplicitlyDeclared)
+            {
+                continue;
+            }
+
+            if (m.PartialDefinitionPart is null && m.PartialImplementationPart is null &&
+                m.DeclaringSyntaxReferences.All(r => r.GetSyntax() is MethodDeclarationSyntax { Body: null, ExpressionBody: null }))
             {
                 continue;
             }
@@ -464,13 +471,14 @@ public static class Lcom4Calculator
 
         foreach (var prop in type.GetMembers().OfType<IPropertySymbol>())
         {
-            if (prop.IsStatic || prop.DeclaringSyntaxReferences.Length == 0)
+            var effectiveProp = prop.PartialImplementationPart ?? prop;
+            if (effectiveProp.IsStatic || effectiveProp.DeclaringSyntaxReferences.Length == 0)
             {
                 continue;
             }
 
             var propKey = NormalizeSymbol(prop)!;
-            foreach (var syntaxRef in prop.DeclaringSyntaxReferences)
+            foreach (var syntaxRef in effectiveProp.DeclaringSyntaxReferences)
             {
                 if (!includeGenerated && GeneratedCodeClassifier.IsGeneratedSyntaxTree(syntaxRef.SyntaxTree))
                 {
@@ -599,8 +607,10 @@ public static class Lcom4Calculator
                     continue;
                 }
 
-                // Map interface calls on 'this' to explicit interface implementations if present
-                if (symbol is IMethodSymbol { ContainingType.TypeKind: Microsoft.CodeAnalysis.TypeKind.Interface } ifaceMethod)
+                // Map interface calls on 'this' (implicit or cast of 'this') to explicit interface implementations if present;
+                // never map calls on another receiver like `_inner.DoA()` in a decorator class.
+                if (symbol is IMethodSymbol { ContainingType.TypeKind: Microsoft.CodeAnalysis.TypeKind.Interface } ifaceMethod &&
+                    IsReceiverThisOrImplicit(node))
                 {
                     var impl = type.FindImplementationForInterfaceMember(ifaceMethod);
                     if (impl is not null)
@@ -616,25 +626,56 @@ public static class Lcom4Calculator
                 else if (instanceState.Contains(symbol))
                 {
                     RecordStateAccess(stateToMethods, symbol, methodIdx);
-                    if (propertyUnderlyingState.TryGetValue(symbol, out var underlying))
+                    if (propertyUnderlyingState.ContainsKey(symbol))
                     {
-                        foreach (var backing in underlying)
+                        var visitedState = new HashSet<ISymbol>(SymbolEqualityComparer.Default) { symbol };
+                        var stateQueue = new Queue<ISymbol>();
+                        stateQueue.Enqueue(symbol);
+                        while (stateQueue.Count > 0)
                         {
-                            RecordStateAccess(stateToMethods, backing, methodIdx);
+                            var currState = stateQueue.Dequeue();
+                            if (propertyUnderlyingState.TryGetValue(currState, out var underlying))
+                            {
+                                foreach (var backing in underlying)
+                                {
+                                    if (visitedState.Add(backing))
+                                    {
+                                        RecordStateAccess(stateToMethods, backing, methodIdx);
+                                        stateQueue.Enqueue(backing);
+                                    }
+                                }
+                            }
+                            if (propertyCalledMethods.TryGetValue(currState, out var propMethods))
+                            {
+                                foreach (var propMethodIdx in propMethods)
+                                {
+                                    dsu.Union(methodIdx, propMethodIdx);
+                                }
+                            }
+                            if (fieldPrimaryCtorLinks.TryGetValue(currState, out var ctorParams))
+                            {
+                                foreach (var paramSym in ctorParams)
+                                {
+                                    RecordStateAccess(stateToMethods, paramSym, methodIdx);
+                                }
+                            }
                         }
                     }
-                    if (propertyCalledMethods.TryGetValue(symbol, out var propMethods))
+                    else
                     {
-                        foreach (var propMethodIdx in propMethods)
+                        if (propertyCalledMethods.TryGetValue(symbol, out var propMethods))
                         {
-                            dsu.Union(methodIdx, propMethodIdx);
+                            foreach (var propMethodIdx in propMethods)
+                            {
+                                dsu.Union(methodIdx, propMethodIdx);
+                            }
                         }
-                    }
-                    if (fieldPrimaryCtorLinks.TryGetValue(symbol, out var ctorParams))
-                    {
-                        foreach (var paramSym in ctorParams)
+                        if (fieldPrimaryCtorLinks.TryGetValue(symbol, out var ctorParams))
                         {
-                            RecordStateAccess(stateToMethods, paramSym, methodIdx);
+                            foreach (var paramSym in ctorParams)
+                            {
+                                RecordStateAccess(stateToMethods, paramSym, methodIdx);
+                            }
                         }
                     }
                 }
@@ -701,6 +742,41 @@ public static class Lcom4Calculator
                 yield return node;
             }
         }
+    }
+
+    private static bool IsReceiverThisOrImplicit(SyntaxNode node)
+    {
+        if (node.Parent is MemberBindingExpressionSyntax)
+        {
+            return false;
+        }
+
+        if (node.Parent is MemberAccessExpressionSyntax ma && ma.Name == node)
+        {
+            ExpressionSyntax? receiver = ma.Expression;
+            while (receiver is not null)
+            {
+                switch (receiver)
+                {
+                    case ThisExpressionSyntax:
+                        return true;
+                    case ParenthesizedExpressionSyntax p:
+                        receiver = p.Expression;
+                        continue;
+                    case CastExpressionSyntax c:
+                        receiver = c.Expression;
+                        continue;
+                    case BinaryExpressionSyntax b when b.IsKind(SyntaxKind.AsExpression):
+                        receiver = b.Left;
+                        continue;
+                    default:
+                        return false;
+                }
+            }
+            return false;
+        }
+
+        return true;
     }
 
     private static bool IsNameofInvocation(SyntaxNode node) =>

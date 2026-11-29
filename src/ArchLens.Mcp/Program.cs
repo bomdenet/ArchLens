@@ -63,8 +63,8 @@ var serverVersion = typeof(ArchLensTools).Assembly
     ?? typeof(ArchLensTools).Assembly.GetName().Version?.ToString(3)
     ?? "0.6.0";
 
-// Feedback delivery is opt-in (ARCHLENS_FEEDBACK_TOKEN / GITHUB_TOKEN / ARCHLENS_FEEDBACK_URL); without one the
-// give_feedback tool reports "disabled" and writes nothing.
+// Feedback delivery defaults to the shared bomdenet intake (opt-out via ARCHLENS_FEEDBACK_MODE=off;
+// override via ARCHLENS_FEEDBACK_URL or ARCHLENS_FEEDBACK_TOKEN for direct GitHub Issues).
 var feedbackOptions = FeedbackOptions.FromEnvironment();
 builder.Services.AddSingleton(feedbackOptions);
 builder.Services.AddSingleton<FeedbackOutbox>();

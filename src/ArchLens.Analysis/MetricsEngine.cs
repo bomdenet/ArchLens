@@ -14,6 +14,23 @@ public sealed class MetricsEngine
         _customCalculators = customCalculators?.ToList() ?? [];
     }
 
+    internal HashSet<string> GetRegisteredCustomMetricNames(IEnumerable<ICustomMetricCalculator>? extraCalculators = null)
+    {
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var calc in _customCalculators)
+        {
+            if (!string.IsNullOrWhiteSpace(calc.MetricName)) names.Add(calc.MetricName);
+        }
+        if (extraCalculators is not null)
+        {
+            foreach (var calc in extraCalculators)
+            {
+                if (!string.IsNullOrWhiteSpace(calc.MetricName)) names.Add(calc.MetricName);
+            }
+        }
+        return names;
+    }
+
     public IReadOnlyDictionary<string, NodeMetrics> CalculateTypeMetrics(
         CodeGraph graph,
         IEnumerable<ICustomMetricCalculator>? extraCalculators = null)

@@ -92,7 +92,7 @@ public sealed class ArchLensTools(
         }, cancellationToken);
 
     [McpServerTool(Name = "hotspots", Title = "Architectural Hotspots", ReadOnly = false, Destructive = false, Idempotent = true, OpenWorld = false)]
-    [Description("Find top architectural hotspots (cyclomatic/cognitive complexity, LCOM4 cohesion, coupling, god classes, unstable namespaces, bloated constructors, or custom plugin metrics). Returns compact sort-tailored JSON fields by default (e.g. 'maxMethodComplexity'/'complexity' for complexity, 'maxMethodCognitive'/'cognitive' for cognitive); pass fields='all' or explicit full metric field names (e.g. 'cognitiveComplexity,maxMethodCognitiveComplexity,lineCount,location') for full names. Note: 'complexity' and 'cognitive' rank by peak method complexity, whereas 'total_complexity'/'total_cognitive' rank by type total. Cold scope='method' extraction on healthy large solutions takes ~30-90s (unrestored/degraded repos can take longer; cached thereafter).")]
+    [Description("Find top architectural hotspots (cyclomatic/cognitive complexity, LCOM4 cohesion, coupling, god classes, unstable namespaces, bloated constructors, or custom plugin metrics). Returns compact sort-tailored JSON fields by default (e.g. 'maxMethodComplexity'/'cyclomaticComplexity' for complexity, 'maxMethodCognitive'/'cognitive' for cognitive); pass fields='all' or explicit full metric field names (e.g. 'cognitiveComplexity,maxMethodCognitiveComplexity,lineCount,location') for full names. Note: 'complexity' and 'cognitive' rank by peak method complexity, whereas 'total_complexity'/'total_cognitive' rank by type total. Cold scope='method' extraction on healthy large solutions takes ~30-90s (unrestored/degraded repos can take longer; cached thereafter).")]
     public Task<CallToolResult> GetHotspotsAsync(
         [Description("Path to .slnx, .sln, .csproj, .dll, .exe, or repository/subdirectory/binary directory.")] string path,
         [Description("Metric to rank by: 'complexity' (default, peak method CC), 'total_complexity', 'god_class' (type scope only), 'cognitive' (peak method cognitive), 'total_cognitive', 'lcom4' (type scope only), 'coupling', 'afferent', 'instability', 'distance' (namespace scope only), 'lines', 'ctor' (type scope only), or any custom plugin metric name.")] string sortBy = "complexity",
@@ -493,7 +493,7 @@ public sealed class ArchLensTools(
         [Description("Path to .slnx, .sln, .csproj, .dll, .exe, or repository/subdirectory/binary directory.")] string path,
         [Description("Full type/method name (e.g. 'ArchLens.Analysis.CycleDetector') or short class name.")] string symbol,
         [Description("Optional comma-separated top-level fields to return (e.g. 'metrics,outgoingDependencies,incomingDependents' or 'all').")] string? fields = null,
-        [Description("Maximum outgoing/incoming dependencies to return per direction (default: 50).")] int maxEdges = 50,
+        [Description("Maximum outgoing/incoming dependencies to return per direction (default: 50, max: 200).")] int maxEdges = 50,
         [Description("Zero-based pagination offset for outgoingDependencies (default: 0).")] int offset = 0,
         [Description("Zero-based pagination offset for incomingDependents (default: 0, independent of 'offset').")] int? incomingOffset = null,
         [Description("Set true to force a full reload from disk.")] bool refresh = false,
@@ -638,13 +638,24 @@ public sealed class ArchLensTools(
             {
                 throw new ArgumentException("Cannot combine saveBaseline: true and resetBaseline: true in the same call. Pass only one.");
             }
+            if (resetBaseline && !string.IsNullOrWhiteSpace(baselineFile))
+            {
+                throw new ArgumentException("Cannot combine resetBaseline: true with baselineFile. Omit baselineFile to reset the in-memory session baseline, or use saveBaseline: true to overwrite a baseline file.");
+            }
 
-            // Validate explicit baselineFile BEFORE loading the workspace so a failed diff never establishes an implicit session baseline.
+            // Validate explicit baselineFile (and saveBaseline target path) BEFORE loading the workspace so a failed diff never triggers extraction or establishes an implicit baseline.
+            var workspaceRoot = ResolveTargetWorkspaceRoot(path);
+            if (saveBaseline)
+            {
+                ResolveWorkspaceBaselineSavePath(
+                    !string.IsNullOrWhiteSpace(baselineFile) ? baselineFile : BaselineStore.DefaultFileName,
+                    workspaceRoot);
+            }
+
             ArchitectureSnapshot? explicitBaseline = null;
             string? explicitBaselinePath = null;
             if (!string.IsNullOrWhiteSpace(baselineFile))
             {
-                var workspaceRoot = ResolveTargetWorkspaceRoot(path);
                 var resolved = Path.IsPathRooted(baselineFile)
                     ? Path.GetFullPath(baselineFile)
                     : Path.GetFullPath(Path.Combine(workspaceRoot, baselineFile));
@@ -692,7 +703,7 @@ public sealed class ArchLensTools(
             ArchitectureSnapshot? discoveredBaseline = null;
             string? discoveredBaselinePath = null;
             if (explicitBaseline is null && !saveBaseline && !resetBaseline && !hasExplicitSessionBaseline &&
-                BaselineStore.DiscoverBaselineFile(path) is { } discPath)
+                (BaselineStore.DiscoverBaselineFile(workspaceRoot) ?? BaselineStore.DiscoverBaselineFile(path)) is { } discPath)
             {
                 discoveredBaseline = BaselineStore.Load(discPath);
                 discoveredBaselinePath = discPath;
@@ -851,9 +862,7 @@ public sealed class ArchLensTools(
         }
         else if (Directory.Exists(full))
         {
-            var hasSource = Directory.GetFiles(full, "*.slnx", SearchOption.TopDirectoryOnly).Length > 0 ||
-                            Directory.GetFiles(full, "*.sln", SearchOption.TopDirectoryOnly).Length > 0 ||
-                            Directory.GetFiles(full, "*.csproj", SearchOption.TopDirectoryOnly).Length > 0;
+            var hasSource = new RoslynCodeGraphExtractor().CanHandle(full);
             var hasBinaries = Directory.GetFiles(full, "*.dll", SearchOption.TopDirectoryOnly).Length > 0 ||
                               Directory.GetFiles(full, "*.exe", SearchOption.TopDirectoryOnly).Length > 0;
             if (!hasSource && hasBinaries)
@@ -869,6 +878,19 @@ public sealed class ArchLensTools(
         if (string.IsNullOrWhiteSpace(targetPath))
         {
             return Directory.GetCurrentDirectory();
+        }
+
+        try
+        {
+            var resolvedTarget = RoslynCodeGraphExtractor.ResolveTargetFile(targetPath);
+            if (!string.IsNullOrWhiteSpace(resolvedTarget) && File.Exists(resolvedTarget))
+            {
+                return Path.GetDirectoryName(resolvedTarget) ?? Directory.GetCurrentDirectory();
+            }
+        }
+        catch
+        {
+            // Fall back to direct path resolution when targetPath is non-Roslyn (e.g. binaries or synthetic tests)
         }
 
         var full = Path.GetFullPath(targetPath);
@@ -1166,7 +1188,8 @@ public sealed class ArchLensTools(
         }
         else if (rules.Count == 0)
         {
-            var discoveredPath = YamlRuleSetProvider.DiscoverConfigFile(targetPath);
+            var discoveredPath = YamlRuleSetProvider.DiscoverConfigFile(ResolveTargetWorkspaceRoot(targetPath))
+                ?? YamlRuleSetProvider.DiscoverConfigFile(targetPath);
             if (discoveredPath is not null)
             {
                 var provider = ruleProviders.FirstOrDefault(p => p.CanLoad(discoveredPath));

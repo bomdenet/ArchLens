@@ -307,7 +307,7 @@ public static class GraphVisualizer
         text.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\r", " ").Replace("\n", " ");
 
     private static string EscapeStructurizr(string text) =>
-        text.Replace("\"", "'").Replace("\r", " ").Replace("\n", " ");
+        text.Replace("\\", "\\\\").Replace("\"", "'").Replace("\r", " ").Replace("\n", " ");
 
     private static string SanitizeComment(string text) =>
         text.Replace("\r", " ").Replace("\n", " ").Replace("\u0085", " ").Replace("\u2028", " ").Replace("\u2029", " ");

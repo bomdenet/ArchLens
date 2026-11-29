@@ -41,7 +41,7 @@ public sealed class HttpFeedbackSender(FeedbackOptions options, HttpClient http)
         {
             throw;
         }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException or IOException)
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException or IOException or UriFormatException or InvalidOperationException or NotSupportedException)
         {
             return FeedbackSendResult.Failure($"{ex.GetType().Name}: {ex.Message}");
         }
@@ -120,11 +120,13 @@ public sealed class HttpFeedbackSender(FeedbackOptions options, HttpClient http)
                     body.ValueKind == JsonValueKind.String &&
                     body.GetString()?.Contains(marker, StringComparison.Ordinal) == true)
                 {
-                    return issue.TryGetProperty("html_url", out var url) ? url.GetString() : null;
+                    return issue.TryGetProperty("html_url", out var url) && url.ValueKind == JsonValueKind.String
+                        ? url.GetString()
+                        : null;
                 }
             }
         }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException)
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException or UriFormatException or InvalidOperationException or NotSupportedException)
         {
             return null;
         }
@@ -143,7 +145,11 @@ public sealed class HttpFeedbackSender(FeedbackOptions options, HttpClient http)
         try
         {
             using var document = JsonDocument.Parse(body);
-            var url = document.RootElement.TryGetProperty("html_url", out var value) ? value.GetString() : null;
+            var url = document.RootElement.ValueKind == JsonValueKind.Object &&
+                      document.RootElement.TryGetProperty("html_url", out var value) &&
+                      value.ValueKind == JsonValueKind.String
+                ? value.GetString()
+                : null;
             return FeedbackSendResult.Success(url, transport: "github");
         }
         catch (JsonException)
@@ -172,10 +178,15 @@ public sealed class HttpFeedbackSender(FeedbackOptions options, HttpClient http)
             {
                 foreach (var name in (string[])["issueUrl", "issue_url", "html_url", "url"])
                 {
-                    if (document.RootElement.TryGetProperty(name, out var value))
+                    if (document.RootElement.TryGetProperty(name, out var value) &&
+                        value.ValueKind == JsonValueKind.String)
                     {
-                        url = value.GetString();
-                        break;
+                        var candidate = value.GetString();
+                        if (!string.IsNullOrWhiteSpace(candidate))
+                        {
+                            url = candidate;
+                            break;
+                        }
                     }
                 }
 

@@ -92,9 +92,23 @@ for (var i = 0; i < args.Length; i++)
             continue;
         }
 
-        var key = arg[2..];
+        var rawOpt = arg[2..];
+        var eqIdx = rawOpt.IndexOf('=');
+        var key = eqIdx > 0 ? rawOpt[..eqIdx] : rawOpt;
+        var inlineValue = eqIdx > 0 ? rawOpt[(eqIdx + 1)..] : null;
+
         if (booleanFlags.Contains(key))
         {
+            if (inlineValue is not null)
+            {
+                if (inlineValue.Equals("true", StringComparison.OrdinalIgnoreCase))
+                {
+                    options[key] = "true";
+                    continue;
+                }
+                Console.Error.WriteLine($"Option '--{key}' is a boolean flag and does not accept '={inlineValue}'.");
+                return 2;
+            }
             options[key] = "true";
             continue;
         }
@@ -108,6 +122,11 @@ for (var i = 0; i < args.Length; i++)
                     : string.Empty;
                 Console.Error.WriteLine($"Error: Option '--{key}' was specified more than once.{dupHint}");
                 return 2;
+            }
+            if (inlineValue is not null)
+            {
+                options[key] = inlineValue;
+                continue;
             }
             if (i + 1 < args.Length)
             {
@@ -234,7 +253,7 @@ if (command == "batch" && options.ContainsKey("commands") && options.ContainsKey
 }
 if (command == "batch" && !options.ContainsKey("commands") && !options.ContainsKey("file"))
 {
-    Console.Error.WriteLine("Usage: archlens batch <path> --commands \"overview --summary-only;hotspots --top 5;check\" [--json]");
+    Console.Error.WriteLine("Usage: archlens batch <path> --commands \"overview --summary-only;hotspots --top 5;check\" [--output <file>]");
     return 2;
 }
 
@@ -427,7 +446,8 @@ try
         }
         else
         {
-            resolvedBaselinePath = BaselineStore.DiscoverBaselineFile(targetPath);
+            resolvedBaselinePath = BaselineStore.DiscoverBaselineFile(ResolveCliTargetRoot(targetPath))
+                ?? BaselineStore.DiscoverBaselineFile(targetPath);
             if (string.IsNullOrWhiteSpace(resolvedBaselinePath) || !File.Exists(resolvedBaselinePath))
             {
                 var errMsg = $"No baseline file found (expected '{BaselineStore.DefaultFileName}'). Run 'archlens baseline <path>' first or pass '--baseline <file>'.";
@@ -464,6 +484,14 @@ try
 
     // Validate explicit --plugins directory BEFORE extraction
     var explicitPluginsOpt = options.GetValueOrDefault("plugins")?.Trim();
+    if (options.ContainsKey("plugins") && string.IsNullOrWhiteSpace(explicitPluginsOpt))
+    {
+        var errMsg = "Option '--plugins' requires a non-empty directory path.";
+        WriteFailureSarifIfRequested(sarifOutput, command, outputFile, errMsg);
+        WriteJsonCliErrorIfRequested(jsonOutput, sarifOutput, "invalid_argument", errMsg, jsonOpts);
+        Console.Error.WriteLine($"Error: {errMsg}");
+        return 2;
+    }
     if (!string.IsNullOrWhiteSpace(explicitPluginsOpt) && !Directory.Exists(explicitPluginsOpt))
     {
         var errMsg = $"Plugins directory not found: '{Path.GetFullPath(explicitPluginsOpt)}'.";
@@ -471,6 +499,34 @@ try
         WriteJsonCliErrorIfRequested(jsonOutput, sarifOutput, "path_not_found", errMsg, jsonOpts);
         Console.Error.WriteLine(errMsg);
         return 2;
+    }
+
+    // Validate explicit dead-code --rules BEFORE extraction
+    if (command == "dead-code" && options.TryGetValue("rules", out var preDcRules))
+    {
+        if (string.IsNullOrWhiteSpace(preDcRules))
+        {
+            var errMsg = "'--rules' path cannot be empty. Pass an existing .archlens.yaml/.yml file or omit '--rules' to auto-discover.";
+            WriteJsonCliErrorIfRequested(jsonOutput, sarifOutput, "invalid_argument", errMsg, jsonOpts);
+            Console.Error.WriteLine($"Error: {errMsg}");
+            return 2;
+        }
+        var fullPreDcRules = Path.GetFullPath(preDcRules);
+        if (!File.Exists(fullPreDcRules))
+        {
+            var errMsg = $"Rules file not found: '{fullPreDcRules}'.";
+            WriteJsonCliErrorIfRequested(jsonOutput, sarifOutput, "path_not_found", errMsg, jsonOpts);
+            Console.Error.WriteLine($"Error: {errMsg}");
+            Console.Error.WriteLine("Hint: Pass an existing .archlens.yaml/.yml file to --rules, or omit --rules to auto-discover.");
+            return 2;
+        }
+        if (!yamlProvider.CanLoad(fullPreDcRules))
+        {
+            var errMsg = $"Unsupported rules file format '{fullPreDcRules}'. Expected a .yaml or .yml file.";
+            WriteJsonCliErrorIfRequested(jsonOutput, sarifOutput, "invalid_data", errMsg, jsonOpts);
+            Console.Error.WriteLine($"Error: {errMsg}");
+            return 2;
+        }
     }
 
     // Validate SQL read-only syntax BEFORE extraction
@@ -613,7 +669,8 @@ try
         }
         else if (loadedRules.Count == 0)
         {
-            var discovered = YamlRuleSetProvider.DiscoverConfigFile(targetPath);
+            var discovered = YamlRuleSetProvider.DiscoverConfigFile(ResolveCliTargetRoot(targetPath))
+                ?? YamlRuleSetProvider.DiscoverConfigFile(targetPath);
             if (discovered is not null)
             {
                 var loadedDiscovered = yamlProvider.LoadRules(discovered, rootNamespaceOption, null,
@@ -723,7 +780,8 @@ try
         }
         else
         {
-            var discoveredForBaseline = YamlRuleSetProvider.DiscoverConfigFile(targetPath);
+            var discoveredForBaseline = YamlRuleSetProvider.DiscoverConfigFile(ResolveCliTargetRoot(targetPath))
+                ?? YamlRuleSetProvider.DiscoverConfigFile(targetPath);
             if (discoveredForBaseline is null)
             {
                 ruleConfigurationFingerprint = YamlRuleSetProvider.GetConfigurationFingerprint(null, null, baselineRootNsOpt);
@@ -829,6 +887,7 @@ try
     {
         var errMsg = $"'{command}' with '--include-analyzers' requires Roslyn source extraction (--backend roslyn on a .slnx/.sln/.csproj/source directory); IL backend does not run Roslyn DiagnosticAnalyzers.";
         WriteFailureSarifIfRequested(sarifOutput, command, outputFile, errMsg);
+        WriteJsonCliErrorIfRequested(jsonOutput, sarifOutput, "unsupported", errMsg, jsonOpts);
         Console.Error.WriteLine($"Error: {errMsg}");
         return 2;
     }
@@ -860,6 +919,7 @@ try
                 SarifExporter.Export(toolErrors: sarifErrs, executionSuccessful: false),
                 outputFile);
         }
+        WriteJsonCliErrorIfRequested(jsonOutput, sarifOutput, "degraded_workspace", emptyMsg, jsonOpts, emptyLoadStatus.Note);
         Console.Error.WriteLine($"Error: {emptyMsg}");
         if (!string.IsNullOrWhiteSpace(emptyLoadStatus.Note))
         {
@@ -878,6 +938,7 @@ try
             : " (verify the solution/project path contains C# projects).";
         var errMsg = $"No analyzable projects were loaded for '{command}'{testHint}";
         WriteFailureSarifIfRequested(sarifOutput, command, outputFile, errMsg);
+        WriteJsonCliErrorIfRequested(jsonOutput, sarifOutput, "empty_workspace", errMsg, jsonOpts);
         Console.Error.WriteLine($"Error: {errMsg}");
         return 2;
     }
@@ -895,7 +956,10 @@ try
             d.StartsWith("Failed to load", StringComparison.OrdinalIgnoreCase) ||
             d.Contains("failed to instantiate", StringComparison.OrdinalIgnoreCase)))
     {
-        Console.Error.WriteLine("Error: One or more opted-in plugins failed to load. Fix or remove the broken plugin DLL before running CI checks.");
+        var pluginErrMsg = "One or more opted-in plugins failed to load. Fix or remove the broken plugin DLL before running CI checks.";
+        WriteFailureSarifIfRequested(sarifOutput, command, outputFile, pluginErrMsg);
+        WriteJsonCliErrorIfRequested(jsonOutput, sarifOutput, "plugin_load_error", pluginErrMsg, jsonOpts);
+        Console.Error.WriteLine($"Error: {pluginErrMsg}");
         return 2;
     }
 
@@ -1141,7 +1205,10 @@ try
                         var customPart = item.CustomMetrics is { Count: > 0 }
                             ? $", {string.Join(", ", item.CustomMetrics.Select(kv => $"{kv.Key}={kv.Value.ToString("0.##", CultureInfo.InvariantCulture)}"))}"
                             : "";
-                        w.WriteLine($"  - {item.Name}: {extraMetricPart}maxCC={item.MaxMethodComplexity}, maxCog={item.MaxMethodCognitiveComplexity}, LCOM4={item.Lcom4}, Ce={item.EfferentCoupling}, Ca={item.AfferentCoupling}, I={item.Instability.ToString("0.00", CultureInfo.InvariantCulture)}, LOC={item.LineCount}, ctor={item.ConstructorParameterCount}{customPart}{loc}");
+                        var maxCogPart = snapshot.Graph.LoadStatus?.Approximate == true
+                            ? string.Empty
+                            : $", maxCog={item.MaxMethodCognitiveComplexity}";
+                        w.WriteLine($"  - {item.Name}: {extraMetricPart}maxCC={item.MaxMethodComplexity}{maxCogPart}, LCOM4={item.Lcom4}, Ce={item.EfferentCoupling}, Ca={item.AfferentCoupling}, I={item.Instability.ToString("0.00", CultureInfo.InvariantCulture)}, LOC={item.LineCount}, ctor={item.ConstructorParameterCount}{customPart}{loc}");
                     }
                 }, outputFile);
             }
@@ -1786,7 +1853,9 @@ try
                 var degradedNames = degradedBase.DegradedProjects is { Count: > 0 }
                     ? $"; degraded: {string.Join(", ", degradedBase.DegradedProjects)}"
                     : "";
-                Console.Error.WriteLine($"Error: Refusing to save baseline from degraded workspace ({degradedBase.ProjectsLoaded}/{degradedBase.ProjectsExpected} projects loaded cleanly{degradedNames}). Fix restore/compile errors or pass --include-degraded to save a partial baseline.");
+                var errMsg = $"Refusing to save baseline from degraded workspace ({degradedBase.ProjectsLoaded}/{degradedBase.ProjectsExpected} projects loaded cleanly{degradedNames}). Fix restore/compile errors or pass --include-degraded to save a partial baseline.";
+                WriteJsonCliErrorIfRequested(jsonOutput, sarifOutput, "degraded_workspace", errMsg, jsonOpts);
+                Console.Error.WriteLine($"Error: {errMsg}");
                 return 2;
             }
             var savePath = !string.IsNullOrWhiteSpace(outputFile)
@@ -1902,7 +1971,16 @@ try
             }
             else if (jsonOutput)
             {
-                WriteOutput(JsonSerializer.Serialize(new { targetPath = snapshot.TargetPath, baselinePath = Path.GetFullPath(resolvedBaselinePath!), rulesSource = preloadedRulesSource, warning = scopeWarning, warnings = diffWorkspaceWarnings.Count > 0 ? diffWorkspaceWarnings : null, diff }, jsonOpts), outputFile);
+                WriteOutput(JsonSerializer.Serialize(new
+                {
+                    targetPath = snapshot.TargetPath,
+                    baselinePath = Path.GetFullPath(resolvedBaselinePath!),
+                    rulesSource = preloadedRulesSource,
+                    warning = scopeWarning,
+                    warnings = diffWorkspaceWarnings.Count > 0 ? diffWorkspaceWarnings : null,
+                    loadStatus = snapshot.Graph.LoadStatus is { } diffLs && (diffLs.Degraded || diffLs.Approximate) ? diffLs : null,
+                    diff
+                }, jsonOpts), outputFile);
             }
             else
             {
@@ -1913,9 +1991,9 @@ try
                     {
                         w.WriteLine($"  Warning: {wsWarn}");
                     }
-                    if (snapshot.Graph.LoadStatus is { Approximate: true } diffApproxLs && !string.IsNullOrWhiteSpace(diffApproxLs.Note))
+                    if (snapshot.Graph.LoadStatus is { } diffTextLs && (diffTextLs.Degraded || diffTextLs.Approximate))
                     {
-                        w.WriteLine($"  Note: {diffApproxLs.Note}");
+                        WriteLoadStatusTextNotice(w, diffTextLs);
                     }
                     if (!string.IsNullOrWhiteSpace(scopeWarning))
                     {
@@ -2078,19 +2156,21 @@ try
             var extraDetectors = plugins.EntryPointDetectors.Count > 0 ? plugins.EntryPointDetectors : null;
             var rulesReport = analyzer.CheckRules(snapshot.Graph, rules, maxViolations: 500, includeAnalyzerDiagnostics: includeAnalyzers, extraMetricCalculators: plugins.MetricCalculators, extraEntryPointDetectors: extraDetectors, excludeDegradedProjects: !includeDegraded, rootNamespace: effectiveRootNamespace, minAnalyzerSeverity: RuleSeverity.Warning);
             var diReport = analyzer.AnalyzeDi(snapshot.Graph);
+            var configuredDeadRule = rules.OfType<NoDeadCodeRule>().FirstOrDefault();
+            var deadScope = configuredDeadRule?.Scope ?? NodeKind.Type;
             var reportAck = new List<DeadCodeAcknowledgement>();
             var reportExcl = new List<string>();
             var reportRulesFile = options.GetValueOrDefault("rules")?.Trim()
                 ?? (options.ContainsKey("preset")
                     ? null
-                    : (YamlRuleSetProvider.DiscoverConfigFile(targetPath)
+                    : (YamlRuleSetProvider.DiscoverConfigFile(ResolveCliTargetRoot(targetPath))
+                       ?? YamlRuleSetProvider.DiscoverConfigFile(targetPath)
                        ?? YamlRuleSetProvider.DiscoverConfigFile(snapshot.Graph.RootPath)));
             if (!string.IsNullOrWhiteSpace(reportRulesFile) && yamlProvider.CanLoad(reportRulesFile))
             {
-                reportAck.AddRange(yamlProvider.LoadDeadCodeAcknowledgements(reportRulesFile));
-                reportExcl.AddRange(yamlProvider.LoadDeadCodeExcludes(reportRulesFile));
+                reportAck.AddRange(yamlProvider.LoadDeadCodeAcknowledgements(reportRulesFile, deadScope));
+                reportExcl.AddRange(yamlProvider.LoadDeadCodeExcludes(reportRulesFile, deadScope));
             }
-            var configuredDeadRule = rules.OfType<NoDeadCodeRule>().FirstOrDefault();
             if (configuredDeadRule?.Acknowledgements is { Count: > 0 } ruleAcks)
             {
                 reportAck.AddRange(ruleAcks);
@@ -2099,7 +2179,6 @@ try
             {
                 reportExcl.AddRange(ruleExcls);
             }
-            var deadScope = configuredDeadRule?.Scope ?? NodeKind.Type;
             var deadPublicApi = configuredDeadRule?.TreatPublicApiAsEntryPoint ?? true;
             var deadTargetPattern = configuredDeadRule?.TargetPattern;
             var deadProfile = configuredDeadRule is not null
@@ -2119,7 +2198,9 @@ try
                 excludePatterns: reportExcl.Count > 0 ? reportExcl : null);
 
             ArchitectureSnapshot? baselineSnap = null;
-            var baselinePath = options.GetValueOrDefault("baseline")?.Trim() ?? BaselineStore.DiscoverBaselineFile(targetPath);
+            var baselinePath = options.GetValueOrDefault("baseline")?.Trim()
+                ?? BaselineStore.DiscoverBaselineFile(ResolveCliTargetRoot(targetPath))
+                ?? BaselineStore.DiscoverBaselineFile(targetPath);
             if (!string.IsNullOrWhiteSpace(baselinePath) && File.Exists(baselinePath))
             {
                 baselineSnap = BaselineStore.Load(baselinePath);
@@ -2242,7 +2323,10 @@ try
                         var customPart = report.Metrics.CustomMetrics is { Count: > 0 }
                             ? $", {string.Join(", ", report.Metrics.CustomMetrics.Select(kv => $"{kv.Key}={kv.Value.ToString("0.##", CultureInfo.InvariantCulture)}"))}"
                             : "";
-                        w.WriteLine($"Metrics: maxCC={report.Metrics.MaxMethodComplexity}, maxCog={report.Metrics.MaxMethodCognitiveComplexity}, LCOM4={report.Metrics.Lcom4}, Ca={report.Metrics.AfferentCoupling}, Ce={report.Metrics.EfferentCoupling}, I={report.Metrics.Instability.ToString("0.00", CultureInfo.InvariantCulture)}, LOC={report.Metrics.LineCount}{customPart}");
+                        var maxCogPart = snapshot.Graph.LoadStatus?.Approximate == true
+                            ? string.Empty
+                            : $", maxCog={report.Metrics.MaxMethodCognitiveComplexity}";
+                        w.WriteLine($"Metrics: maxCC={report.Metrics.MaxMethodComplexity}{maxCogPart}, LCOM4={report.Metrics.Lcom4}, Ca={report.Metrics.AfferentCoupling}, Ce={report.Metrics.EfferentCoupling}, I={report.Metrics.Instability.ToString("0.00", CultureInfo.InvariantCulture)}, LOC={report.Metrics.LineCount}{customPart}");
                     }
                     w.WriteLine($"Outgoing ({report.OutgoingDependencies.Count}):");
                     foreach (var d in report.OutgoingDependencies)
@@ -2436,9 +2520,13 @@ try
                                 ? new
                                 {
                                     ov.SnapshotId,
+                                    ov.TargetPath,
+                                    ov.CapturedAt,
                                     ov.ProjectCount,
                                     ov.NamespaceCount,
                                     ov.TypeCount,
+                                    ov.MethodCount,
+                                    ov.MethodsIncluded,
                                     ov.DependencyEdgeCount,
                                     ov.ProjectCycleCount,
                                     ov.NamespaceCycleCount,
@@ -2509,7 +2597,9 @@ try
                             var isStandaloneSubPreset = !string.IsNullOrWhiteSpace(subPreset) && string.IsNullOrWhiteSpace(subRulesPath);
                             string? subYamlRootNs = null;
                             IReadOnlyList<IArchitectureRule> subRules = defaultRules;
-                            if (!string.IsNullOrWhiteSpace(subPreset) || !string.IsNullOrWhiteSpace(subRulesPath))
+                            var subRootNsDiffers = !string.IsNullOrWhiteSpace(explicitSubRootNs) &&
+                                !string.Equals(explicitSubRootNs.Trim(), rootNamespaceOption?.Trim(), StringComparison.OrdinalIgnoreCase);
+                            if (!string.IsNullOrWhiteSpace(subPreset) || !string.IsNullOrWhiteSpace(subRulesPath) || subRootNsDiffers)
                             {
                                 var custom = new List<IArchitectureRule>();
                                 List<string>? effectivePresetTokens = null;
@@ -2527,9 +2617,17 @@ try
                                     effectivePresetTokens = presetOption.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
                                 }
 
-                                if (!string.IsNullOrWhiteSpace(subRulesPath))
+                                var effectiveSubRulesPath = !string.IsNullOrWhiteSpace(subRulesPath)
+                                    ? subRulesPath
+                                    : (subRootNsDiffers && !hasTopLevelPreset
+                                        ? (options.GetValueOrDefault("rules")
+                                           ?? YamlRuleSetProvider.DiscoverConfigFile(ResolveCliTargetRoot(targetPath))
+                                           ?? YamlRuleSetProvider.DiscoverConfigFile(targetPath))
+                                        : options.GetValueOrDefault("rules"));
+
+                                if (!string.IsNullOrWhiteSpace(effectiveSubRulesPath) && (!isStandaloneSubPreset || !string.IsNullOrWhiteSpace(subRulesPath)))
                                 {
-                                    var fp = Path.GetFullPath(subRulesPath);
+                                    var fp = Path.GetFullPath(effectiveSubRulesPath);
                                     if (!File.Exists(fp)) throw new InvalidDataException($"Rules file not found: '{fp}'.");
                                     if (!yamlProvider.CanLoad(fp)) throw new InvalidDataException($"Unsupported rules file format '{fp}'. Expected a .yaml or .yml file.");
                                     var loadedSub = yamlProvider.LoadRules(fp, explicitSubRootNs ?? rootNamespaceOption, effectivePresetTokens);
@@ -2639,18 +2737,19 @@ try
                                 var fp = Path.GetFullPath(subRulesFile);
                                 if (!File.Exists(fp)) throw new InvalidDataException($"Rules file not found: '{fp}'.");
                                 if (!yamlProvider.CanLoad(fp)) throw new InvalidDataException($"Unsupported rules file format '{fp}'. Expected a .yaml or .yml file.");
-                                subAck = yamlProvider.LoadDeadCodeAcknowledgements(fp);
-                                subExcl = yamlProvider.LoadDeadCodeExcludes(fp);
+                                subAck = yamlProvider.LoadDeadCodeAcknowledgements(fp, sc);
+                                subExcl = yamlProvider.LoadDeadCodeExcludes(fp, sc);
                             }
                             else
                             {
                                 var disc = options.GetValueOrDefault("rules")
+                                    ?? YamlRuleSetProvider.DiscoverConfigFile(ResolveCliTargetRoot(targetPath))
                                     ?? YamlRuleSetProvider.DiscoverConfigFile(targetPath)
                                     ?? YamlRuleSetProvider.DiscoverConfigFile(snapshot.Graph.RootPath);
                                 if (!string.IsNullOrWhiteSpace(disc) && yamlProvider.CanLoad(disc))
                                 {
-                                    subAck = yamlProvider.LoadDeadCodeAcknowledgements(disc);
-                                    subExcl = yamlProvider.LoadDeadCodeExcludes(disc);
+                                    subAck = yamlProvider.LoadDeadCodeAcknowledgements(disc, sc);
+                                    subExcl = yamlProvider.LoadDeadCodeExcludes(disc, sc);
                                 }
                             }
                             batchResults[resultKey] = analyzer.AnalyzeDeadCode(
@@ -2764,17 +2863,17 @@ try
                                 singleImplementationInterfaces = subOnlyCaptive ? null : filteredSingleList,
                                 registrations = subIncludeRegs && !subOnlyCaptive ? filteredRegList : null
                             };
-                            if (failCaptive)
+                            if (snapshot.Graph.LoadStatus is { Degraded: true } degDiAny && !subIncludeDegraded)
+                            {
+                                batchExitCode = Math.Max(batchExitCode, 2);
+                                batchErrors.Add($"[{resultKey}] Degraded workspace ({degDiAny.ProjectsLoaded}/{degDiAny.ProjectsExpected} projects loaded cleanly) for DI analysis. Pass --include-degraded to allow partial results.");
+                            }
+                            else if (failCaptive)
                             {
                                 if (snapshot.Graph.Projects.Count == 0 && !snapshot.Graph.GetNodes(NodeKind.Type).Any())
                                 {
                                     batchExitCode = Math.Max(batchExitCode, 2);
                                     batchErrors.Add($"[{resultKey}] No analyzable projects were loaded for DI --fail-on-captive.");
-                                }
-                                else if (snapshot.Graph.LoadStatus is { Degraded: true } degDi && !subIncludeDegraded)
-                                {
-                                    batchExitCode = Math.Max(batchExitCode, 2);
-                                    batchErrors.Add($"[{resultKey}] Degraded workspace ({degDi.ProjectsLoaded}/{degDi.ProjectsExpected} projects loaded cleanly) for DI --fail-on-captive.");
                                 }
                                 else if (filteredCaptiveList.Count > 0)
                                 {
@@ -2996,6 +3095,7 @@ static void ValidateCliOptions(string command, Dictionary<string, string> option
             string[] allowed = command switch
             {
                 "check" or "diff" or "analyzers" => ["text", "json", "sarif"],
+                "batch" => ["json"],
                 _ => ["text", "json"]
             };
             if (!allowed.Contains(f))
@@ -3045,11 +3145,13 @@ static void ValidateAllowedOptionsForCommand(string command, Dictionary<string, 
 {
     if (options.Count == 0) return;
 
-    HashSet<string> common = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "backend", "tfm", "target-framework", "include-tests", "include-generated",
-        "no-cache", "refresh", "allow-plugins", "plugins", "output", "format", "json"
-    };
+    HashSet<string> common = command is "presets" or "init"
+        ? new(StringComparer.OrdinalIgnoreCase) { "output", "format", "json" }
+        : new(StringComparer.OrdinalIgnoreCase)
+        {
+            "backend", "tfm", "target-framework", "include-tests", "include-generated",
+            "no-cache", "refresh", "allow-plugins", "plugins", "output", "format", "json"
+        };
 
     string[] specific = command switch
     {
@@ -3064,9 +3166,9 @@ static void ValidateAllowedOptionsForCommand(string command, Dictionary<string, 
         "analyzers" => ["categories", "analyzer-categories", "min-severity", "elevate-warnings", "filter", "include-degraded", "sarif", "top"],
         "baseline" => ["rules", "preset", "root-namespace", "include-degraded", "include-methods"],
         "diff" => ["baseline", "rules", "preset", "root-namespace", "sarif", "fail-on-new-errors", "fail-on-new-warnings", "include-degraded", "include-methods"],
-        "query" => ["schema", "max-rows", "include-methods", "include-analyzers", "categories", "analyzer-categories"],
+        "query" => ["schema", "max-rows", "include-methods", "include-analyzers", "categories", "analyzer-categories", "elevate-warnings"],
         "export" => ["scope", "filter", "max-nodes", "include-methods"],
-        "report" => ["rules", "preset", "root-namespace", "baseline", "scope", "include-analyzers", "categories", "analyzer-categories", "include-degraded", "include-methods"],
+        "report" => ["rules", "preset", "root-namespace", "baseline", "scope", "include-analyzers", "categories", "analyzer-categories", "elevate-warnings", "include-degraded", "include-methods"],
         "inspect" => ["include-methods"],
         "impact" => ["depth", "summary-only", "exclude-registrations", "strict", "include-methods"],
         "batch" => ["commands", "file", "rules", "preset", "root-namespace", "fail-on-warning", "fail-on-captive", "include-degraded", "include-methods", "include-analyzers", "categories", "analyzer-categories", "elevate-warnings"],
@@ -3292,11 +3394,14 @@ static List<string> CollectWorkspaceSelectionWarnings(CodeGraph graph) =>
         .Distinct(StringComparer.Ordinal)
         .ToList();
 
-static void WriteJsonCliErrorIfRequested(bool jsonOutput, bool sarifOutput, string errorCode, string message, JsonSerializerOptions jsonOpts)
+static void WriteJsonCliErrorIfRequested(bool jsonOutput, bool sarifOutput, string errorCode, string message, JsonSerializerOptions jsonOpts, string? details = null)
 {
     if (jsonOutput && !sarifOutput)
     {
-        Console.Out.WriteLine(JsonSerializer.Serialize(new { error = errorCode, message }, jsonOpts));
+        object payload = string.IsNullOrWhiteSpace(details)
+            ? new { error = errorCode, message }
+            : new { error = errorCode, message, details };
+        Console.Out.WriteLine(JsonSerializer.Serialize(payload, jsonOpts));
     }
 }
 
@@ -3420,7 +3525,33 @@ static ICodeGraphExtractor ResolveCliExtractor(
         throw new ArgumentException($"Unknown backend '{backend}'. Supported values: auto, roslyn, il.");
     }
 
-    return metadata.CanHandle(targetPath) ? metadata : roslyn;
+    return roslyn.CanHandle(targetPath) ? roslyn : (metadata.CanHandle(targetPath) ? metadata : roslyn);
+}
+
+static string ResolveCliTargetRoot(string targetPath)
+{
+    if (string.IsNullOrWhiteSpace(targetPath))
+    {
+        return Directory.GetCurrentDirectory();
+    }
+
+    try
+    {
+        var resolved = RoslynCodeGraphExtractor.ResolveTargetFile(targetPath);
+        if (!string.IsNullOrWhiteSpace(resolved) && File.Exists(resolved))
+        {
+            return Path.GetDirectoryName(resolved) ?? Directory.GetCurrentDirectory();
+        }
+    }
+    catch
+    {
+        // Fall back to direct path directory when targetPath is not a Roslyn source target
+    }
+
+    var full = Path.GetFullPath(targetPath);
+    return Directory.Exists(full)
+        ? full
+        : Path.GetDirectoryName(full) ?? Directory.GetCurrentDirectory();
 }
 
 static string ResolveFormat(Dictionary<string, string> options)
@@ -3569,14 +3700,14 @@ static void PrintHelp()
       archlens graph     <path> [--scope project|namespace|type|method] [--filter <glob>] [--max-nodes 60] [--include-tests] [--tfm <tfm>] [--json]
       archlens hotspots  <path> [--by complexity|total_complexity|god_class|cognitive|total_cognitive|lcom4|coupling|afferent|instability|distance|lines|ctor|<custom>] [--scope type|namespace|method] [--filter <glob>] [--top 15] [--include-tests] [--tfm <tfm>] [--json]  (god_class/lcom4/ctor require --scope type; distance requires --scope namespace)
       archlens check     <path> [--rules <yaml>] [--preset <name>] [--root-namespace <ns>] [--fail-on-warning] [--summary-only] [--include-analyzers] [--analyzer-categories Design,Maintainability,Performance] [--elevate-warnings] [--include-degraded (allow degraded/partial workspaces)] [--format text|json|sarif | --json | --sarif] [--output <file>] [--include-tests] [--include-methods] [--tfm <tfm>]
-      archlens query     <path> "<sql>" [--max-rows 100 (capped at 500)] [--include-methods] [--include-analyzers] [--json]
+      archlens query     <path> "<sql>" [--max-rows 100 (capped at 500)] [--include-methods] [--include-analyzers] [--categories <list>] [--elevate-warnings] [--json]
       archlens query     --schema [--json]
       archlens export    <path> [--format mermaid|dot|structurizr] [--scope project|namespace|type|method] [--filter <glob>] [--max-nodes 60] [--output <file|dir>]
-      archlens report    <path> [--output <file|dir>] [--rules <yaml>] [--preset <name>] [--root-namespace <ns>] [--baseline .archlens-baseline.json] [--scope project|namespace|type] [--include-analyzers] [--analyzer-categories Design,Maintainability,Performance] [--include-degraded] [--include-methods]  (Roslyn only)
-      archlens batch     <path> (--commands "overview;hotspots --top 5;check" | --file <path>) [--rules <yaml>] [--preset <name>] [--root-namespace <ns>] [--include-degraded] [--output <file>]
+      archlens report    <path> [--output <file|dir>] [--rules <yaml>] [--preset <name>] [--root-namespace <ns>] [--baseline .archlens-baseline.json] [--scope project|namespace|type] [--include-analyzers] [--analyzer-categories Design,Maintainability,Performance] [--elevate-warnings] [--include-degraded] [--include-methods]  (Roslyn only)
+      archlens batch     <path> (--commands "overview;hotspots --top 5;check" | --file <path>) [--rules <yaml>] [--preset <name>] [--root-namespace <ns>] [--fail-on-warning] [--fail-on-captive] [--include-methods] [--include-analyzers] [--categories <list>] [--elevate-warnings] [--include-degraded] [--output <file>]
       archlens presets   [--json]
       archlens init      [dir] [--preset clean-architecture|vertical-slice|modular-monolith|ddd] [--root-namespace <ns>] [--output <file|dir>] [--force] [--json]
-      archlens dead-code <path> [--scope type|method] [--profile auto|app|lib|strict] [--rules <yaml>] [--filter <glob>] [--public-api-entry-points true|false] [--top 100] [--include-tests] [--tfm <tfm>] [--json]
+      archlens dead-code <path> [--scope type|method] [--profile auto|app|lib|strict] [--rules <yaml>] [--filter <glob>] [--public-api-entry-points true|false | --no-public-api-entry-points] [--top 100] [--include-tests] [--tfm <tfm>] [--json]
       archlens di        <path> [--lifetime singleton|scoped|transient] [--project <glob>] [--service-type <substr|glob>] [--only-captive] [--only-unregistered (single-impl interfaces not registered in DI)] [--include-registrations] [--fail-on-captive] [--include-degraded] [--include-tests] [--tfm <tfm>] [--json]  (Roslyn only)
       archlens analyzers <path> [--categories Design,Maintainability,Performance] [--min-severity warning|info|error] [--elevate-warnings (elevate Info and suppressed rules to Warning)] [--filter <glob: rule ID, project, file path, or type/namespace>] [--include-degraded] [--format text|json|sarif | --json | --sarif] [--output <file>] [--top 100] [--include-tests] [--tfm <tfm>]  (Roslyn only)
       archlens baseline  <path> [--rules <yaml>] [--preset <name>] [--root-namespace <ns>] [--output <file|dir>] [--include-degraded] [--include-tests] [--include-methods] [--tfm <tfm>] [--json]

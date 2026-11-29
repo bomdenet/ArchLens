@@ -117,6 +117,10 @@ public sealed class SqliteGraphCache : IPersistentGraphCache, IDisposable
             return false;
         }
 
+        string storedFingerprint;
+        List<string> roots;
+        List<string> extras;
+
         lock (_syncLock)
         {
             if (!IsAvailable) return false;
@@ -125,7 +129,7 @@ public sealed class SqliteGraphCache : IPersistentGraphCache, IDisposable
                 using var conn = OpenConnection();
                 using var cmd = conn.CreateCommand();
                 cmd.CommandText = """
-                    SELECT fingerprint, watched_roots, extra_files, payload FROM snapshot_cache
+                    SELECT fingerprint, watched_roots, extra_files FROM snapshot_cache
                     WHERE cache_key = $key AND schema_version = $ver
                     LIMIT 1;
                     """;
@@ -138,32 +142,63 @@ public sealed class SqliteGraphCache : IPersistentGraphCache, IDisposable
                     return false;
                 }
 
-                var storedFingerprint = reader.GetString(0);
-                var rootsJson = reader.GetString(1);
-                var extrasJson = reader.GetString(2);
-                var roots = JsonSerializer.Deserialize<List<string>>(rootsJson) ?? [];
-                var extras = JsonSerializer.Deserialize<List<string>>(extrasJson) ?? [];
-
-                var currentFingerprint = fingerprintEvaluator(roots, extras);
-                if (!string.Equals(storedFingerprint, currentFingerprint, StringComparison.Ordinal))
-                {
-                    return false;
-                }
-
-                if (reader["payload"] is not byte[] compressed || !TryDeserializeSnapshot(compressed, out snapshot))
-                {
-                    return false;
-                }
-
-                watchedRoots = roots;
-                extraFiles = extras;
-                return true;
+                storedFingerprint = reader.GetString(0);
+                roots = JsonSerializer.Deserialize<List<string>>(reader.GetString(1)) ?? [];
+                extras = JsonSerializer.Deserialize<List<string>>(reader.GetString(2)) ?? [];
             }
             catch
             {
                 return false;
             }
         }
+
+        string currentFingerprint;
+        try
+        {
+            currentFingerprint = fingerprintEvaluator(roots, extras);
+        }
+        catch
+        {
+            return false;
+        }
+
+        if (!string.Equals(storedFingerprint, currentFingerprint, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        byte[]? compressed = null;
+        lock (_syncLock)
+        {
+            if (!IsAvailable) return false;
+            try
+            {
+                using var conn = OpenConnection();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = """
+                    SELECT payload FROM snapshot_cache
+                    WHERE cache_key = $key AND schema_version = $ver AND fingerprint = $fp
+                    LIMIT 1;
+                    """;
+                cmd.Parameters.AddWithValue("$key", cacheKey);
+                cmd.Parameters.AddWithValue("$ver", CurrentSchemaVersion);
+                cmd.Parameters.AddWithValue("$fp", currentFingerprint);
+                compressed = cmd.ExecuteScalar() as byte[];
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        if (compressed is null || !TryDeserializeSnapshot(compressed, out snapshot))
+        {
+            return false;
+        }
+
+        watchedRoots = roots;
+        extraFiles = extras;
+        return true;
     }
 
     public void Set(string cacheKey, string contentFingerprint, ArchitectureSnapshot snapshot) =>

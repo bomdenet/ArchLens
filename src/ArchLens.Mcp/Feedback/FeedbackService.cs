@@ -7,6 +7,7 @@ public static class FeedbackStatus
     public const string Duplicate = "duplicate";
     public const string Queued = "queued";
     public const string Disabled = "disabled";
+    public const string Failed = "failed";
 }
 
 public sealed record FeedbackOutcome(
@@ -57,8 +58,8 @@ public sealed class FeedbackService
                 report.Fingerprint,
                 Hint: _options.Mode == FeedbackMode.Off
                     ? "Feedback is disabled by ARCHLENS_FEEDBACK_MODE=off."
-                    : "Feedback is not configured: set ARCHLENS_FEEDBACK_URL (shared intake), " +
-                      "ARCHLENS_FEEDBACK_TOKEN (GitHub PAT with issues:write), or GITHUB_TOKEN.");
+                    : "Feedback is not configured: set ARCHLENS_FEEDBACK_URL (shared intake) or " +
+                      "ARCHLENS_FEEDBACK_TOKEN (GitHub PAT with issues:write).");
         }
 
         if (_outbox.Contains(report.Fingerprint))
@@ -68,14 +69,16 @@ public sealed class FeedbackService
 
         if (_options.Mode == FeedbackMode.Outbox || !_options.CanDeliver)
         {
-            _outbox.Enqueue(report);
-            return new FeedbackOutcome(FeedbackStatus.Queued, report.Fingerprint, Reason: "outbox_mode", Transport: "outbox");
+            return _outbox.Enqueue(report)
+                ? new FeedbackOutcome(FeedbackStatus.Queued, report.Fingerprint, Reason: "outbox_mode", Transport: "outbox")
+                : new FeedbackOutcome(FeedbackStatus.Failed, report.Fingerprint, Reason: "outbox_unwritable", Transport: "outbox");
         }
 
         if (!_limiter.TryAcquire())
         {
-            _outbox.Enqueue(report, "rate_limited");
-            return new FeedbackOutcome(FeedbackStatus.Queued, report.Fingerprint, Reason: "rate_limited", Transport: "outbox");
+            return _outbox.Enqueue(report, "rate_limited")
+                ? new FeedbackOutcome(FeedbackStatus.Queued, report.Fingerprint, Reason: "rate_limited", Transport: "outbox")
+                : new FeedbackOutcome(FeedbackStatus.Failed, report.Fingerprint, Reason: "outbox_unwritable", Error: "rate_limited", Transport: "outbox");
         }
 
         var result = await _sender.SendAsync(report, cancellationToken).ConfigureAwait(false);
@@ -89,18 +92,24 @@ public sealed class FeedbackService
                 Transport: result.Transport);
         }
 
-        _outbox.Enqueue(report, result.Error);
-        return new FeedbackOutcome(
-            FeedbackStatus.Queued,
-            report.Fingerprint,
-            Reason: "delivery_failed",
-            Error: result.Error,
-            Transport: "outbox");
+        return _outbox.Enqueue(report, result.Error)
+            ? new FeedbackOutcome(
+                FeedbackStatus.Queued,
+                report.Fingerprint,
+                Reason: "delivery_failed",
+                Error: result.Error,
+                Transport: "outbox")
+            : new FeedbackOutcome(
+                FeedbackStatus.Failed,
+                report.Fingerprint,
+                Reason: "outbox_unwritable",
+                Error: result.Error,
+                Transport: "outbox");
     }
 
     /// <summary>
-    /// Retries queued reports. Called at server start and after a successful interactive submit; returns how many
-    /// reports were delivered so the log line (stderr) stays informative without being chatty.
+    /// Retries queued reports at server startup; returns how many reports were delivered so the log line (stderr)
+    /// stays informative without being chatty.
     /// </summary>
     public async Task<int> FlushAsync(CancellationToken cancellationToken)
     {

@@ -127,18 +127,18 @@ public static partial class FeedbackSanitizer
     [GeneratedRegex(@"([A-Za-z][A-Za-z0-9+.\-]*://)[^/\s]+@")]
     private static partial Regex UrlCredentials();
 
-    [GeneratedRegex(@"(?i)(?:\\?""|')?([A-Za-z0-9_-]*authorization[A-Za-z0-9_-]*)(?:\\?""|')?\s*[:=]\s*(?:\\?""(?:\\.|[^""\\\r\n])*""|'(?:\\.|[^'\\\r\n])*'|aws4-hmac-sha256(?:\s+[A-Za-z0-9_-]+=[^\s,}\]]+,?)+|(?:bearer|basic|token|apikey|digest|negotiate|ntlm)\s+[^\s,}\]]+|(?![A-Za-z0-9_-]+\s*[:=])[^\s,{[\]}]+)")]
+    [GeneratedRegex(@"(?i)(?:\\?""|')?([A-Za-z0-9_-]*authorization[A-Za-z0-9_-]*)(?:\\?""|')?\s*[:=]\s*(?:\\""(?:\\\\.|[^""\\\r\n])*\\""|""(?:\\.|[^""\\\r\n])*""|'(?:\\.|[^'\\\r\n])*'|aws4-hmac-sha256(?:\s+[A-Za-z0-9_-]+=[^\s,}\]]+,?)+|(?:bearer|basic|token|apikey|digest|negotiate|ntlm)\s+[^\s,}\]]+|(?![A-Za-z0-9_-]+\s*[:=])[^\s,{[\]}]+)")]
     private static partial Regex AuthorizationHeader();
 
     [GeneratedRegex(@"(?i)\bbearer\s+[A-Za-z0-9._\-+/=]{10,}")]
     private static partial Regex BearerToken();
 
-    [GeneratedRegex(@"(?i)(?:\\?""|')?([A-Za-z0-9_-]*(?:token|password|passwd|secret|api[-_ ]?key|authorization|signature)[A-Za-z0-9_-]*)(?:\\?""|')?\s*[:=]\s*(?:\\?""(?:\\.|[^""\\\r\n])*""|'(?:\\.|[^'\\\r\n])*'|(?:bearer|basic|token|apikey|digest)\s+[^\s,}\]]+|(?![A-Za-z0-9_-]+\s*[:=])[^\s,{[\]}]+)")]
+    [GeneratedRegex(@"(?i)(?:\\?""|')?([A-Za-z0-9_-]*(?:token|password|passwd|secret|api[-_ ]?key|authorization|signature)[A-Za-z0-9_-]*)(?:\\?""|')?\s*[:=]\s*(?:\\""(?:\\\\.|[^""\\\r\n])*\\""|""(?:\\.|[^""\\\r\n])*""|'(?:\\.|[^'\\\r\n])*'|(?:bearer|basic|token|apikey|digest)\s+[^\s,}\]]+|(?![A-Za-z0-9_-]+\s*[:=])[^\s,{[\]}]+)")]
     private static partial Regex SecretAssignment();
 
-    [GeneratedRegex(@"[A-Za-z]:\\Users\\[^\\\s""']+")]
+    [GeneratedRegex(@"(?i)[A-Za-z]:(?:\\\\|[\\/])Users(?:\\\\|[\\/])[^\\/\s""'`\)\]\},;]+")]
     private static partial Regex WindowsUserPath();
 
-    [GeneratedRegex(@"/(?:home|Users)/[^/\s""']+")]
+    [GeneratedRegex(@"/(?:home|Users)/[^/\s""'`\)\]\},;]+")]
     private static partial Regex PosixUserPath();
 }

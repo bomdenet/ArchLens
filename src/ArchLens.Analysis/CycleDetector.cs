@@ -20,61 +20,100 @@ public static class CycleDetector
         var lowLink = new Dictionary<string, int>(StringComparer.Ordinal);
         var cycles = new List<CycleInfo>();
 
-        void StrongConnect(string v)
+        void StrongConnect(string startNode)
         {
-            indices[v] = index;
-            lowLink[v] = index;
+            var dfsStack = new Stack<(string Node, IEnumerator<string>? Neighbors)>();
+            indices[startNode] = index;
+            lowLink[startNode] = index;
             index++;
-            stack.Push(v);
-            onStack.Add(v);
+            stack.Push(startNode);
+            onStack.Add(startNode);
+            dfsStack.Push((startNode, adjacency.TryGetValue(startNode, out var startNb) ? startNb.GetEnumerator() : null));
 
-            if (adjacency.TryGetValue(v, out var neighbors))
+            while (dfsStack.Count > 0)
             {
-                foreach (var w in neighbors)
+                var (v, neighbors) = dfsStack.Peek();
+                if (neighbors is not null && neighbors.MoveNext())
                 {
+                    var w = neighbors.Current;
                     if (!indices.ContainsKey(w))
                     {
-                        StrongConnect(w);
-                        lowLink[v] = Math.Min(lowLink[v], lowLink[w]);
+                        indices[w] = index;
+                        lowLink[w] = index;
+                        index++;
+                        stack.Push(w);
+                        onStack.Add(w);
+                        dfsStack.Push((w, adjacency.TryGetValue(w, out var wNb) ? wNb.GetEnumerator() : null));
                     }
                     else if (onStack.Contains(w))
                     {
                         lowLink[v] = Math.Min(lowLink[v], indices[w]);
                     }
                 }
-            }
-
-            if (lowLink[v] == indices[v])
-            {
-                var component = new List<string>();
-                string w;
-                do
+                else
                 {
-                    w = stack.Pop();
-                    onStack.Remove(w);
-                    component.Add(w);
-                } while (!string.Equals(w, v, StringComparison.Ordinal));
+                    neighbors?.Dispose();
+                    dfsStack.Pop();
 
-                if (component.Count > 1)
-                {
-                    component.Sort(StringComparer.Ordinal);
-                    var memberSet = component.ToHashSet(StringComparer.Ordinal);
-                    var internalEdges = component.Sum(n =>
-                        adjacency.TryGetValue(n, out var adj)
-                            ? adj.Count(t => memberSet.Contains(t))
-                            : 0);
+                    if (dfsStack.Count > 0)
+                    {
+                        var parent = dfsStack.Peek().Node;
+                        lowLink[parent] = Math.Min(lowLink[parent], lowLink[v]);
+                    }
 
-                    var cyclePath = FindShortestDirectedCyclePath(component, memberSet, adjacency);
-                    var sampleEdges = FindRepresentativeCycleEdges(graph, scope, cyclePath);
+                    if (lowLink[v] == indices[v])
+                    {
+                        var component = new List<string>();
+                        string w;
+                        do
+                        {
+                            w = stack.Pop();
+                            onStack.Remove(w);
+                            component.Add(w);
+                        } while (!string.Equals(w, v, StringComparison.Ordinal));
 
-                    var normalizedComponent = component
-                        .Select(NormalizeCycleNamespaceDisplay)
-                        .Distinct(StringComparer.Ordinal)
-                        .OrderBy(n => n, StringComparer.Ordinal)
-                        .ToList();
-                    var normalizedPath = cyclePath?.Select(NormalizeCycleNamespaceDisplay).ToList();
+                        if (component.Count > 1)
+                        {
+                            component.Sort(StringComparer.Ordinal);
+                            var normalizedComponent = component
+                                .Select(NormalizeCycleNamespaceDisplay)
+                                .Distinct(StringComparer.Ordinal)
+                                .OrderBy(n => n, StringComparer.Ordinal)
+                                .ToList();
 
-                    cycles.Add(new CycleInfo(scope, normalizedComponent, internalEdges, normalizedPath, sampleEdges));
+                            // Skip phantom self-cycles produced when two distinct (global)::* buckets collapse to "(global)".
+                            if (normalizedComponent.Count <= 1)
+                            {
+                                continue;
+                            }
+
+                            var memberSet = component.ToHashSet(StringComparer.Ordinal);
+                            var internalEdges = component.Sum(n =>
+                                adjacency.TryGetValue(n, out var adj)
+                                    ? adj.Count(t => memberSet.Contains(t) &&
+                                                     !string.Equals(NormalizeCycleNamespaceDisplay(n), NormalizeCycleNamespaceDisplay(t), StringComparison.Ordinal))
+                                    : 0);
+
+                            var cyclePath = FindShortestDirectedCyclePath(component, memberSet, adjacency);
+                            var sampleEdges = FindRepresentativeCycleEdges(graph, scope, cyclePath);
+
+                            List<string>? normalizedPath = null;
+                            if (cyclePath is not null)
+                            {
+                                normalizedPath = [];
+                                foreach (var step in cyclePath)
+                                {
+                                    var disp = NormalizeCycleNamespaceDisplay(step);
+                                    if (normalizedPath.Count == 0 || !string.Equals(normalizedPath[^1], disp, StringComparison.Ordinal))
+                                    {
+                                        normalizedPath.Add(disp);
+                                    }
+                                }
+                            }
+
+                            cycles.Add(new CycleInfo(scope, normalizedComponent, internalEdges, normalizedPath, sampleEdges));
+                        }
+                    }
                 }
             }
         }

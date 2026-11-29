@@ -356,9 +356,10 @@ internal static class McpResponseFormatter
         var parsedFields = ParseFields(fields);
         var includeAll = parsedFields is { Count: > 0 } && parsedFields.Contains("all");
 
+        var isApproximate = graph.LoadStatus?.Approximate == true;
         var itemsPayload = summaryOnly
             ? null
-            : paged.Select(m => ProjectHotspotItem(m, report.SortBy, parsedFields, includeAll)).ToList();
+            : paged.Select(m => ProjectHotspotItem(m, report.SortBy, parsedFields, includeAll, isApproximate)).ToList();
 
         return new
         {
@@ -505,7 +506,7 @@ internal static class McpResponseFormatter
                          c.DependencyPath.Contains("(Transient)", StringComparison.Ordinal)))
             .ToList();
 
-        var captive = summaryOnly
+        var captive = summaryOnly || (onlyUnregistered && !onlyCaptive)
             ? null
             : matchedCaptives.Select(c => new
             {
@@ -1074,7 +1075,8 @@ internal static class McpResponseFormatter
         NodeMetrics m,
         string sortBy,
         HashSet<string>? requestedFields,
-        bool includeAll)
+        bool includeAll,
+        bool isApproximate = false)
     {
         var d = new Dictionary<string, object?>(StringComparer.Ordinal)
         {
@@ -1087,18 +1089,18 @@ internal static class McpResponseFormatter
 
         if (includeAll)
         {
-            AddAllHotspotFields(d, m);
+            AddAllHotspotFields(d, m, isApproximate);
             return d;
         }
 
         if (requestedFields is { Count: > 0 })
         {
-            AddRequestedHotspotFields(d, m, requestedFields);
+            AddRequestedHotspotFields(d, m, requestedFields, isApproximate);
             return d;
         }
 
         // Default compact projection tailored to the requested sortBy metric
-        AddDefaultSortMetrics(d, m, sortBy);
+        AddDefaultSortMetrics(d, m, sortBy, isApproximate);
         d["lines"] = m.LineCount;
         if (m.Location is not null)
         {
@@ -1107,7 +1109,7 @@ internal static class McpResponseFormatter
         return d;
     }
 
-    private static void AddDefaultSortMetrics(Dictionary<string, object?> d, NodeMetrics m, string sortBy)
+    private static void AddDefaultSortMetrics(Dictionary<string, object?> d, NodeMetrics m, string sortBy, bool isApproximate = false)
     {
         switch (sortBy.ToLowerInvariant())
         {
@@ -1118,12 +1120,18 @@ internal static class McpResponseFormatter
                 d["efferentCoupling"] = m.EfferentCoupling;
                 break;
             case "cognitive" or "cognitive_complexity":
-                d["maxMethodCognitive"] = m.MaxMethodCognitiveComplexity;
-                d["cognitive"] = m.CognitiveComplexity;
+                if (!isApproximate)
+                {
+                    d["maxMethodCognitive"] = m.MaxMethodCognitiveComplexity;
+                    d["cognitive"] = m.CognitiveComplexity;
+                }
                 break;
             case "total_cognitive":
-                d["cognitive"] = m.CognitiveComplexity;
-                d["maxMethodCognitive"] = m.MaxMethodCognitiveComplexity;
+                if (!isApproximate)
+                {
+                    d["cognitive"] = m.CognitiveComplexity;
+                    d["maxMethodCognitive"] = m.MaxMethodCognitiveComplexity;
+                }
                 break;
             case "lcom4" or "cohesion":
                 d["lcom4"] = m.Lcom4;
@@ -1177,7 +1185,7 @@ internal static class McpResponseFormatter
         }
     }
 
-    private static void AddAllHotspotFields(Dictionary<string, object?> d, NodeMetrics m)
+    private static void AddAllHotspotFields(Dictionary<string, object?> d, NodeMetrics m, bool isApproximate)
     {
         if (!string.Equals(m.NodeId, m.Name, StringComparison.Ordinal)) d["nodeId"] = m.NodeId;
         d["afferentCoupling"] = m.AfferentCoupling;
@@ -1187,8 +1195,11 @@ internal static class McpResponseFormatter
         if (m.DistanceFromMainSequence.HasValue) d["distanceFromMainSequence"] = m.DistanceFromMainSequence.Value;
         d["cyclomaticComplexity"] = m.CyclomaticComplexity;
         d["maxMethodComplexity"] = m.MaxMethodComplexity;
-        d["cognitiveComplexity"] = m.CognitiveComplexity;
-        d["maxMethodCognitiveComplexity"] = m.MaxMethodCognitiveComplexity;
+        if (!isApproximate)
+        {
+            d["cognitiveComplexity"] = m.CognitiveComplexity;
+            d["maxMethodCognitiveComplexity"] = m.MaxMethodCognitiveComplexity;
+        }
         d["lcom4"] = m.Lcom4;
         d["lineCount"] = m.LineCount;
         d["constructorParameterCount"] = m.ConstructorParameterCount;
@@ -1269,7 +1280,7 @@ internal static class McpResponseFormatter
         }
     }
 
-    private static void AddRequestedHotspotFields(Dictionary<string, object?> d, NodeMetrics m, HashSet<string> fields)
+    private static void AddRequestedHotspotFields(Dictionary<string, object?> d, NodeMetrics m, HashSet<string> fields, bool isApproximate)
     {
         foreach (var field in fields)
         {
@@ -1283,8 +1294,8 @@ internal static class McpResponseFormatter
                 case "distance" or "distancefrommainsequence": if (m.DistanceFromMainSequence.HasValue) d["distanceFromMainSequence"] = m.DistanceFromMainSequence.Value; break;
                 case "cc" or "complexity" or "cyclomaticcomplexity": d["cyclomaticComplexity"] = m.CyclomaticComplexity; break;
                 case "maxcc" or "maxmethodcomplexity": d["maxMethodComplexity"] = m.MaxMethodComplexity; break;
-                case "cognitive" or "cognitivecomplexity": d["cognitiveComplexity"] = m.CognitiveComplexity; break;
-                case "maxcognitive" or "maxmethodcognitive" or "maxmethodcognitivecomplexity": d["maxMethodCognitiveComplexity"] = m.MaxMethodCognitiveComplexity; break;
+                case "cognitive" or "cognitivecomplexity": if (!isApproximate) d["cognitiveComplexity"] = m.CognitiveComplexity; break;
+                case "maxcognitive" or "maxmethodcognitive" or "maxmethodcognitivecomplexity": if (!isApproximate) d["maxMethodCognitiveComplexity"] = m.MaxMethodCognitiveComplexity; break;
                 case "lcom4": d["lcom4"] = m.Lcom4; break;
                 case "lines" or "loc" or "linecount": d["lineCount"] = m.LineCount; break;
                 case "ctor" or "constructorparams" or "constructorparametercount": d["constructorParameterCount"] = m.ConstructorParameterCount; break;
