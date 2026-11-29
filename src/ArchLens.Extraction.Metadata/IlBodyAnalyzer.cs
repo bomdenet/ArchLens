@@ -128,9 +128,9 @@ internal static class IlBodyAnalyzer
             {
                 if (il.RemainingBytes < 4) break;
                 var count = il.ReadUInt32();
-                // Skip the compiler-generated state dispatch switch in async/iterator MoveNext(),
+                // Skip compiler-generated state dispatch switches in async/iterator MoveNext() (including nested try/finally resume switches),
                 // and skip hash-bucket switches emitted after ComputeStringHash (each string arm's op_Equality branch is counted).
-                var skipSwitch = (isStateMachine && !skippedStateMachineDispatch) || hasComputeStringHash;
+                var skipSwitch = (isStateMachine && (!skippedStateMachineDispatch || lastLoadedStateValue)) || hasComputeStringHash;
                 if (isStateMachine && !skippedStateMachineDispatch)
                 {
                     skippedStateMachineDispatch = true;
@@ -170,10 +170,22 @@ internal static class IlBodyAnalyzer
                     lastCalledMethod = string.Empty;
                     if (opcode is ILOpCode.Ldfld or ILOpCode.Ldflda or ILOpCode.Stfld)
                     {
-                        if (isStateMachine && opcode == ILOpCode.Ldfld && IsStateMachineStateField(token, reader))
+                        if (isStateMachine && opcode == ILOpCode.Ldfld)
                         {
-                            lastLoadedStateValue = true;
-                            justLoadedStateField = true;
+                            var stateKind = ClassifyStateMachineControlField(token, reader);
+                            if (stateKind == 1)
+                            {
+                                lastLoadedStateValue = true;
+                                justLoadedStateField = true;
+                            }
+                            else if (stateKind == 2)
+                            {
+                                lastLoadedStateValue = true;
+                            }
+                            else
+                            {
+                                lastLoadedStateValue = false;
+                            }
                         }
                         else
                         {
@@ -246,7 +258,7 @@ internal static class IlBodyAnalyzer
             return false;
         }
 
-        // Compiler-emitted state-machine dispatch checks on `<>1__state` (e.g. `if (state != 0)`, `if (state < 0)`)
+        // Compiler-emitted state-machine dispatch checks on `<>1__state` or `<>w__disposeMode`
         if (isStateMachine && lastLoadedStateValue)
         {
             return false;
@@ -264,7 +276,8 @@ internal static class IlBodyAnalyzer
         return true;
     }
 
-    private static bool IsStateMachineStateField(EntityHandle token, MetadataReader reader)
+    // Returns 1 for `<>1__state` (tracked into local slot), 2 for async-iterator control flags (`<>w__disposeMode`), 0 otherwise.
+    private static int ClassifyStateMachineControlField(EntityHandle token, MetadataReader reader)
     {
         try
         {
@@ -274,11 +287,13 @@ internal static class IlBodyAnalyzer
                 HandleKind.MemberReference => reader.GetString(reader.GetMemberReference((MemberReferenceHandle)token).Name),
                 _ => null
             };
-            return string.Equals(name, "<>1__state", StringComparison.Ordinal);
+            if (string.Equals(name, "<>1__state", StringComparison.Ordinal)) return 1;
+            if (string.Equals(name, "<>w__disposeMode", StringComparison.Ordinal)) return 2;
+            return 0;
         }
         catch
         {
-            return false;
+            return 0;
         }
     }
 

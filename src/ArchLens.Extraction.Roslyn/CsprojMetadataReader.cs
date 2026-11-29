@@ -9,7 +9,8 @@ internal sealed record CsprojMetadata(
     IReadOnlyList<string> PackageReferences,
     IReadOnlyList<string> ProjectReferences,
     string? RootNamespace = null,
-    bool IsTestProject = false);
+    bool IsTestProject = false,
+    string? AssemblyName = null);
 
 internal static class CsprojMetadataReader
 {
@@ -17,9 +18,17 @@ internal static class CsprojMetadataReader
     {
         try
         {
-            var doc = XDocument.Load(csprojPath);
+            var docs = LoadProjectDocumentsWithImports(csprojPath, selectedTargetFramework);
+            if (docs.Count == 0)
+            {
+                return new CsprojMetadata(null, [], [], [], null, false, null);
+            }
+
             var tfms = new List<string>();
-            CollectTargetFrameworksFromDocument(doc, tfms);
+            foreach (var doc in docs)
+            {
+                CollectTargetFrameworksFromDocument(doc, tfms);
+            }
 
             // Inherit TargetFramework(s) from nearest ancestor Directory.Build.props / Directory.Packages.props if not declared locally
             if (tfms.Count == 0)
@@ -42,7 +51,8 @@ internal static class CsprojMetadataReader
                 }
             }
 
-            var packages = doc.Descendants()
+            var packages = docs
+                .SelectMany(d => d.Descendants())
                 .Where(e => e.Name.LocalName == "PackageReference" &&
                             MatchesTargetFrameworkConditions(e, selectedTargetFramework))
                 .Select(e => e.Attribute("Include")?.Value)
@@ -52,24 +62,34 @@ internal static class CsprojMetadataReader
                 .OrderBy(x => x, StringComparer.OrdinalIgnoreCase)
                 .ToList();
 
-            var projRefs = doc.Descendants()
+            var projRefs = docs
+                .SelectMany(d => d.Descendants())
                 .Where(e => e.Name.LocalName == "ProjectReference" &&
                             !IsAnalyzerOnlyProjectReference(e) &&
                             MatchesTargetFrameworkConditions(e, selectedTargetFramework))
                 .Select(e => e.Attribute("Include")?.Value)
                 .Where(v => !string.IsNullOrWhiteSpace(v))
                 .Cast<string>()
+                .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToList();
 
-            var rootNs = doc.Descendants()
-                .FirstOrDefault(e => e.Name.LocalName == "RootNamespace")?.Value?.Trim();
-            if (string.IsNullOrWhiteSpace(rootNs) || rootNs.Contains("$(", StringComparison.Ordinal))
-            {
-                rootNs = null;
-            }
+            var rootNs = docs
+                .SelectMany(d => d.Descendants())
+                .Where(e => e.Name.LocalName == "RootNamespace" && MatchesTargetFrameworkConditions(e, selectedTargetFramework))
+                .Select(e => e.Value?.Trim())
+                .FirstOrDefault(v => !string.IsNullOrWhiteSpace(v) && !v.Contains("$(", StringComparison.Ordinal));
 
-            var isTestProp = doc.Descendants()
-                .FirstOrDefault(e => e.Name.LocalName == "IsTestProject")?.Value?.Trim();
+            var assemblyName = docs
+                .SelectMany(d => d.Descendants())
+                .Where(e => e.Name.LocalName == "AssemblyName" && MatchesTargetFrameworkConditions(e, selectedTargetFramework))
+                .Select(e => e.Value?.Trim())
+                .FirstOrDefault(v => !string.IsNullOrWhiteSpace(v) && !v.Contains("$(", StringComparison.Ordinal));
+
+            var isTestProp = docs
+                .SelectMany(d => d.Descendants())
+                .Where(e => e.Name.LocalName == "IsTestProject" && MatchesTargetFrameworkConditions(e, selectedTargetFramework))
+                .Select(e => e.Value?.Trim())
+                .FirstOrDefault(v => !string.IsNullOrWhiteSpace(v));
             var isTestProject = string.Equals(isTestProp, "true", StringComparison.OrdinalIgnoreCase);
             if (isTestProp is null)
             {
@@ -93,12 +113,71 @@ internal static class CsprojMetadataReader
                 }
             }
 
-            return new CsprojMetadata(tfms.FirstOrDefault(), tfms, packages, projRefs, rootNs, isTestProject);
+            return new CsprojMetadata(tfms.FirstOrDefault(), tfms, packages, projRefs, rootNs, isTestProject, assemblyName);
         }
         catch
         {
-            return new CsprojMetadata(null, [], [], [], null, false);
+            return new CsprojMetadata(null, [], [], [], null, false, null);
         }
+    }
+
+    private static List<XDocument> LoadProjectDocumentsWithImports(string entryPath, string? selectedTargetFramework)
+    {
+        var docs = new List<XDocument>();
+        var comparer = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
+            ? StringComparer.OrdinalIgnoreCase
+            : StringComparer.Ordinal;
+        var visited = new HashSet<string>(comparer);
+
+        void Visit(string filePath, int depth)
+        {
+            if (depth > 16) return;
+            var fullPath = Path.GetFullPath(filePath);
+            if (!visited.Add(fullPath) || !File.Exists(fullPath)) return;
+
+            XDocument doc;
+            try
+            {
+                doc = XDocument.Load(fullPath);
+            }
+            catch
+            {
+                return;
+            }
+
+            docs.Add(doc);
+            var dir = Path.GetDirectoryName(fullPath);
+            if (string.IsNullOrWhiteSpace(dir)) return;
+
+            foreach (var importEl in doc.Descendants().Where(e => e.Name.LocalName == "Import"))
+            {
+                if (!MatchesTargetFrameworkConditions(importEl, selectedTargetFramework))
+                {
+                    continue;
+                }
+
+                var rawProj = importEl.Attribute("Project")?.Value?.Trim();
+                if (string.IsNullOrWhiteSpace(rawProj))
+                {
+                    continue;
+                }
+
+                var expanded = rawProj.Replace("$(MSBuildThisFileDirectory)", dir + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+                if (expanded.Contains("$(", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                var normalized = expanded.Replace('\\', Path.DirectorySeparatorChar).Replace('/', Path.DirectorySeparatorChar);
+                var resolved = Path.IsPathRooted(normalized)
+                    ? normalized
+                    : Path.Combine(dir, normalized);
+                Visit(resolved, depth + 1);
+            }
+        }
+
+        Visit(entryPath, 0);
+        return docs;
     }
 
     private static bool IsAnalyzerOnlyProjectReference(XElement projRef)
@@ -452,17 +531,11 @@ internal static class CsprojMetadataReader
 
     internal static bool MatchesTargetFrameworkConditions(XElement element, string? selectedTargetFramework)
     {
-        if (string.IsNullOrWhiteSpace(selectedTargetFramework))
-        {
-            return true;
-        }
-
         for (XElement? cur = element; cur is not null; cur = cur.Parent)
         {
             var cond = cur.Attribute("Condition")?.Value;
             if (!string.IsNullOrWhiteSpace(cond) &&
-                cond.Contains("TargetFramework", StringComparison.OrdinalIgnoreCase) &&
-                !EvaluateTargetFrameworkCondition(cond, selectedTargetFramework))
+                !EvaluateCondition(cond, selectedTargetFramework))
             {
                 return false;
             }
@@ -470,41 +543,164 @@ internal static class CsprojMetadataReader
         return true;
     }
 
-    internal static bool EvaluateTargetFrameworkCondition(string condition, string tfm)
+    internal static bool EvaluateTargetFrameworkCondition(string condition, string tfm) =>
+        EvaluateCondition(condition, tfm);
+
+    private static bool EvaluateCondition(string condition, string? tfm)
     {
-        // Split on top-level 'Or' first, then 'And' (standard MSBuild precedence)
-        var orParts = System.Text.RegularExpressions.Regex.Split(condition, @"\s+Or\s+", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-        foreach (var orPart in orParts)
+        var expr = StripOuterParentheses(condition.Trim());
+        if (string.IsNullOrWhiteSpace(expr))
         {
-            var andParts = System.Text.RegularExpressions.Regex.Split(orPart, @"\s+And\s+", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-            var andOk = true;
-            foreach (var rawTerm in andParts)
-            {
-                if (!EvaluateSingleTfmTerm(rawTerm.Trim(), tfm))
-                {
-                    andOk = false;
-                    break;
-                }
-            }
-            if (andOk) return true;
+            return true;
         }
-        return false;
+
+        // Split on top-level 'Or' first, then 'And' (standard MSBuild precedence) while respecting parentheses and quotes.
+        var orParts = SplitTopLevelLogicalOperator(expr, "Or");
+        if (orParts.Count > 1)
+        {
+            return orParts.Any(part => EvaluateCondition(part, tfm));
+        }
+
+        var andParts = SplitTopLevelLogicalOperator(expr, "And");
+        if (andParts.Count > 1)
+        {
+            return andParts.All(part => EvaluateCondition(part, tfm));
+        }
+
+        if (expr.Length > 2 && expr[0] == '!')
+        {
+            var rest = expr[1..].Trim();
+            if (rest.StartsWith('(') && HasMatchingOuterParentheses(rest))
+            {
+                return !EvaluateCondition(rest[1..^1], tfm);
+            }
+        }
+
+        return EvaluateSingleConditionTerm(expr, tfm);
     }
 
-    private static bool EvaluateSingleTfmTerm(string term, string tfm)
+    private static string StripOuterParentheses(string expr)
     {
-        while (term.StartsWith('(') && term.EndsWith(')') && term.Length >= 2)
+        var current = expr.Trim();
+        while (HasMatchingOuterParentheses(current))
         {
-            term = term[1..^1].Trim();
+            current = current[1..^1].Trim();
         }
-        if (!term.Contains("TargetFramework", StringComparison.OrdinalIgnoreCase))
+        return current;
+    }
+
+    private static bool HasMatchingOuterParentheses(string expr)
+    {
+        if (expr.Length < 2 || expr[0] != '(' || expr[^1] != ')')
+        {
+            return false;
+        }
+
+        var depth = 0;
+        var inQuote = false;
+        for (var i = 0; i < expr.Length; i++)
+        {
+            var c = expr[i];
+            if (c == '\'')
+            {
+                inQuote = !inQuote;
+                continue;
+            }
+            if (inQuote) continue;
+            if (c == '(') depth++;
+            else if (c == ')')
+            {
+                depth--;
+                if (depth == 0 && i < expr.Length - 1)
+                {
+                    return false;
+                }
+            }
+        }
+        return depth == 0;
+    }
+
+    private static List<string> SplitTopLevelLogicalOperator(string expr, string op)
+    {
+        var parts = new List<string>();
+        var depth = 0;
+        var inQuote = false;
+        var lastSplit = 0;
+
+        for (var i = 0; i < expr.Length; i++)
+        {
+            var c = expr[i];
+            if (c == '\'')
+            {
+                inQuote = !inQuote;
+                continue;
+            }
+            if (inQuote) continue;
+            if (c == '(') { depth++; continue; }
+            if (c == ')') { if (depth > 0) depth--; continue; }
+
+            if (depth == 0 &&
+                i > 0 &&
+                i + op.Length < expr.Length &&
+                expr.AsSpan(i, op.Length).Equals(op.AsSpan(), StringComparison.OrdinalIgnoreCase))
+            {
+                var before = expr[i - 1];
+                var after = expr[i + op.Length];
+                var validBefore = char.IsWhiteSpace(before) || before == ')';
+                var validAfter = char.IsWhiteSpace(after) || after == '(' || after == '!' || after == '\'';
+                if (validBefore && validAfter)
+                {
+                    parts.Add(expr[lastSplit..i].Trim());
+                    i += op.Length - 1;
+                    lastSplit = i + 1;
+                }
+            }
+        }
+
+        if (parts.Count > 0)
+        {
+            parts.Add(expr[lastSplit..].Trim());
+        }
+        return parts;
+    }
+
+    private static bool EvaluateSingleConditionTerm(string term, string? tfm)
+    {
+        term = StripOuterParentheses(term);
+        if (term.Equals("false", StringComparison.OrdinalIgnoreCase) ||
+            term.Equals("'false'", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        if (term.Equals("true", StringComparison.OrdinalIgnoreCase) ||
+            term.Equals("'true'", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        // Literal constant equality/inequality without MSBuild properties (e.g. 'true' == 'false')
+        if (!term.Contains("$(", StringComparison.Ordinal))
+        {
+            var literalEq = System.Text.RegularExpressions.Regex.Match(
+                term,
+                @"^'([^']*)'\s*(==|!=)\s*'([^']*)'$",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            if (literalEq.Success)
+            {
+                var eq = string.Equals(literalEq.Groups[1].Value, literalEq.Groups[3].Value, StringComparison.OrdinalIgnoreCase);
+                return literalEq.Groups[2].Value == "==" ? eq : !eq;
+            }
+            return true;
+        }
+
+        if (string.IsNullOrWhiteSpace(tfm) || !term.Contains("TargetFramework", StringComparison.OrdinalIgnoreCase))
         {
             return true;
         }
 
         var eqMatch = System.Text.RegularExpressions.Regex.Match(
             term,
-            @"^'\$\(TargetFramework\)'\s*(==|!=)\s*'([^']*)'$",
+            @"^'?\$\(TargetFramework\)'?\s*(==|!=)\s*'([^']*)'$",
             System.Text.RegularExpressions.RegexOptions.IgnoreCase);
         if (eqMatch.Success)
         {
@@ -514,12 +710,32 @@ internal static class CsprojMetadataReader
 
         var revEqMatch = System.Text.RegularExpressions.Regex.Match(
             term,
-            @"^'([^']*)'\s*(==|!=)\s*'\$\(TargetFramework\)'$",
+            @"^'([^']*)'\s*(==|!=)\s*'?\$\(TargetFramework\)'?$",
             System.Text.RegularExpressions.RegexOptions.IgnoreCase);
         if (revEqMatch.Success)
         {
             var eq = string.Equals(tfm, revEqMatch.Groups[1].Value, StringComparison.OrdinalIgnoreCase);
             return revEqMatch.Groups[2].Value == "==" ? eq : !eq;
+        }
+
+        var idMatch = System.Text.RegularExpressions.Regex.Match(
+            term,
+            @"^'?\$\(TargetFrameworkIdentifier\)'?\s*(==|!=)\s*'([^']*)'$",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        if (idMatch.Success && GetTargetFrameworkIdentifier(tfm) is { } tfmId)
+        {
+            var eq = string.Equals(tfmId, idMatch.Groups[2].Value, StringComparison.OrdinalIgnoreCase);
+            return idMatch.Groups[1].Value == "==" ? eq : !eq;
+        }
+
+        var revIdMatch = System.Text.RegularExpressions.Regex.Match(
+            term,
+            @"^'([^']*)'\s*(==|!=)\s*'?\$\(TargetFrameworkIdentifier\)'?$",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        if (revIdMatch.Success && GetTargetFrameworkIdentifier(tfm) is { } revTfmId)
+        {
+            var eq = string.Equals(revTfmId, revIdMatch.Groups[1].Value, StringComparison.OrdinalIgnoreCase);
+            return revIdMatch.Groups[2].Value == "==" ? eq : !eq;
         }
 
         var swMatch = System.Text.RegularExpressions.Regex.Match(
@@ -556,6 +772,18 @@ internal static class CsprojMetadataReader
 
         // Unrecognized condition syntax: conservatively keep the reference
         return true;
+    }
+
+    private static string? GetTargetFrameworkIdentifier(string tfm)
+    {
+        var parsed = ParseTfmVersion(tfm);
+        return parsed?.Family switch
+        {
+            "net" => ".NETCoreApp",
+            "netstandard" => ".NETStandard",
+            "netfx" => ".NETFramework",
+            _ => null
+        };
     }
 
     private static bool IsTfmCompatible(string actualTfm, string requiredTfm)

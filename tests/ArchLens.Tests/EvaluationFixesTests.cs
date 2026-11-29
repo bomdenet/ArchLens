@@ -6660,6 +6660,385 @@ public sealed class EvaluationFixesTests
         }
     }
 
+    [Fact]
+    public async Task Cycle15Fixes_SqlBudget_McpSymlinkAndRelativeBaseline_DeadCodeYamlAndAutoProfile_CsprojImportsAndConditions()
+    {
+        var tempDir = CreateTempDir();
+        try
+        {
+            // 1. SQLite cumulative result payload byte budget & column cap
+            var sqlEngine = new GraphSqlQueryEngine();
+            var emptyGraph = new CodeGraph(tempDir, [], []);
+            var budgetEx = Assert.Throws<InvalidOperationException>(() =>
+                sqlEngine.Execute(
+                    emptyGraph,
+                    "SELECT printf('%500000c', 'a'), printf('%500000c', 'b'), printf('%500000c', 'c'), printf('%500000c', 'd'), printf('%500000c', 'e') " +
+                    "FROM (SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3)"));
+            Assert.Contains("maximum allowed payload size", budgetEx.Message, StringComparison.OrdinalIgnoreCase);
+
+            var tooManyColsSql = "SELECT " + string.Join(", ", Enumerable.Range(1, 70).Select(i => $"{i} AS c{i}"));
+            Assert.Throws<ArgumentException>(() => sqlEngine.Execute(emptyGraph, tooManyColsSql));
+
+            // 2. MCP diff symlink escape prevention, symmetric relative baselineFile, non-.json rejection, and eager dead_code rulesPath validation
+            var workspaceDir = Path.Combine(tempDir, "ws");
+            var outsideDir = Path.Combine(tempDir, "outside");
+            Directory.CreateDirectory(workspaceDir);
+            Directory.CreateDirectory(outsideDir);
+            File.WriteAllText(Path.Combine(workspaceDir, "not-json.txt"), "root:x:0:0");
+
+            var stubGraph = new CodeGraph(
+                workspaceDir,
+                [new CodeNode("Ws.Svc", "Svc", "Ws.Svc", NodeKind.Type, "Ws", "Ws", TypeKind.Class)],
+                [],
+                [new ArchLens.Model.ProjectInfo("Ws", "Ws.csproj", "net10.0", [], [], 1, 1)]);
+            var sessions = new WorkspaceSessionManager([new StubGraphExtractor(stubGraph)]);
+            var tools = new ArchLensTools(sessions, new ArchitectureAnalyzerService(), new GraphSqlQueryEngine(), [new YamlRuleSetProvider()]);
+
+            // Eager non-YAML rejection on dead_code(rulesPath) before loading workspace
+            var badDeadCode = await tools.AnalyzeDeadCodeAsync(Path.Combine(tempDir, "does-not-exist"), rulesPath: Path.Combine(workspaceDir, "not-json.txt"));
+            Assert.True(badDeadCode.IsError);
+
+            // Non-.json baseline read rejected cleanly without parsing
+            var nonJsonRead = await tools.DiffAgainstBaselineAsync(workspaceDir, baselineFile: "not-json.txt");
+            Assert.True(nonJsonRead.IsError);
+
+            // Symmetric save + relative read
+            var saved = await tools.DiffAgainstBaselineAsync(workspaceDir, baselineFile: "sub/base.json", saveBaseline: true);
+            Assert.NotEqual(true, saved.IsError);
+            Assert.True(File.Exists(Path.Combine(workspaceDir, "sub", "base.json")));
+            var relRead = await tools.DiffAgainstBaselineAsync(workspaceDir, baselineFile: "sub/base.json");
+            Assert.NotEqual(true, relRead.IsError);
+
+            // Symlink directory & dangling file symlink escape blocked on saveBaseline
+            try
+            {
+                var dirLink = Path.Combine(workspaceDir, "outlink");
+                Directory.CreateSymbolicLink(dirLink, outsideDir);
+                var dirEscape = await tools.DiffAgainstBaselineAsync(workspaceDir, baselineFile: "outlink/escaped.json", saveBaseline: true);
+                Assert.True(dirEscape.IsError);
+                Assert.False(File.Exists(Path.Combine(outsideDir, "escaped.json")));
+
+                var fileLink = Path.Combine(workspaceDir, "dangling.json");
+                File.CreateSymbolicLink(fileLink, Path.Combine(outsideDir, "dangling-target.json"));
+                var fileEscape = await tools.DiffAgainstBaselineAsync(workspaceDir, baselineFile: "dangling.json", saveBaseline: true);
+                Assert.True(fileEscape.IsError);
+                Assert.False(File.Exists(Path.Combine(outsideDir, "dangling-target.json")));
+            }
+            catch (UnauthorizedAccessException)
+            {
+                // Skip symlink creation assertions on environments without symlink privileges
+            }
+
+            // 3. DeadCodeAnalyzer --profile auto classifies Benchmarks and tools/* executables as auxiliary
+            var analyzer = new ArchitectureAnalyzerService();
+            var libNode = new CodeNode("project:MyLib", "MyLib", "MyLib", NodeKind.Project, "MyLib",
+                Location: new SourceLocation("src/MyLib/MyLib.csproj", 1, 1),
+                Metadata: new Dictionary<string, string> { ["outputKind"] = "DynamicallyLinkedLibrary" });
+            var benchNode = new CodeNode("project:Benchmarks", "Benchmarks", "Benchmarks", NodeKind.Project, "Benchmarks",
+                Location: new SourceLocation("src/Benchmarks/Benchmarks.csproj", 1, 1),
+                Metadata: new Dictionary<string, string> { ["outputKind"] = "ConsoleApplication" });
+            var toolNode = new CodeNode("project:MyTool", "MyTool", "MyTool", NodeKind.Project, "MyTool",
+                Location: new SourceLocation("tools/MyTool/MyTool.csproj", 1, 1),
+                Metadata: new Dictionary<string, string> { ["outputKind"] = "ConsoleApplication" });
+            var pubApi = new CodeNode("MyLib.PublicApi", "PublicApi", "MyLib.PublicApi", NodeKind.Type, "MyLib", "MyLib",
+                TypeKind.Class, AccessibilityKind.Public,
+                Metadata: new Dictionary<string, string> { ["outputKind"] = "DynamicallyLinkedLibrary" });
+            var autoGraph = new CodeGraph(tempDir, [libNode, benchNode, toolNode, pubApi], []);
+            var autoReport = analyzer.AnalyzeDeadCode(autoGraph, NodeKind.Type, profile: "auto");
+            Assert.Equal("lib", autoReport.Profile);
+            Assert.DoesNotContain(autoReport.Candidates, c => c.NodeId == "MyLib.PublicApi");
+
+            // 4. YAML rule-level no_dead_code excludes and acknowledgements merged by LoadDeadCode*
+            var yamlPath = Path.Combine(tempDir, "deadcode-rules.yaml");
+            File.WriteAllText(yamlPath, """
+                version: 1
+                rules:
+                  - id: DC-TYPE
+                    type: no_dead_code
+                    scope: type
+                    exclude:
+                      - "MyLib.Generated.*"
+                    acknowledge:
+                      - symbol: "MyLib.ReflectionOnly"
+                        reason: "Activated via DI"
+                  - id: DC-METHOD
+                    type: no_dead_code
+                    scope: method
+                    exclude:
+                      - "MyLib.MethodOnly.*"
+                """);
+            var yamlProvider = new YamlRuleSetProvider();
+            var typeExcludes = yamlProvider.LoadDeadCodeExcludes(yamlPath, NodeKind.Type);
+            Assert.Contains("MyLib.Generated.*", typeExcludes);
+            Assert.DoesNotContain("MyLib.MethodOnly.*", typeExcludes);
+            var typeAcks = yamlProvider.LoadDeadCodeAcknowledgements(yamlPath, NodeKind.Type);
+            Assert.Contains(typeAcks, a => a.Symbol == "MyLib.ReflectionOnly");
+
+            // 5. CsprojMetadataReader follows explicit <Import> and evaluates parenthesized Or, Condition="false", and TargetFrameworkIdentifier
+            WriteFile(tempDir, "ImportsProj/Shared.props", """
+                <Project>
+                  <PropertyGroup>
+                    <TargetFramework>net10.0</TargetFramework>
+                    <AssemblyName>CustomImportedAsm</AssemblyName>
+                  </PropertyGroup>
+                  <ItemGroup>
+                    <PackageReference Include="PkgAlways" Version="1.0.0" Condition="'$(TargetFramework)' == 'net10.0'" />
+                    <PackageReference Include="PkgDisabled" Version="1.0.0" Condition="false" />
+                    <PackageReference Include="PkgLiteralFalse" Version="1.0.0" Condition="'true' == 'false'" />
+                    <PackageReference Include="PkgParenOr" Version="1.0.0" Condition="('$(TargetFramework)' == 'net8.0' Or '$(TargetFramework)' == 'net10.0') And '$(TargetFramework)' != 'net9.0'" />
+                    <PackageReference Include="PkgNetFxOnly" Version="1.0.0" Condition="$(TargetFrameworkIdentifier) == '.NETFramework'" />
+                  </ItemGroup>
+                </Project>
+                """);
+            WriteFile(tempDir, "ImportsProj/ImportsProj.csproj", """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <Import Project="Shared.props" />
+                </Project>
+                """);
+            WriteFile(tempDir, "ImportsProj/Thing.cs", "namespace ImportsProj { public sealed class Thing { } }");
+            using var roslyn = new RoslynCodeGraphExtractor(keepWorkspacesWarm: false);
+            var importedSnap = await roslyn.ExtractAsync(Path.Combine(tempDir, "ImportsProj", "ImportsProj.csproj"));
+            var importedProj = Assert.Single(importedSnap.Graph.Projects);
+            Assert.Equal("net10.0", importedProj.TargetFramework);
+            Assert.Contains("PkgAlways", importedProj.PackageReferences);
+            Assert.Contains("PkgParenOr", importedProj.PackageReferences);
+            Assert.DoesNotContain("PkgDisabled", importedProj.PackageReferences);
+            Assert.DoesNotContain("PkgLiteralFalse", importedProj.PackageReferences);
+            Assert.DoesNotContain("PkgNetFxOnly", importedProj.PackageReferences);
+        }
+        finally
+        {
+            TryDeleteDir(tempDir);
+        }
+    }
+
+    [Fact]
+    public async Task Cycle15Fixes_WarmIncremental_PreservesCustomAssemblyNameCollisionEdges_AndCaseOnlyFileRename()
+    {
+        var tempDir = CreateTempDir();
+        try
+        {
+            WriteFile(tempDir, "WarmC4.slnx", """
+                <Solution>
+                  <Project Path="LibA/LibA.csproj" />
+                  <Project Path="AppB/AppB.csproj" />
+                </Solution>
+                """);
+            WriteFile(tempDir, "LibA/LibA.csproj", """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup>
+                    <TargetFramework>net10.0</TargetFramework>
+                    <AssemblyName>CustomLibA</AssemblyName>
+                  </PropertyGroup>
+                </Project>
+                """);
+            WriteFile(tempDir, "LibA/Widget.cs", """
+                namespace Shared
+                {
+                    public sealed class Widget { public int Ping() => 1; }
+                }
+                """);
+            WriteFile(tempDir, "AppB/AppB.csproj", """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup>
+                    <OutputType>Exe</OutputType>
+                    <TargetFramework>net10.0</TargetFramework>
+                  </PropertyGroup>
+                  <ItemGroup>
+                    <ProjectReference Include="../LibA/LibA.csproj" Aliases="liba" />
+                  </ItemGroup>
+                </Project>
+                """);
+            WriteFile(tempDir, "AppB/Widget.cs", """
+                namespace Shared
+                {
+                    public sealed class Widget { }
+                }
+                """);
+            WriteFile(tempDir, "AppB/Item.cs", """
+                extern alias liba;
+                namespace AppB
+                {
+                    public sealed class Consumer
+                    {
+                        public int Run() => new liba::Shared.Widget().Ping();
+                    }
+                    public sealed class Program { public static void Main() => new Consumer().Run(); }
+                }
+                """);
+
+            var slnxPath = Path.Combine(tempDir, "WarmC4.slnx");
+            using var extractor = new RoslynCodeGraphExtractor(keepWorkspacesWarm: true);
+            var initial = await extractor.ExtractAsync(slnxPath);
+            Assert.Contains(initial.Graph.Edges, e => e.FromId == "AppB.Consumer" && e.ToId == "LibA::Shared.Widget");
+
+            // 1. Warm incremental edit in AppB must preserve edge to LibA::Shared.Widget despite custom <AssemblyName>CustomLibA</AssemblyName>
+            var itemPath = Path.Combine(tempDir, "AppB", "Item.cs");
+            File.WriteAllText(itemPath, """
+                extern alias liba;
+                namespace AppB
+                {
+                    public sealed class Consumer
+                    {
+                        public int Run() => new liba::Shared.Widget().Ping() + 1;
+                    }
+                    public sealed class Program { public static void Main() => new Consumer().Run(); }
+                }
+                """);
+            var edited = await extractor.ExtractIncrementalAsync(slnxPath, initial, new HashSet<string> { itemPath });
+            Assert.Contains(edited.Graph.Edges, e => e.FromId == "AppB.Consumer" && e.ToId == "LibA::Shared.Widget");
+
+            // 2. Case-only file rename on case-sensitive Linux filesystem must not drop types
+            if (OperatingSystem.IsLinux())
+            {
+                var lowerItemPath = Path.Combine(tempDir, "AppB", "item.cs");
+                File.Move(itemPath, lowerItemPath);
+                var renamed = await extractor.ExtractIncrementalAsync(slnxPath, edited, new HashSet<string> { itemPath, lowerItemPath });
+                Assert.NotNull(renamed.Graph.FindNode("AppB.Consumer"));
+                Assert.Contains(renamed.Graph.Edges, e => e.FromId == "AppB.Consumer" && e.ToId == "LibA::Shared.Widget");
+            }
+        }
+        finally
+        {
+            TryDeleteDir(tempDir);
+        }
+    }
+
+    [Fact]
+    public async Task Cycle15Fixes_IlParity_LocalFunctions_AsyncIterator_StatelessSubclass_ArtifactsSingleTfmAndImports()
+    {
+        var tempDir = CreateTempDir();
+        try
+        {
+            WriteFile(tempDir, "Directory.Build.props", """
+                <Project>
+                  <PropertyGroup>
+                    <UseArtifactsOutput>true</UseArtifactsOutput>
+                  </PropertyGroup>
+                </Project>
+                """);
+            WriteFile(tempDir, "IlC4.slnx", """
+                <Solution>
+                  <Project Path="App/App.csproj" />
+                  <Project Path="Imported/Imported.V1.csproj" />
+                </Solution>
+                """);
+            WriteFile(tempDir, "App/App.csproj", """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup>
+                    <OutputType>Exe</OutputType>
+                    <TargetFramework>net10.0</TargetFramework>
+                    <ImplicitUsings>enable</ImplicitUsings>
+                    <Nullable>enable</Nullable>
+                  </PropertyGroup>
+                </Project>
+                """);
+            WriteFile(tempDir, "App/Program.cs", """
+                using App;
+
+                var total = ComputeLocal(args.Length);
+                Console.WriteLine(total);
+
+                static int ComputeLocal(int n)
+                {
+                    var sum = 0;
+                    for (var i = 0; i < n; i++)
+                    {
+                        if (i % 2 == 0) sum += i;
+                        else if (i % 3 == 0) sum += 1;
+                    }
+                    return sum;
+                }
+
+                namespace App
+                {
+                    public sealed class StreamProducer
+                    {
+                        public async IAsyncEnumerable<int> ProduceAsync(int count)
+                        {
+                            for (var i = 0; i < count; i++)
+                            {
+                                await Task.Yield();
+                                if (i % 2 == 0) yield return i;
+                            }
+                        }
+                    }
+
+                    public abstract class ReaderBase
+                    {
+                        public abstract int ReadA();
+                        public abstract int ReadB();
+                        public abstract int ReadC();
+                        public abstract int ReadD();
+                    }
+
+                    public sealed class DisposedReader : ReaderBase
+                    {
+                        public override int ReadA() => throw new ObjectDisposedException(nameof(DisposedReader));
+                        public override int ReadB() => throw new ObjectDisposedException(nameof(DisposedReader));
+                        public override int ReadC() => throw new ObjectDisposedException(nameof(DisposedReader));
+                        public override int ReadD() => throw new ObjectDisposedException(nameof(DisposedReader));
+                    }
+                }
+                """);
+            WriteFile(tempDir, "Imported/Shared.props", """
+                <Project>
+                  <PropertyGroup>
+                    <AssemblyName>ImportedAsm</AssemblyName>
+                    <ArtifactsProjectName>ImportedAsm</ArtifactsProjectName>
+                    <TargetFramework>netstandard2.0</TargetFramework>
+                    <ArtifactsPivots>$(Configuration.ToLowerInvariant())_v$(Flavor)</ArtifactsPivots>
+                  </PropertyGroup>
+                </Project>
+                """);
+            WriteFile(tempDir, "Imported/Imported.V1.csproj", """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup>
+                    <Flavor>1</Flavor>
+                  </PropertyGroup>
+                  <Import Project="Shared.props" />
+                </Project>
+                """);
+            WriteFile(tempDir, "Imported/Marker.cs", "namespace Imported { public sealed class Marker { } }");
+
+            var slnxPath = Path.Combine(tempDir, "IlC4.slnx");
+            var buildProc = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = "dotnet",
+                Arguments = $"build \"{slnxPath}\" -nologo -v q",
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            })!;
+            await buildProc.WaitForExitAsync();
+            Assert.Equal(0, buildProc.ExitCode);
+
+            var il = new MetadataCodeGraphExtractor();
+            var snap = await il.ExtractAsync(slnxPath, new ExtractionOptions(IncludeMethods: true, TargetFramework: "net10.0"));
+
+            // 1. Both UseArtifactsOutput single-TFM project AND <Import>-configured ArtifactsProjectName/ArtifactsPivots project loaded cleanly
+            Assert.False(snap.Graph.LoadStatus?.Degraded ?? false);
+            Assert.Equal(2, snap.Graph.Projects.Count);
+            Assert.NotNull(snap.Graph.FindNode("Imported.Marker"));
+
+            // 2. Local function branches folded into top-level Program CC (>= 4, not collapsed to 1)
+            var programNode = snap.Graph.GetNodes(NodeKind.Type).First(n => n.Name == "Program");
+            Assert.True(programNode.CyclomaticComplexity >= 4, $"Expected local function CC folded into Program, got {programNode.CyclomaticComplexity}");
+
+            // 3. Async IAsyncEnumerable<T> CC not inflated by compiler plumbing (should be <= 6, not 30-50)
+            var produceMethod = snap.Graph.GetNodes(NodeKind.Method).First(m => m.Name == "ProduceAsync");
+            Assert.InRange(produceMethod.CyclomaticComplexity, 3, 6);
+
+            // 4. Stateless subclass inheriting ReaderBase gets LCOM4 == 1 (not 4)
+            var disposedReader = snap.Graph.FindNode("App.DisposedReader");
+            Assert.NotNull(disposedReader);
+            Assert.Equal(1, disposedReader!.Lcom4);
+        }
+        finally
+        {
+            TryDeleteDir(tempDir);
+        }
+    }
+
     private sealed class FixedMethodCustomMetricCalculator : ICustomMetricCalculator
     {
         public string MetricName => "custom_score";

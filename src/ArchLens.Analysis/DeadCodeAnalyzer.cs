@@ -611,15 +611,25 @@ public sealed class DeadCodeAnalyzer
             relPath.StartsWith("samples/", StringComparison.OrdinalIgnoreCase) ||
             relPath.StartsWith("examples/", StringComparison.OrdinalIgnoreCase) ||
             relPath.StartsWith("benchmarks/", StringComparison.OrdinalIgnoreCase) ||
+            relPath.StartsWith("benchmark/", StringComparison.OrdinalIgnoreCase) ||
+            relPath.StartsWith("tools/", StringComparison.OrdinalIgnoreCase) ||
             relPath.Contains("/tests/", StringComparison.OrdinalIgnoreCase) ||
             relPath.Contains("/samples/", StringComparison.OrdinalIgnoreCase) ||
-            relPath.Contains("/examples/", StringComparison.OrdinalIgnoreCase))
+            relPath.Contains("/examples/", StringComparison.OrdinalIgnoreCase) ||
+            relPath.Contains("/benchmarks/", StringComparison.OrdinalIgnoreCase) ||
+            relPath.Contains("/benchmark/", StringComparison.OrdinalIgnoreCase) ||
+            relPath.Contains("/tools/", StringComparison.OrdinalIgnoreCase))
         {
             return true;
         }
 
         var name = projectNode.Name;
-        return name.EndsWith(".Playground", StringComparison.OrdinalIgnoreCase) ||
+        return name.Equals("Benchmarks", StringComparison.OrdinalIgnoreCase) ||
+               name.Equals("Benchmark", StringComparison.OrdinalIgnoreCase) ||
+               name.Equals("Samples", StringComparison.OrdinalIgnoreCase) ||
+               name.Equals("Sample", StringComparison.OrdinalIgnoreCase) ||
+               name.Equals("Playground", StringComparison.OrdinalIgnoreCase) ||
+               name.EndsWith(".Playground", StringComparison.OrdinalIgnoreCase) ||
                name.EndsWith(".Demo", StringComparison.OrdinalIgnoreCase) ||
                name.EndsWith(".Sample", StringComparison.OrdinalIgnoreCase) ||
                name.EndsWith(".Samples", StringComparison.OrdinalIgnoreCase) ||

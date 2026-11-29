@@ -291,8 +291,11 @@ public sealed class GraphSqlQueryEngine
 
         // Layer 2: Engine-level SQLite authorizer allowing ONLY read-only SELECT / READ / safe functions
         var handle = conn.Handle!;
-        // Cap maximum string/blob allocation per SQL value to 4 MB to prevent OOM DoS (e.g. printf/hex bombs).
-        raw.sqlite3_limit(handle, raw.SQLITE_LIMIT_LENGTH, 4 * 1024 * 1024);
+        // Cap maximum string/blob allocation per SQL value (1 MB) and column count (64) to prevent OOM DoS.
+        const int MaxCellBytes = 1 * 1024 * 1024;
+        const long MaxTotalResultBytes = 4L * 1024 * 1024;
+        raw.sqlite3_limit(handle, raw.SQLITE_LIMIT_LENGTH, MaxCellBytes);
+        raw.sqlite3_limit(handle, raw.SQLITE_LIMIT_COLUMN, 64);
         var deadlineMs = Environment.TickCount64 + (long)Math.Ceiling(effectiveTimeout.TotalMilliseconds);
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeoutCts.CancelAfter(effectiveTimeout);
@@ -358,9 +361,19 @@ public sealed class GraphSqlQueryEngine
 
             var rows = new List<IReadOnlyDictionary<string, object?>>();
             var truncated = false;
+            long totalPayloadBytes = 0;
 
             while (reader.Read())
             {
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    throw new OperationCanceledException("SQL query was cancelled.", cancellationToken);
+                }
+                if (timeoutCts.IsCancellationRequested || Environment.TickCount64 >= deadlineMs)
+                {
+                    throw new TimeoutException($"SQL query exceeded the {effectiveTimeout.TotalSeconds:0.#}s execution time limit.");
+                }
+
                 if (rows.Count >= clampedMaxRows)
                 {
                     truncated = true;
@@ -370,7 +383,26 @@ public sealed class GraphSqlQueryEngine
                 var row = new Dictionary<string, object?>(reader.FieldCount, StringComparer.Ordinal);
                 for (var i = 0; i < reader.FieldCount; i++)
                 {
-                    row[columns[i]] = reader.IsDBNull(i) ? null : reader.GetValue(i);
+                    if (reader.IsDBNull(i))
+                    {
+                        row[columns[i]] = null;
+                        continue;
+                    }
+
+                    var value = reader.GetValue(i);
+                    totalPayloadBytes += value switch
+                    {
+                        string s => s.Length,
+                        byte[] bytes => bytes.Length,
+                        _ => 16
+                    };
+                    if (totalPayloadBytes > MaxTotalResultBytes)
+                    {
+                        throw new InvalidOperationException(
+                            $"SQL query result exceeded maximum allowed payload size ({MaxTotalResultBytes / (1024 * 1024)} MB). Narrow your SELECT expressions or LIMIT.");
+                    }
+
+                    row[columns[i]] = value;
                 }
                 rows.Add(row);
             }

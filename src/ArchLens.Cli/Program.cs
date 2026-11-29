@@ -255,6 +255,10 @@ var includeMethods = options.ContainsKey("include-methods") ||
 var includeAnalyzers = options.ContainsKey("include-analyzers") || command == "analyzers";
 var topLevelIncludeAnalyzers = includeAnalyzers;
 var analyzerCategories = ParseCategories(options.GetValueOrDefault("categories") ?? options.GetValueOrDefault("analyzer-categories"));
+if (command == "query" && includeAnalyzers && analyzerCategories is null)
+{
+    analyzerCategories = ["all"];
+}
 var targetFramework = (options.GetValueOrDefault("tfm") ?? options.GetValueOrDefault("target-framework"))?.Trim();
 if (string.IsNullOrWhiteSpace(targetFramework)) targetFramework = null;
 var backend = options.GetValueOrDefault("backend")?.Trim();
@@ -1390,9 +1394,9 @@ try
             }
             if (!string.IsNullOrWhiteSpace(discoveredConfig) && yamlProvider.CanLoad(discoveredConfig))
             {
-                var loadedAcks = yamlProvider.LoadDeadCodeAcknowledgements(discoveredConfig);
+                var loadedAcks = yamlProvider.LoadDeadCodeAcknowledgements(discoveredConfig, scope);
                 if (loadedAcks.Count > 0) acknowledged = loadedAcks;
-                var loadedExcludes = yamlProvider.LoadDeadCodeExcludes(discoveredConfig);
+                var loadedExcludes = yamlProvider.LoadDeadCodeExcludes(discoveredConfig, scope);
                 if (loadedExcludes.Count > 0) excludePatterns = loadedExcludes;
             }
             var explicitPublicOverride = explicitNoPublic ? false : explicitPublicFlag;
@@ -2801,14 +2805,8 @@ try
 catch (Exception ex)
 {
     var friendlyMsg = FormatFriendlyCliErrorMessage(ex);
-    try
-    {
-        WriteFailureSarifIfRequested(sarifOutput, command, outputFile, friendlyMsg);
-    }
-    catch (Exception writeEx)
-    {
-        Console.Error.WriteLine($"Error: {writeEx.Message}");
-    }
+    WriteFriendlyCliError(ex);
+    WriteFailureSarifIfRequested(sarifOutput, command, outputFile, friendlyMsg);
     if (jsonOutput && !sarifOutput)
     {
         var errorCode = IsSdkNotFoundException(ex)
@@ -2823,16 +2821,8 @@ catch (Exception ex)
                 _ => "error"
             };
         var errorPayload = JsonSerializer.Serialize(new { error = errorCode, message = friendlyMsg }, jsonOpts);
-        try
-        {
-            WriteOutput(errorPayload, outputFile);
-        }
-        catch
-        {
-            Console.Out.WriteLine(errorPayload);
-        }
+        Console.Out.WriteLine(errorPayload);
     }
-    WriteFriendlyCliError(ex);
     return 2;
 }
 
@@ -3274,9 +3264,16 @@ static void WriteFailureSarifIfRequested(bool sarifOutput, string? command, stri
 {
     if (sarifOutput && command is "check" or "diff" or "analyzers")
     {
-        WriteOutput(
-            SarifExporter.Export(toolErrors: [message], executionSuccessful: false),
-            outputFile);
+        try
+        {
+            WriteOutput(
+                SarifExporter.Export(toolErrors: [message], executionSuccessful: false),
+                outputFile);
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"Warning: Could not write failure SARIF to '{outputFile}': {ex.Message}");
+        }
     }
 }
 
@@ -3539,7 +3536,7 @@ static void PrintHelp()
       archlens batch     <path> (--commands "overview;hotspots --top 5;check" | --file <path>) [--rules <yaml>] [--preset <name>] [--root-namespace <ns>] [--include-degraded] [--output <file>]
       archlens presets   [--json]
       archlens init      [dir] [--preset clean-architecture|vertical-slice|modular-monolith|ddd] [--root-namespace <ns>] [--output <file|dir>] [--force] [--json]
-      archlens dead-code <path> [--scope type|method] [--profile auto|app|lib|strict] [--filter <glob>] [--public-api-entry-points true|false] [--top 100] [--include-tests] [--tfm <tfm>] [--json]
+      archlens dead-code <path> [--scope type|method] [--profile auto|app|lib|strict] [--rules <yaml>] [--filter <glob>] [--public-api-entry-points true|false] [--top 100] [--include-tests] [--tfm <tfm>] [--json]
       archlens di        <path> [--lifetime singleton|scoped|transient] [--project <glob>] [--service-type <substr|glob>] [--only-captive] [--only-unregistered (single-impl interfaces not registered in DI)] [--include-registrations] [--fail-on-captive] [--include-degraded] [--include-tests] [--tfm <tfm>] [--json]  (Roslyn only)
       archlens analyzers <path> [--categories Design,Maintainability,Performance] [--min-severity warning|info|error] [--elevate-warnings (elevate Info and suppressed rules to Warning)] [--filter <glob: rule ID, project, file path, or type/namespace>] [--include-degraded] [--format text|json|sarif | --json | --sarif] [--output <file>] [--top 100] [--include-tests] [--tfm <tfm>]  (Roslyn only)
       archlens baseline  <path> [--rules <yaml>] [--preset <name>] [--root-namespace <ns>] [--output <file|dir>] [--include-degraded] [--include-tests] [--include-methods] [--tfm <tfm>] [--json]

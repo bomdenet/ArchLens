@@ -39,6 +39,29 @@ public sealed class FeedbackTests
     }
 
     [Fact]
+    public void Sanitizer_RedactsAuthorizationSchemes_PrefixedSecrets_EscapedQuotes_AndPatUrls()
+    {
+        var input = string.Join(" ", [
+            "Authorization: Basic dXNlcjpwYXNz",
+            "Authorization: Token tok_secret_987654",
+            "DB_PASSWORD=supersecret_db_pass",
+            "CLIENT_SECRET: \"esc\\\"quote\\\"secret\"",
+            "MY_API_KEY=\"key_value_12345\"",
+            "https://my_pat_token_abc123@github.com/org/repo.git"
+        ]);
+
+        var cleaned = FeedbackSanitizer.Prepare(input, FeedbackSanitizer.MaxDetailsLength);
+
+        Assert.DoesNotContain("dXNlcjpwYXNz", cleaned, StringComparison.Ordinal);
+        Assert.DoesNotContain("tok_secret_987654", cleaned, StringComparison.Ordinal);
+        Assert.DoesNotContain("supersecret_db_pass", cleaned, StringComparison.Ordinal);
+        Assert.DoesNotContain("quote", cleaned, StringComparison.Ordinal);
+        Assert.DoesNotContain("key_value_12345", cleaned, StringComparison.Ordinal);
+        Assert.DoesNotContain("my_pat_token_abc123", cleaned, StringComparison.Ordinal);
+        Assert.Contains("https://<redacted>@github.com/org/repo.git", cleaned, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void Fingerprint_IsStableAcrossCaseAndWhitespace()
     {
         var first = FeedbackReport.ComputeFingerprint("bug", "hotspots", "Wrong  LOC\ncount reported");

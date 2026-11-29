@@ -41,6 +41,7 @@ public static partial class FeedbackSanitizer
         redacted = SlackToken().Replace(redacted, "<redacted-token>");
         redacted = AwsAccessKey().Replace(redacted, "<redacted-key>");
         redacted = UrlCredentials().Replace(redacted, "$1<redacted>@");
+        redacted = AuthorizationHeader().Replace(redacted, "$1=<redacted>");
         redacted = BearerToken().Replace(redacted, "Bearer <redacted-token>");
         redacted = SecretAssignment().Replace(redacted, "$1=<redacted>");
         redacted = WindowsUserPath().Replace(redacted, "%USERPROFILE%");
@@ -122,13 +123,16 @@ public static partial class FeedbackSanitizer
     [GeneratedRegex(@"\bAKIA[0-9A-Z]{16}\b")]
     private static partial Regex AwsAccessKey();
 
-    [GeneratedRegex(@"([A-Za-z][A-Za-z0-9+.\-]*://)[^/\s:@]+:[^/\s@]+@")]
+    [GeneratedRegex(@"([A-Za-z][A-Za-z0-9+.\-]*://)[^/\s@]+@")]
     private static partial Regex UrlCredentials();
+
+    [GeneratedRegex(@"(?i)""?'?\b(authorization)\b""?'?\s*[:=]\s*(?:""(?:\\.|[^""\\\r\n])*""|'(?:\\.|[^'\\\r\n])*'|(?:bearer|basic|token|apikey|digest|negotiate|ntlm)\s+[^\s,}\]]+|[^\s,}\]]+)")]
+    private static partial Regex AuthorizationHeader();
 
     [GeneratedRegex(@"(?i)\bbearer\s+[A-Za-z0-9._\-+/=]{10,}")]
     private static partial Regex BearerToken();
 
-    [GeneratedRegex(@"(?i)""?'?\b(token|password|passwd|secret|api[-_ ]?key|authorization)\b""?'?\s*[:=]\s*(?:""[^""\r\n]*""|'[^'\r\n]*'|[^\s,}\]]+)")]
+    [GeneratedRegex(@"(?i)""?'?([A-Za-z0-9_-]*(?:token|password|passwd|secret|api[-_ ]?key|authorization)[A-Za-z0-9_-]*)""?'?\s*[:=]\s*(?:""(?:\\.|[^""\\\r\n])*""|'(?:\\.|[^'\\\r\n])*'|[^\s,}\]]+)")]
     private static partial Regex SecretAssignment();
 
     [GeneratedRegex(@"[A-Za-z]:\\Users\\[^\\\s""']+")]

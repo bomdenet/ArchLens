@@ -281,7 +281,7 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
             var openGenericIndex = MetadataNameFormatter.BuildOpenGenericIndex(knownTypeIds);
             var context = new ExtractionContext(
                 rootDir, options, projectNameByAssemblyName, knownTypeIds, collidingTypeIds, openGenericIndex, knownMethodIds, methodIdsBySimpleKey,
-                interfacesByTypeKey, generatedPathCache, fileLocalRawToCanonical, enclosingTypeByTypeId, discovery.ProjectRefsByName);
+                interfacesByTypeKey, generatedPathCache, fileLocalRawToCanonical, enclosingTypeByTypeId, discovery.ProjectRefsByName, discovery.ProjectFilePathsByName);
 
             // Pass 2: Extract assemblies, types, folded state machines/closures, methods, and edges
             foreach (var asm in loaded)
@@ -444,7 +444,10 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
         ctx.CurrentProjectName = projectName;
         ctx.CurrentInternalRefs = internalRefs;
 
-        var relDllPath = MakeRelativePath(ctx.RootDir, asm.FilePath);
+        var relProjectPath = ctx.ProjectFilePathsByName is not null &&
+                             ctx.ProjectFilePathsByName.TryGetValue(projectName, out var csprojFilePath)
+            ? MakeRelativePath(ctx.RootDir, csprojFilePath)
+            : MakeRelativePath(ctx.RootDir, asm.FilePath);
         // Modern .NET executables are .dlls with a non-zero CorHeader entry point token!
         var hasEntryPoint = asm.PeReader.PEHeaders.IsExe ||
                             (asm.PeReader.PEHeaders.CorHeader?.EntryPointTokenOrRelativeVirtualAddress ?? 0) != 0;
@@ -481,7 +484,7 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
 
         ctx.ProjectInfos.Add(new ModelProjectInfo(
             Name: projectName,
-            FilePath: relDllPath,
+            FilePath: relProjectPath,
             TargetFramework: tfm,
             ProjectReferences: internalRefs,
             PackageReferences: externalRefs,
@@ -494,7 +497,7 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
             FullName: projectName,
             Kind: NodeKind.Project,
             ProjectName: projectName,
-            Location: new SourceLocation(relDllPath, 1, 1),
+            Location: new SourceLocation(relProjectPath, 1, 1),
             Metadata: new Dictionary<string, string>(StringComparer.Ordinal)
             {
                 ["outputKind"] = outputKind,
@@ -766,6 +769,13 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
             asm, th, td, typeId, structuralKey, baseTypeStructuralKey, ctx, stats, sourceDocuments,
             attributedStateMachineTypes, out var foldedByStateMachineType);
 
+        // Pre-fold direct compiler-generated local functions & lambdas declared on the owning type
+        // (e.g. <<Main>$>g__Helper|0_0, <Method>g__Local|1_0, <Method>b__0_0) so their CC, LCOM4 refs,
+        // and call edges are folded into their enclosing method before skipping them as standalone nodes.
+        FoldDirectCompilerGeneratedMethods(
+            asm, th, td, typeId, structuralKey, baseTypeStructuralKey, ctx, stats, sourceDocuments,
+            stateMachineTypeByMethod, foldedByStateMachineType, foldedHelpers);
+
         // Process declared methods of this type
         var instanceMethodRefs = new List<(string Name, HashSet<string> Fields, HashSet<string> Calls)>();
         var propertyAccessorLinks = new List<(string PropKey, HashSet<string> Fields, HashSet<string> Calls)>();
@@ -786,9 +796,12 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
                 instanceMethodRefs, propertyAccessorLinks, methodAttrNames);
         }
 
+        var hasObservedInstanceState = hasOwnInstanceFields ||
+            (hasInstanceState && (instanceMethodRefs.Any(m => m.Fields.Count > 0) ||
+                                  propertyAccessorLinks.Any(p => p.Fields.Count > 0)));
         var lcom4 = typeKind is ModelTypeKind.Interface or ModelTypeKind.Enum or ModelTypeKind.Delegate || isStatic
             ? 0
-            : ComputeIlLcom4(instanceMethodRefs, propertyAccessorLinks, hasInstanceState);
+            : ComputeIlLcom4(instanceMethodRefs, propertyAccessorLinks, hasObservedInstanceState);
 
         var isDataType = typeKind == ModelTypeKind.Record ||
                          (!isStatic && !isAbstract && typeKind is ModelTypeKind.Class or ModelTypeKind.Struct &&
@@ -856,6 +869,102 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
         return null;
     }
 
+    private static void FoldDirectCompilerGeneratedMethods(
+        LoadedAssembly asm,
+        TypeDefinitionHandle ownerHandle,
+        TypeDefinition ownerTd,
+        string ownerTypeId,
+        string ownerStructuralKey,
+        string? baseTypeStructuralKey,
+        ExtractionContext ctx,
+        TypeStatsAccumulator stats,
+        HashSet<string> sourceDocuments,
+        Dictionary<MethodDefinitionHandle, string> stateMachineTypeByMethod,
+        Dictionary<string, FoldedMethodContribution> foldedByStateMachineType,
+        Dictionary<string, FoldedMethodContribution> foldedHelpers)
+    {
+        if (ctx.Options.IncludeGeneratedCode)
+        {
+            return;
+        }
+
+        foreach (var mh in ownerTd.GetMethods())
+        {
+            var md = asm.Reader.GetMethodDefinition(mh);
+            var mName = asm.Reader.GetString(md.Name);
+            if (mName == "<Main>$" || !HasCompilerGeneratedAttribute(asm.Reader, md.GetCustomAttributes()))
+            {
+                continue;
+            }
+
+            // Only fold compiler-generated local functions / lambdas (names like "<Origin>g__Local|0_0", "<<Main>$>g__Foo|0_0", "<Origin>b__0_0")
+            var originName = TryExtractOriginMethodName(mName);
+            if (string.IsNullOrEmpty(originName))
+            {
+                continue;
+            }
+
+            var rawDocPath = TryGetMethodRawPdbDocumentPath(asm.PdbReader, mh);
+            if (IsGeneratedPdbDocumentPath(rawDocPath, ctx.RootDir, ctx.GeneratedPathCache))
+            {
+                continue;
+            }
+
+            var (loc, lines) = TryGetMethodSourceLocation(asm.PdbReader, mh, ctx.RootDir);
+            if (loc is not null)
+            {
+                sourceDocuments.Add(loc.FilePath);
+                stats.RecordLocation(loc, lines);
+            }
+
+            if (!foldedHelpers.TryGetValue(originName, out var contrib))
+            {
+                contrib = new FoldedMethodContribution();
+                foldedHelpers[originName] = contrib;
+            }
+
+            if (loc is not null)
+            {
+                contrib.Locations.Add((loc, lines));
+            }
+
+            // If this local function itself is async/iterator, fold its state machine into the outer origin method
+            if (stateMachineTypeByMethod.TryGetValue(mh, out var ownSmType) &&
+                foldedByStateMachineType.TryGetValue(ownSmType, out var smContrib))
+            {
+                contrib.ExtraComplexity += smContrib.ExtraComplexity;
+                contrib.Locations.AddRange(smContrib.Locations);
+                contrib.IlReferences.AddRange(smContrib.IlReferences);
+                contrib.LocalFields.UnionWith(smContrib.LocalFields);
+                contrib.LocalMethods.UnionWith(smContrib.LocalMethods);
+            }
+
+            if (md.RelativeVirtualAddress == 0)
+            {
+                continue;
+            }
+
+            try
+            {
+                var body = asm.PeReader.GetMethodBody(md.RelativeVirtualAddress);
+                var ilResult = IlBodyAnalyzer.Analyze(body, asm.Reader, ownerHandle, ownerStructuralKey, isStateMachine: false, baseTypeStructuralKey);
+                foreach (var (token, depKind) in ilResult.References)
+                {
+                    ResolveAndRecordIlToken(asm.Reader, ownerTypeId, token, depKind, loc ?? stats.PrimaryLocation, ctx);
+                }
+
+                contrib.ExtraComplexity += Math.Max(0, ilResult.CyclomaticComplexity - 1);
+                contrib.IlReferences.AddRange(ilResult.References);
+                contrib.LocalFields.UnionWith(ilResult.AccessedLocalFields);
+                contrib.LocalMethods.UnionWith(ilResult.CalledLocalMethods);
+            }
+            catch
+            {
+                // Skip unreadable IL body
+            }
+        }
+    }
+
     /// <summary>
     /// Walks compiler-generated nested state machines (&lt;Method&gt;d__N) and lambda/closure classes (&lt;&gt;c*),
     /// folding their IL dependencies, cyclomatic complexity, field/method accesses, and PDB locations
@@ -893,6 +1002,7 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
             var helperTd = asm.Reader.GetTypeDefinition(helperHandle);
             var helperName = asm.Reader.GetString(helperTd.Name);
             var isAttributedStateMachine = attributedStateMachineTypes.Contains(helperName);
+            var isStateMachineType = isAttributedStateMachine || helperName.Contains(">d__", StringComparison.Ordinal);
             var originMethodName = TryExtractOriginMethodName(helperName);
 
             foreach (var deeper in helperTd.GetNestedTypes())
@@ -909,6 +1019,15 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
                 var md = asm.Reader.GetMethodDefinition(mh);
                 var mName = asm.Reader.GetString(md.Name);
                 if (mName is ".ctor" or ".cctor" or "SetStateMachine")
+                {
+                    continue;
+                }
+
+                // On async/iterator/async-iterator state machines, only MoveNext contains the user's method body;
+                // compiler-synthesized plumbing (MoveNextAsync, DisposeAsync, GetAsyncEnumerator, IValueTaskSource.*, etc.)
+                // would otherwise severely inflate cyclomatic complexity.
+                var isMoveNext = mName == "MoveNext" || mName.EndsWith(".MoveNext", StringComparison.Ordinal);
+                if (isStateMachineType && !isMoveNext)
                 {
                     continue;
                 }
@@ -937,7 +1056,7 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
                 try
                 {
                     var body = asm.PeReader.GetMethodBody(md.RelativeVirtualAddress);
-                    var isStateMachine = mName == "MoveNext" && helperName.Contains(">d__", StringComparison.Ordinal);
+                    var isStateMachine = isStateMachineType && isMoveNext;
                     var ilResult = IlBodyAnalyzer.Analyze(body, asm.Reader, ownerHandle, ownerStructuralKey, isStateMachine, baseTypeStructuralKey);
 
                     foreach (var (token, depKind) in ilResult.References)
@@ -2278,10 +2397,11 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
     private static string? TryExtractOriginMethodName(string compilerGeneratedName)
     {
         // Handles "<MethodName>d__5", "<MethodName>b__0", "<MethodName>g__Local|1_0",
-        // "<<Main>$>d__0", and "<<MethodName>b__0>d" (async lambdas).
+        // "<<Main>$>d__0", "<<<Main>$>g__Local|0_0>d__1", and "<<MethodName>b__0>d" (async lambdas).
         if (compilerGeneratedName.Length > 2 && compilerGeneratedName[0] == '<')
         {
-            if (compilerGeneratedName.StartsWith("<<Main>$>", StringComparison.Ordinal))
+            if (compilerGeneratedName.StartsWith("<<Main>$>", StringComparison.Ordinal) ||
+                compilerGeneratedName.StartsWith("<<<Main>$>", StringComparison.Ordinal))
             {
                 return "<Main>$";
             }
@@ -2762,7 +2882,8 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
         Dictionary<string, string> ProjectNamesByDllPath,
         bool FromProjectFiles,
         List<string> NativeExeCandidates,
-        Dictionary<string, List<string>>? ProjectRefsByName = null);
+        Dictionary<string, List<string>>? ProjectRefsByName = null,
+        Dictionary<string, string>? ProjectFilePathsByName = null);
 
     private static AssemblyDiscoveryResult DiscoverAssemblies(
         string fullTarget,
@@ -3034,15 +3155,19 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
         string csprojPath,
         string? requestedTfm,
         out bool matchedRequestedTfm,
+        out string? resolvedTfm,
         HashSet<string>? availableTfms = null)
     {
         matchedRequestedTfm = string.IsNullOrWhiteSpace(requestedTfm);
+        resolvedTfm = null;
         var projDir = Path.GetDirectoryName(Path.GetFullPath(csprojPath));
         if (string.IsNullOrWhiteSpace(projDir)) return null;
 
+        var projectDocs = LoadCsprojDocumentsWithImports(csprojPath);
         var projBaseName = Path.GetFileNameWithoutExtension(csprojPath);
-        var assemblyName = ReadAssemblyName(csprojPath) ?? projBaseName;
-        var binDirs = ResolveCandidateBinDirectories(csprojPath, projDir, projBaseName);
+        var assemblyName = ReadAssemblyName(csprojPath, projectDocs) ?? projBaseName;
+        var (artifactsProjectName, pivotToken) = ReadArtifactsProjectNameAndPivots(projectDocs);
+        var binDirs = ResolveCandidateBinDirectories(csprojPath, projDir, projBaseName, assemblyName, artifactsProjectName, projectDocs);
         if (binDirs.Count == 0) return null;
 
         var candidates = new List<string>();
@@ -3083,53 +3208,244 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
         candidates = candidates.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         if (candidates.Count == 0) return null;
 
+        if (!string.IsNullOrWhiteSpace(pivotToken))
+        {
+            var pivotMatches = candidates
+                .Where(c =>
+                {
+                    var parentDirName = Path.GetFileName(Path.GetDirectoryName(c)) ?? string.Empty;
+                    return parentDirName.Contains(pivotToken, StringComparison.OrdinalIgnoreCase);
+                })
+                .ToList();
+            if (pivotMatches.Count > 0)
+            {
+                candidates = pivotMatches;
+            }
+        }
+
+        var declaredTfms = ReadDeclaredTargetFrameworks(csprojPath, projectDocs)
+            .OrderByDescending(ScoreTfmForDefaultSelection)
+            .ToList();
+
+        var candidateInfos = candidates
+            .Select(c => (Path: c, Tfm: InferCandidateTfm(c, declaredTfms)))
+            .ToList();
+
         if (availableTfms is not null)
         {
-            foreach (var c in candidates)
+            foreach (var info in candidateInfos)
             {
-                var inferredTfm = NormalizeOutputTfmSegment(Path.GetFileName(Path.GetDirectoryName(c)));
-                if (!string.IsNullOrWhiteSpace(inferredTfm))
+                if (!string.IsNullOrWhiteSpace(info.Tfm))
                 {
-                    availableTfms.Add(inferredTfm);
+                    availableTfms.Add(info.Tfm);
                 }
             }
         }
 
         if (!string.IsNullOrWhiteSpace(requestedTfm))
         {
-            var tfmMatch = candidates
-                .Where(p => p.Split(['/', '\\']).Any(s => MatchesTfmSegment(s, requestedTfm)))
-                .OrderByDescending(File.GetLastWriteTimeUtc)
+            var tfmMatch = candidateInfos
+                .Where(c => c.Path.Split(['/', '\\']).Any(s => MatchesTfmSegment(s, requestedTfm)) ||
+                            (!string.IsNullOrWhiteSpace(c.Tfm) && c.Tfm.Equals(requestedTfm, StringComparison.OrdinalIgnoreCase)))
+                .OrderByDescending(c => File.GetLastWriteTimeUtc(c.Path))
                 .FirstOrDefault();
-            if (tfmMatch is not null)
+            if (tfmMatch.Path is not null)
             {
                 matchedRequestedTfm = true;
-                return tfmMatch;
+                resolvedTfm = tfmMatch.Tfm ?? requestedTfm;
+                return tfmMatch.Path;
             }
             matchedRequestedTfm = false;
         }
 
         // Align default multi-TFM selection with Roslyn by preferring the highest modern .NET TFM
         // (e.g. net10.0 > net9.0 > net8.0 > netstandard2.1 > netstandard2.0 > net48 > net461).
-        var declaredTfms = ReadDeclaredTargetFrameworks(csprojPath)
-            .OrderByDescending(ScoreTfmForDefaultSelection)
-            .ToList();
         foreach (var declaredTfm in declaredTfms)
         {
-            var match = candidates
-                .Where(p => p.Split(['/', '\\']).Any(s => MatchesTfmSegment(s, declaredTfm)))
-                .OrderByDescending(File.GetLastWriteTimeUtc)
+            var match = candidateInfos
+                .Where(c => c.Path.Split(['/', '\\']).Any(s => MatchesTfmSegment(s, declaredTfm)) ||
+                            (!string.IsNullOrWhiteSpace(c.Tfm) && c.Tfm.Equals(declaredTfm, StringComparison.OrdinalIgnoreCase)))
+                .OrderByDescending(c => File.GetLastWriteTimeUtc(c.Path))
                 .FirstOrDefault();
-            if (match is not null)
+            if (match.Path is not null)
             {
-                return match;
+                resolvedTfm = match.Tfm ?? declaredTfm;
+                return match.Path;
             }
         }
 
-        return candidates
-            .OrderByDescending(p => ScoreTfmForDefaultSelection(NormalizeOutputTfmSegment(Path.GetFileName(Path.GetDirectoryName(p)))))
-            .ThenByDescending(File.GetLastWriteTimeUtc)
+        var best = candidateInfos
+            .OrderByDescending(c => ScoreTfmForDefaultSelection(c.Tfm))
+            .ThenByDescending(c => File.GetLastWriteTimeUtc(c.Path))
             .First();
+        resolvedTfm = best.Tfm;
+        return best.Path;
+    }
+
+    private static List<(string FilePath, XDocument Doc)> LoadCsprojDocumentsWithImports(string entryPath)
+    {
+        var docs = new List<(string FilePath, XDocument Doc)>();
+        var comparer = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
+            ? StringComparer.OrdinalIgnoreCase
+            : StringComparer.Ordinal;
+        var visited = new HashSet<string>(comparer);
+
+        void Visit(string filePath, int depth)
+        {
+            if (depth > 16) return;
+            var fullPath = Path.GetFullPath(filePath);
+            if (!visited.Add(fullPath) || !File.Exists(fullPath)) return;
+
+            XDocument doc;
+            try
+            {
+                doc = XDocument.Load(fullPath);
+            }
+            catch
+            {
+                return;
+            }
+
+            docs.Add((fullPath, doc));
+            var dir = Path.GetDirectoryName(fullPath);
+            if (string.IsNullOrWhiteSpace(dir)) return;
+
+            foreach (var importEl in doc.Descendants().Where(e => e.Name.LocalName == "Import"))
+            {
+                var rawProj = importEl.Attribute("Project")?.Value?.Trim();
+                if (string.IsNullOrWhiteSpace(rawProj)) continue;
+
+                var expanded = rawProj.Replace("$(MSBuildThisFileDirectory)", dir + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+                if (expanded.Contains("$(", StringComparison.Ordinal)) continue;
+
+                var normalized = expanded.Replace('\\', Path.DirectorySeparatorChar).Replace('/', Path.DirectorySeparatorChar);
+                var resolved = Path.IsPathRooted(normalized) ? normalized : Path.Combine(dir, normalized);
+                Visit(resolved, depth + 1);
+            }
+        }
+
+        Visit(entryPath, 0);
+        return docs;
+    }
+
+    private static (string? ArtifactsProjectName, string? PivotToken) ReadArtifactsProjectNameAndPivots(
+        IReadOnlyList<(string FilePath, XDocument Doc)> projectDocs)
+    {
+        var scalarProps = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        string? artifactsProjectName = null;
+        string? rawPivots = null;
+
+        foreach (var (_, doc) in projectDocs)
+        {
+            foreach (var pg in doc.Descendants().Where(e => e.Name.LocalName == "PropertyGroup"))
+            {
+                foreach (var prop in pg.Elements())
+                {
+                    var name = prop.Name.LocalName;
+                    var val = prop.Value?.Trim();
+                    if (string.IsNullOrWhiteSpace(val)) continue;
+
+                    if (name.Equals("ArtifactsProjectName", StringComparison.OrdinalIgnoreCase) &&
+                        !val.Contains("$(", StringComparison.Ordinal))
+                    {
+                        artifactsProjectName ??= val;
+                    }
+                    else if (name.Equals("ArtifactsPivots", StringComparison.OrdinalIgnoreCase))
+                    {
+                        rawPivots ??= val;
+                    }
+                    else if (!val.Contains("$(", StringComparison.Ordinal) &&
+                             string.IsNullOrWhiteSpace(prop.Attribute("Condition")?.Value))
+                    {
+                        scalarProps.TryAdd(name, val);
+                    }
+                }
+            }
+        }
+
+        string? pivotToken = null;
+        if (!string.IsNullOrWhiteSpace(rawPivots))
+        {
+            var expanded = System.Text.RegularExpressions.Regex.Replace(
+                rawPivots,
+                @"\$\(([A-Za-z_][A-Za-z0-9_]*)(?:\.ToLowerInvariant\(\)|\.ToLower\(\))?\)",
+                m =>
+                {
+                    var key = m.Groups[1].Value;
+                    if (scalarProps.TryGetValue(key, out var propVal))
+                    {
+                        return m.Value.Contains("ToLower", StringComparison.OrdinalIgnoreCase)
+                            ? propVal.ToLowerInvariant()
+                            : propVal;
+                    }
+                    return string.Empty;
+                },
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+
+            var cleaned = expanded.Trim('_', '-', '/', '\\', ' ');
+            if (!string.IsNullOrWhiteSpace(cleaned) && !cleaned.Contains("$(", StringComparison.Ordinal))
+            {
+                pivotToken = cleaned;
+            }
+        }
+
+        return (artifactsProjectName, pivotToken);
+    }
+
+    private static bool IsTfmLikeSegment(string? segment)
+    {
+        if (string.IsNullOrWhiteSpace(segment)) return false;
+        var norm = NormalizeOutputTfmSegment(segment);
+        if (string.IsNullOrWhiteSpace(norm)) return false;
+
+        if (norm.StartsWith("netstandard", StringComparison.OrdinalIgnoreCase) ||
+            norm.StartsWith("netcoreapp", StringComparison.OrdinalIgnoreCase) ||
+            norm.StartsWith("uap", StringComparison.OrdinalIgnoreCase) ||
+            norm.StartsWith("mono", StringComparison.OrdinalIgnoreCase) ||
+            norm.StartsWith("xamarin", StringComparison.OrdinalIgnoreCase) ||
+            norm.StartsWith("tizen", StringComparison.OrdinalIgnoreCase) ||
+            norm.StartsWith("portable-", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return norm.Length >= 4 &&
+               norm.StartsWith("net", StringComparison.OrdinalIgnoreCase) &&
+               char.IsAsciiDigit(norm[3]);
+    }
+
+    private static string? InferCandidateTfm(string dllPath, IReadOnlyList<string> declaredTfms)
+    {
+        var parentSegment = NormalizeOutputTfmSegment(Path.GetFileName(Path.GetDirectoryName(dllPath)));
+        if (IsTfmLikeSegment(parentSegment))
+        {
+            return parentSegment;
+        }
+
+        // Single-TFM UseArtifactsOutput=true (e.g. artifacts/bin/Proj/debug/Proj.dll) or custom ArtifactsPivots
+        // (e.g. debug_roslyn3.8) omit the TFM from the output directory name: infer from declared TFM or metadata.
+        if (declaredTfms.Count == 1)
+        {
+            return declaredTfms[0];
+        }
+
+        return TryReadAssemblyTfmFast(dllPath);
+    }
+
+    private static string? TryReadAssemblyTfmFast(string dllPath)
+    {
+        try
+        {
+            using var fs = new FileStream(dllPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var pe = new PEReader(fs);
+            if (!pe.HasMetadata) return null;
+            var reader = pe.GetMetadataReader();
+            return ResolveAssemblyTargetFramework(reader, inferredTfm: null);
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private static int ScoreTfmForDefaultSelection(string? tfm)
@@ -3165,7 +3481,13 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
         return 1_000;
     }
 
-    private static List<string> ResolveCandidateBinDirectories(string csprojPath, string projDir, string projBaseName)
+    private static List<string> ResolveCandidateBinDirectories(
+        string csprojPath,
+        string projDir,
+        string projBaseName,
+        string? assemblyName,
+        string? artifactsProjectName,
+        IReadOnlyList<(string FilePath, XDocument Doc)> projectDocs)
     {
         var dirs = new List<string>();
         void AddIfExists(string candidate)
@@ -3181,24 +3503,43 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
             catch { }
         }
 
+        var artifactFolderNames = new List<string>();
+        foreach (var n in new[] { artifactsProjectName, projBaseName, assemblyName })
+        {
+            if (!string.IsNullOrWhiteSpace(n) && !artifactFolderNames.Contains(n, StringComparer.OrdinalIgnoreCase))
+            {
+                artifactFolderNames.Add(n);
+            }
+        }
+
+        void AddArtifactBins(string artifactsRoot)
+        {
+            foreach (var folderName in artifactFolderNames)
+            {
+                AddIfExists(Path.Combine(artifactsRoot, "bin", folderName));
+            }
+        }
+
         AddIfExists(Path.Combine(projDir, "bin"));
 
-        // Inspect .csproj and ancestor Directory.Build.props for ArtifactsPath / UseArtifactsOutput / BaseOutputPath
-        var propsFiles = new List<string> { Path.GetFullPath(csprojPath) };
+        // Inspect .csproj, imported .props, and ancestor Directory.Build.props for ArtifactsPath / UseArtifactsOutput / BaseOutputPath
+        var propsDocs = new List<(string FilePath, XDocument Doc)>(projectDocs);
         var cur = projDir;
         for (var depth = 0; depth < 8 && !string.IsNullOrEmpty(cur); depth++)
         {
             var dbp = Path.Combine(cur, "Directory.Build.props");
-            if (File.Exists(dbp)) propsFiles.Add(dbp);
-            AddIfExists(Path.Combine(cur, "artifacts", "bin", projBaseName));
+            if (File.Exists(dbp))
+            {
+                try { propsDocs.Add((dbp, XDocument.Load(dbp))); } catch { }
+            }
+            AddArtifactBins(Path.Combine(cur, "artifacts"));
             cur = Path.GetDirectoryName(cur);
         }
 
-        foreach (var propsFile in propsFiles)
+        foreach (var (propsFile, doc) in propsDocs)
         {
             try
             {
-                var doc = XDocument.Load(propsFile);
                 var propsDir = Path.GetDirectoryName(propsFile) ?? projDir;
                 foreach (var el in doc.Descendants())
                 {
@@ -3213,13 +3554,13 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
                         if (!expanded.Contains('$', StringComparison.Ordinal))
                         {
                             var artRoot = Path.IsPathRooted(expanded) ? expanded : Path.Combine(propsDir, expanded);
-                            AddIfExists(Path.Combine(artRoot, "bin", projBaseName));
+                            AddArtifactBins(artRoot);
                         }
                     }
                     else if (local.Equals("UseArtifactsOutput", StringComparison.OrdinalIgnoreCase) &&
                              val.Equals("true", StringComparison.OrdinalIgnoreCase))
                     {
-                        AddIfExists(Path.Combine(propsDir, "artifacts", "bin", projBaseName));
+                        AddArtifactBins(Path.Combine(propsDir, "artifacts"));
                     }
                     else if (local.Equals("BaseOutputPath", StringComparison.OrdinalIgnoreCase) &&
                              !val.Contains('$', StringComparison.Ordinal))
@@ -3254,31 +3595,33 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
         segment.Equals(targetTfm, StringComparison.OrdinalIgnoreCase) ||
         segment.EndsWith("_" + targetTfm, StringComparison.OrdinalIgnoreCase);
 
-    private static List<string> ReadDeclaredTargetFrameworks(string csprojPath)
+    private static List<string> ReadDeclaredTargetFrameworks(
+        string csprojPath,
+        IReadOnlyList<(string FilePath, XDocument Doc)>? projectDocs = null)
     {
         var result = new List<string>();
-        static void Collect(string filePath, List<string> target)
+        static void CollectFromDoc(XDocument doc, List<string> target)
         {
-            try
+            foreach (var el in doc.Descendants())
             {
-                var doc = XDocument.Load(filePath);
-                foreach (var el in doc.Descendants())
+                if (el.Name.LocalName is not ("TargetFramework" or "TargetFrameworks")) continue;
+                foreach (var part in (el.Value ?? string.Empty).Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
                 {
-                    if (el.Name.LocalName is not ("TargetFramework" or "TargetFrameworks")) continue;
-                    foreach (var part in (el.Value ?? string.Empty).Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                    if (!part.Contains("$(", StringComparison.Ordinal) &&
+                        !target.Contains(part, StringComparer.OrdinalIgnoreCase))
                     {
-                        if (!part.Contains("$(", StringComparison.Ordinal) &&
-                            !target.Contains(part, StringComparer.OrdinalIgnoreCase))
-                        {
-                            target.Add(part);
-                        }
+                        target.Add(part);
                     }
                 }
             }
-            catch { }
         }
 
-        Collect(csprojPath, result);
+        var docs = projectDocs ?? LoadCsprojDocumentsWithImports(csprojPath);
+        foreach (var (_, doc) in docs)
+        {
+            CollectFromDoc(doc, result);
+        }
+
         if (result.Count == 0)
         {
             var dir = Path.GetDirectoryName(Path.GetFullPath(csprojPath));
@@ -3287,7 +3630,7 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
                 var props = Path.Combine(dir, "Directory.Build.props");
                 if (File.Exists(props))
                 {
-                    Collect(props, result);
+                    try { CollectFromDoc(XDocument.Load(props), result); } catch { }
                     if (result.Count > 0) break;
                 }
                 dir = Directory.GetParent(dir)?.FullName;
@@ -3296,21 +3639,22 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
         return result;
     }
 
-    private static string? ReadAssemblyName(string csprojPath)
+    private static string? ReadAssemblyName(
+        string csprojPath,
+        IReadOnlyList<(string FilePath, XDocument Doc)>? projectDocs = null)
     {
-        static string? TryReadFromXml(string filePath)
+        static string? TryReadFromDoc(XDocument doc)
         {
-            try
-            {
-                var doc = XDocument.Load(filePath);
-                var val = doc.Descendants().FirstOrDefault(e => e.Name.LocalName == "AssemblyName")?.Value?.Trim();
-                return string.IsNullOrWhiteSpace(val) || val.Contains("$(", StringComparison.Ordinal) ? null : val;
-            }
-            catch { return null; }
+            var val = doc.Descendants().FirstOrDefault(e => e.Name.LocalName == "AssemblyName")?.Value?.Trim();
+            return string.IsNullOrWhiteSpace(val) || val.Contains("$(", StringComparison.Ordinal) ? null : val;
         }
 
-        var direct = TryReadFromXml(csprojPath);
-        if (direct is not null) return direct;
+        var docs = projectDocs ?? LoadCsprojDocumentsWithImports(csprojPath);
+        foreach (var (_, doc) in docs)
+        {
+            var found = TryReadFromDoc(doc);
+            if (found is not null) return found;
+        }
 
         var dir = Path.GetDirectoryName(Path.GetFullPath(csprojPath));
         while (!string.IsNullOrWhiteSpace(dir))
@@ -3320,8 +3664,12 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
                 var p = Path.Combine(dir, fileName);
                 if (File.Exists(p))
                 {
-                    var inherited = TryReadFromXml(p);
-                    if (inherited is not null) return inherited;
+                    try
+                    {
+                        var inherited = TryReadFromDoc(XDocument.Load(p));
+                        if (inherited is not null) return inherited;
+                    }
+                    catch { }
                 }
             }
             dir = Directory.GetParent(dir)?.FullName;
@@ -3657,20 +4005,20 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
             }
 
             expected++;
-            var dll = FindBuiltAssemblyForCsproj(csproj, options.TargetFramework, out var matchedTfm, availableTfms);
+            var dll = FindBuiltAssemblyForCsproj(csproj, options.TargetFramework, out var matchedTfm, out var resolvedCandidateTfm, availableTfms);
             if (matchedTfm) anyTfmMatched = true;
             if (dll is not null)
             {
                 dlls.Add(dll);
                 projectNamesByDll[dll] = name;
-                var selectedTfm = NormalizeOutputTfmSegment(Path.GetFileName(Path.GetDirectoryName(dll))) ?? options.TargetFramework;
+                var selectedTfm = resolvedCandidateTfm ?? options.TargetFramework;
                 if (!string.IsNullOrWhiteSpace(selectedTfm))
                 {
                     projectRefsByName[name] = ReadProjectReferenceNames(csproj, selectedTfm);
                 }
                 if (!string.IsNullOrWhiteSpace(options.TargetFramework) && !matchedTfm)
                 {
-                    var fallbackTfm = NormalizeOutputTfmSegment(Path.GetFileName(Path.GetDirectoryName(dll))) ?? "default";
+                    var fallbackTfm = resolvedCandidateTfm ?? "default";
                     diagnostics.Add(new ExtractionDiagnostic(
                         ExtractionDiagnosticSeverity.Warning,
                         $"Requested TargetFramework '{options.TargetFramework}' did not match '{name}' (loaded '{fallbackTfm}'); analyzed '{fallbackTfm}' instead.",
@@ -3694,7 +4042,7 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
                 nameof(options.TargetFramework));
         }
 
-        return new AssemblyDiscoveryResult(rootDir, dlls, expected, excludedTests, missing, projectNamesByDll, FromProjectFiles: true, NativeExeCandidates: [], ProjectRefsByName: projectRefsByName);
+        return new AssemblyDiscoveryResult(rootDir, dlls, expected, excludedTests, missing, projectNamesByDll, FromProjectFiles: true, NativeExeCandidates: [], ProjectRefsByName: projectRefsByName, ProjectFilePathsByName: pathByName);
     }
 
     private static List<string> FindRecursiveSourceFiles(string rootDir, string pattern)
@@ -3754,8 +4102,9 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
 
         try
         {
-            var doc = XDocument.Load(csprojPath);
-            var isTestProp = doc.Descendants()
+            var docs = LoadCsprojDocumentsWithImports(csprojPath);
+            var isTestProp = docs
+                .SelectMany(d => d.Doc.Descendants())
                 .FirstOrDefault(e => e.Name.LocalName == "IsTestProject")?.Value?.Trim();
             if (isTestProp is not null)
             {
@@ -3792,7 +4141,8 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
                 }
             }
 
-            return doc.Descendants()
+            return docs
+                .SelectMany(d => d.Doc.Descendants())
                 .Where(e => e.Name.LocalName == "PackageReference")
                 .Select(e => e.Attribute("Include")?.Value)
                 .Any(pkg => !string.IsNullOrWhiteSpace(pkg) &&
@@ -3857,17 +4207,21 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
 
             try
             {
-                var doc = XDocument.Load(current);
-                foreach (var pref in doc.Descendants().Where(e => e.Name.LocalName.Equals("ProjectReference", StringComparison.OrdinalIgnoreCase)))
+                foreach (var (docPath, doc) in LoadCsprojDocumentsWithImports(current))
                 {
-                    if (IsAnalyzerOrNonOutputProjectReference(pref)) continue;
-                    var include = pref.Attribute("Include")?.Value;
-                    if (string.IsNullOrWhiteSpace(include)) continue;
-                    var normalized = include.Replace('\\', Path.DirectorySeparatorChar).Replace('/', Path.DirectorySeparatorChar);
-                    var refPath = Path.GetFullPath(Path.Combine(currentDir, normalized));
-                    if (File.Exists(refPath) && refPath.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase) && visited.Add(refPath))
+                    var baseDir = Path.GetDirectoryName(docPath) ?? currentDir;
+                    foreach (var pref in doc.Descendants().Where(e => e.Name.LocalName.Equals("ProjectReference", StringComparison.OrdinalIgnoreCase)))
                     {
-                        queue.Enqueue(refPath);
+                        if (IsAnalyzerOrNonOutputProjectReference(pref)) continue;
+                        if (!MatchesTargetFrameworkConditions(pref, null)) continue;
+                        var include = pref.Attribute("Include")?.Value;
+                        if (string.IsNullOrWhiteSpace(include)) continue;
+                        var normalized = include.Replace('\\', Path.DirectorySeparatorChar).Replace('/', Path.DirectorySeparatorChar);
+                        var refPath = Path.GetFullPath(Path.Combine(baseDir, normalized));
+                        if (File.Exists(refPath) && refPath.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase) && visited.Add(refPath))
+                        {
+                            queue.Enqueue(refPath);
+                        }
                     }
                 }
             }
@@ -3896,16 +4250,22 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
         var refs = new List<string>();
         try
         {
-            var doc = XDocument.Load(csprojPath);
-            foreach (var pref in doc.Descendants().Where(e => e.Name.LocalName.Equals("ProjectReference", StringComparison.OrdinalIgnoreCase)))
+            var docs = LoadCsprojDocumentsWithImports(csprojPath);
+            foreach (var (_, doc) in docs)
             {
-                if (IsAnalyzerOrNonOutputProjectReference(pref)) continue;
-                if (!MatchesTargetFrameworkConditions(pref, selectedTargetFramework)) continue;
-                var include = pref.Attribute("Include")?.Value;
-                if (!string.IsNullOrWhiteSpace(include))
+                foreach (var pref in doc.Descendants().Where(e => e.Name.LocalName.Equals("ProjectReference", StringComparison.OrdinalIgnoreCase)))
                 {
-                    var name = Path.GetFileNameWithoutExtension(include.Replace('\\', '/'));
-                    if (!string.IsNullOrWhiteSpace(name)) refs.Add(name);
+                    if (IsAnalyzerOrNonOutputProjectReference(pref)) continue;
+                    if (!MatchesTargetFrameworkConditions(pref, selectedTargetFramework)) continue;
+                    var include = pref.Attribute("Include")?.Value;
+                    if (!string.IsNullOrWhiteSpace(include))
+                    {
+                        var name = Path.GetFileNameWithoutExtension(include.Replace('\\', '/'));
+                        if (!string.IsNullOrWhiteSpace(name) && !refs.Contains(name, StringComparer.OrdinalIgnoreCase))
+                        {
+                            refs.Add(name);
+                        }
+                    }
                 }
             }
         }
@@ -3915,16 +4275,10 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
 
     private static bool MatchesTargetFrameworkConditions(XElement element, string? selectedTargetFramework)
     {
-        if (string.IsNullOrWhiteSpace(selectedTargetFramework))
-        {
-            return true;
-        }
-
         for (XElement? cur = element; cur is not null; cur = cur.Parent)
         {
             var cond = cur.Attribute("Condition")?.Value;
             if (!string.IsNullOrWhiteSpace(cond) &&
-                cond.Contains("TargetFramework", StringComparison.OrdinalIgnoreCase) &&
                 !EvaluateTargetFrameworkCondition(cond, selectedTargetFramework))
             {
                 return false;
@@ -3933,51 +4287,219 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
         return true;
     }
 
-    private static bool EvaluateTargetFrameworkCondition(string condition, string tfm)
+    private static bool EvaluateTargetFrameworkCondition(string condition, string? tfm)
     {
-        var orParts = System.Text.RegularExpressions.Regex.Split(condition, @"\s+Or\s+", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-        foreach (var orPart in orParts)
+        var expr = StripOuterParentheses(condition.Trim());
+        if (string.IsNullOrWhiteSpace(expr))
         {
-            var andParts = System.Text.RegularExpressions.Regex.Split(orPart, @"\s+And\s+", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-            var andOk = true;
-            foreach (var rawTerm in andParts)
+            return true;
+        }
+
+        var orParts = SplitTopLevelLogicalOperator(expr, "Or");
+        if (orParts.Count > 1)
+        {
+            return orParts.Any(part => EvaluateTargetFrameworkCondition(part, tfm));
+        }
+
+        var andParts = SplitTopLevelLogicalOperator(expr, "And");
+        if (andParts.Count > 1)
+        {
+            return andParts.All(part => EvaluateTargetFrameworkCondition(part, tfm));
+        }
+
+        if (expr.Length > 2 && expr[0] == '!')
+        {
+            var rest = expr[1..].Trim();
+            if (rest.StartsWith('(') && HasMatchingOuterParentheses(rest))
             {
-                var term = rawTerm.Trim();
-                while (term.StartsWith('(') && term.EndsWith(')') && term.Length >= 2) term = term[1..^1].Trim();
-                if (!term.Contains("TargetFramework", StringComparison.OrdinalIgnoreCase)) continue;
+                return !EvaluateTargetFrameworkCondition(rest[1..^1], tfm);
+            }
+        }
 
-                var eqMatch = System.Text.RegularExpressions.Regex.Match(term, @"^'\$\(TargetFramework\)'\s*(==|!=)\s*'([^']*)'$", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-                if (eqMatch.Success)
-                {
-                    var eq = string.Equals(tfm, eqMatch.Groups[2].Value, StringComparison.OrdinalIgnoreCase);
-                    if (eqMatch.Groups[1].Value == "==" ? !eq : eq) { andOk = false; break; }
-                    continue;
-                }
+        return EvaluateSingleTfmConditionTerm(expr, tfm);
+    }
 
-                var revMatch = System.Text.RegularExpressions.Regex.Match(term, @"^'([^']*)'\s*(==|!=)\s*'\$\(TargetFramework\)'$", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-                if (revMatch.Success)
-                {
-                    var eq = string.Equals(tfm, revMatch.Groups[1].Value, StringComparison.OrdinalIgnoreCase);
-                    if (revMatch.Groups[2].Value == "==" ? !eq : eq) { andOk = false; break; }
-                    continue;
-                }
+    private static string StripOuterParentheses(string expr)
+    {
+        var current = expr.Trim();
+        while (HasMatchingOuterParentheses(current))
+        {
+            current = current[1..^1].Trim();
+        }
+        return current;
+    }
 
-                var swMatch = System.Text.RegularExpressions.Regex.Match(term, @"^(!)?\s*'?\$\(TargetFramework\.StartsWith\('([^']+)'\)\)'?(?:\s*(==|!=)\s*'?(true|false)'?)?$", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-                if (swMatch.Success)
+    private static bool HasMatchingOuterParentheses(string expr)
+    {
+        if (expr.Length < 2 || expr[0] != '(' || expr[^1] != ')') return false;
+        var depth = 0;
+        var inQuote = false;
+        for (var i = 0; i < expr.Length; i++)
+        {
+            var c = expr[i];
+            if (c == '\'') { inQuote = !inQuote; continue; }
+            if (inQuote) continue;
+            if (c == '(') depth++;
+            else if (c == ')')
+            {
+                depth--;
+                if (depth == 0 && i < expr.Length - 1) return false;
+            }
+        }
+        return depth == 0;
+    }
+
+    private static List<string> SplitTopLevelLogicalOperator(string expr, string op)
+    {
+        var parts = new List<string>();
+        var depth = 0;
+        var inQuote = false;
+        var lastSplit = 0;
+        for (var i = 0; i < expr.Length; i++)
+        {
+            var c = expr[i];
+            if (c == '\'') { inQuote = !inQuote; continue; }
+            if (inQuote) continue;
+            if (c == '(') { depth++; continue; }
+            if (c == ')') { if (depth > 0) depth--; continue; }
+
+            if (depth == 0 && i > 0 && i + op.Length < expr.Length &&
+                expr.AsSpan(i, op.Length).Equals(op.AsSpan(), StringComparison.OrdinalIgnoreCase))
+            {
+                var before = expr[i - 1];
+                var after = expr[i + op.Length];
+                if ((char.IsWhiteSpace(before) || before == ')') &&
+                    (char.IsWhiteSpace(after) || after == '(' || after == '!' || after == '\''))
                 {
-                    var res = tfm.StartsWith(swMatch.Groups[2].Value, StringComparison.OrdinalIgnoreCase);
-                    if (swMatch.Groups[1].Success) res = !res;
-                    if (swMatch.Groups[3].Success)
-                    {
-                        var exp = swMatch.Groups[4].Value.Equals("true", StringComparison.OrdinalIgnoreCase);
-                        res = swMatch.Groups[3].Value == "==" ? res == exp : res != exp;
-                    }
-                    if (!res) { andOk = false; break; }
+                    parts.Add(expr[lastSplit..i].Trim());
+                    i += op.Length - 1;
+                    lastSplit = i + 1;
                 }
             }
-            if (andOk) return true;
         }
+        if (parts.Count > 0) parts.Add(expr[lastSplit..].Trim());
+        return parts;
+    }
+
+    private static bool EvaluateSingleTfmConditionTerm(string term, string? tfm)
+    {
+        term = StripOuterParentheses(term);
+        if (term.Equals("false", StringComparison.OrdinalIgnoreCase) || term.Equals("'false'", StringComparison.OrdinalIgnoreCase)) return false;
+        if (term.Equals("true", StringComparison.OrdinalIgnoreCase) || term.Equals("'true'", StringComparison.OrdinalIgnoreCase)) return true;
+
+        if (!term.Contains("$(", StringComparison.Ordinal))
+        {
+            var literalEq = System.Text.RegularExpressions.Regex.Match(term, @"^'([^']*)'\s*(==|!=)\s*'([^']*)'$", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            if (literalEq.Success)
+            {
+                var eq = string.Equals(literalEq.Groups[1].Value, literalEq.Groups[3].Value, StringComparison.OrdinalIgnoreCase);
+                return literalEq.Groups[2].Value == "==" ? eq : !eq;
+            }
+            return true;
+        }
+
+        if (string.IsNullOrWhiteSpace(tfm) || !term.Contains("TargetFramework", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        var eqMatch = System.Text.RegularExpressions.Regex.Match(term, @"^'?\$\(TargetFramework\)'?\s*(==|!=)\s*'([^']*)'$", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        if (eqMatch.Success)
+        {
+            var eq = string.Equals(tfm, eqMatch.Groups[2].Value, StringComparison.OrdinalIgnoreCase);
+            return eqMatch.Groups[1].Value == "==" ? eq : !eq;
+        }
+
+        var revMatch = System.Text.RegularExpressions.Regex.Match(term, @"^'([^']*)'\s*(==|!=)\s*'?\$\(TargetFramework\)'?$", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        if (revMatch.Success)
+        {
+            var eq = string.Equals(tfm, revMatch.Groups[1].Value, StringComparison.OrdinalIgnoreCase);
+            return revMatch.Groups[2].Value == "==" ? eq : !eq;
+        }
+
+        var idMatch = System.Text.RegularExpressions.Regex.Match(term, @"^'?\$\(TargetFrameworkIdentifier\)'?\s*(==|!=)\s*'([^']*)'$", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        if (idMatch.Success && GetIlTargetFrameworkIdentifier(tfm) is { } tfmId)
+        {
+            var eq = string.Equals(tfmId, idMatch.Groups[2].Value, StringComparison.OrdinalIgnoreCase);
+            return idMatch.Groups[1].Value == "==" ? eq : !eq;
+        }
+
+        var revIdMatch = System.Text.RegularExpressions.Regex.Match(term, @"^'([^']*)'\s*(==|!=)\s*'?\$\(TargetFrameworkIdentifier\)'?$", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        if (revIdMatch.Success && GetIlTargetFrameworkIdentifier(tfm) is { } revTfmId)
+        {
+            var eq = string.Equals(revTfmId, revIdMatch.Groups[1].Value, StringComparison.OrdinalIgnoreCase);
+            return revIdMatch.Groups[2].Value == "==" ? eq : !eq;
+        }
+
+        var swMatch = System.Text.RegularExpressions.Regex.Match(term, @"^(!)?\s*'?\$\(TargetFramework\.StartsWith\('([^']+)'\)\)'?(?:\s*(==|!=)\s*'?(true|false)'?)?$", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        if (swMatch.Success)
+        {
+            var res = tfm.StartsWith(swMatch.Groups[2].Value, StringComparison.OrdinalIgnoreCase);
+            if (swMatch.Groups[1].Success) res = !res;
+            if (swMatch.Groups[3].Success)
+            {
+                var exp = swMatch.Groups[4].Value.Equals("true", StringComparison.OrdinalIgnoreCase);
+                res = swMatch.Groups[3].Value == "==" ? res == exp : res != exp;
+            }
+            return res;
+        }
+
+        var compatMatch = System.Text.RegularExpressions.Regex.Match(term, @"^(!)?\s*'?\$\(\[MSBuild\]::IsTargetFrameworkCompatible\('?\$\(TargetFramework\)'?\s*,\s*'([^']+)'\)\)'?(?:\s*(==|!=)\s*'?(true|false)'?)?$", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        if (compatMatch.Success)
+        {
+            var res = IsIlTfmCompatible(tfm, compatMatch.Groups[2].Value);
+            if (compatMatch.Groups[1].Success) res = !res;
+            if (compatMatch.Groups[3].Success)
+            {
+                var exp = compatMatch.Groups[4].Value.Equals("true", StringComparison.OrdinalIgnoreCase);
+                res = compatMatch.Groups[3].Value == "==" ? res == exp : res != exp;
+            }
+            return res;
+        }
+
+        return true;
+    }
+
+    private static string? GetIlTargetFrameworkIdentifier(string tfm)
+    {
+        var parsed = ParseIlTfmVersion(tfm);
+        return parsed?.Family switch
+        {
+            "net" => ".NETCoreApp",
+            "netstandard" => ".NETStandard",
+            "netfx" => ".NETFramework",
+            _ => null
+        };
+    }
+
+    private static bool IsIlTfmCompatible(string actualTfm, string requiredTfm)
+    {
+        var a = ParseIlTfmVersion(actualTfm);
+        var r = ParseIlTfmVersion(requiredTfm);
+        if (a is null || r is null) return true;
+        if (a.Value.Family == r.Value.Family) return a.Value.Version >= r.Value.Version;
+        if (a.Value.Family == "net" && r.Value.Family == "netstandard") return true;
         return false;
+    }
+
+    private static (string Family, Version Version)? ParseIlTfmVersion(string tfm)
+    {
+        var baseTfm = tfm.Split('-')[0].Trim().ToLowerInvariant();
+        if (baseTfm.StartsWith("netstandard", StringComparison.Ordinal) &&
+            Version.TryParse(baseTfm["netstandard".Length..], out var nsVer))
+            return ("netstandard", nsVer);
+        if (baseTfm.StartsWith("netcoreapp", StringComparison.Ordinal) &&
+            Version.TryParse(baseTfm["netcoreapp".Length..], out var ncVer))
+            return ("net", ncVer);
+        if (baseTfm.StartsWith("net", StringComparison.Ordinal))
+        {
+            var rest = baseTfm[3..];
+            if (rest.Contains('.') && Version.TryParse(rest, out var modernVer))
+                return ("net", modernVer);
+            if (rest.Length >= 2 && rest.All(char.IsDigit))
+                return ("netfx", new Version(rest[0] - '0', rest[1] - '0', rest.Length > 2 ? rest[2] - '0' : 0));
+        }
+        return null;
     }
 
     private static HashSet<string> DetectIlTestSupportProjects(
@@ -4101,7 +4623,8 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
         Dictionary<string, bool> generatedPathCache,
         Dictionary<string, string> fileLocalRawToCanonical,
         Dictionary<string, string> enclosingTypeByTypeId,
-        Dictionary<string, List<string>>? projectRefsByName)
+        Dictionary<string, List<string>>? projectRefsByName,
+        Dictionary<string, string>? projectFilePathsByName = null)
     {
         public string RootDir { get; } = rootDir;
         public ExtractionOptions Options { get; } = options;
@@ -4116,6 +4639,7 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
         public Dictionary<string, string> FileLocalRawToCanonical { get; } = fileLocalRawToCanonical;
         public Dictionary<string, string> EnclosingTypeByTypeId { get; } = enclosingTypeByTypeId;
         public Dictionary<string, List<string>>? ProjectRefsByName { get; } = projectRefsByName;
+        public Dictionary<string, string>? ProjectFilePathsByName { get; } = projectFilePathsByName;
         public string CurrentProjectName { get; set; } = string.Empty;
         public List<string> CurrentInternalRefs { get; set; } = [];
         public List<CodeNode> Nodes { get; } = [];

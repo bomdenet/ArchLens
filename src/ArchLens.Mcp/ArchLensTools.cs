@@ -210,6 +210,21 @@ public sealed class ArchLensTools(
             RequireNonNegative(offset, "offset");
             var nodeScope = ParseDeadCodeScope(scope);
             ValidateFilterGlob(filter);
+            var yamlProvider = ruleProviders.OfType<YamlRuleSetProvider>().FirstOrDefault();
+            string? explicitRulesFullPath = null;
+            if (!string.IsNullOrWhiteSpace(rulesPath))
+            {
+                explicitRulesFullPath = Path.GetFullPath(rulesPath);
+                if (!File.Exists(explicitRulesFullPath))
+                {
+                    throw new InvalidDataException($"Rules file not found: '{explicitRulesFullPath}'.");
+                }
+                if (yamlProvider is not null && !yamlProvider.CanLoad(explicitRulesFullPath))
+                {
+                    throw new InvalidDataException($"Unsupported rules file format '{explicitRulesFullPath}'. Expected a .yaml or .yml file.");
+                }
+            }
+
             var opts = new ExtractionOptions(
                 IncludeTestProjects: includeTests,
                 IncludeMethods: nodeScope == NodeKind.Method,
@@ -225,26 +240,14 @@ public sealed class ArchLensTools(
                     : "auto";
             IReadOnlyList<DeadCodeAcknowledgement>? acknowledged = null;
             IReadOnlyList<string>? excludePatterns = null;
-            string? effectiveConfigPath;
-            if (!string.IsNullOrWhiteSpace(rulesPath))
+            var effectiveConfigPath = explicitRulesFullPath
+                ?? YamlRuleSetProvider.DiscoverConfigFile(path)
+                ?? YamlRuleSetProvider.DiscoverConfigFile(snapshot.Graph.RootPath);
+            if (effectiveConfigPath is not null && yamlProvider is not null)
             {
-                var fullRulesPath = Path.GetFullPath(rulesPath);
-                if (!File.Exists(fullRulesPath))
-                {
-                    throw new InvalidDataException($"Rules file not found: '{fullRulesPath}'.");
-                }
-                effectiveConfigPath = fullRulesPath;
-            }
-            else
-            {
-                effectiveConfigPath = YamlRuleSetProvider.DiscoverConfigFile(path)
-                    ?? YamlRuleSetProvider.DiscoverConfigFile(snapshot.Graph.RootPath);
-            }
-            if (effectiveConfigPath is not null && ruleProviders.OfType<YamlRuleSetProvider>().FirstOrDefault() is { } yamlProvider)
-            {
-                var loaded = yamlProvider.LoadDeadCodeAcknowledgements(effectiveConfigPath);
+                var loaded = yamlProvider.LoadDeadCodeAcknowledgements(effectiveConfigPath, nodeScope);
                 if (loaded.Count > 0) acknowledged = loaded;
-                var loadedExcludes = yamlProvider.LoadDeadCodeExcludes(effectiveConfigPath);
+                var loadedExcludes = yamlProvider.LoadDeadCodeExcludes(effectiveConfigPath, nodeScope);
                 if (loadedExcludes.Count > 0) excludePatterns = loadedExcludes;
             }
             var report = analyzer.AnalyzeDeadCode(
@@ -641,7 +644,10 @@ public sealed class ArchLensTools(
             string? explicitBaselinePath = null;
             if (!string.IsNullOrWhiteSpace(baselineFile))
             {
-                var resolved = Path.GetFullPath(baselineFile);
+                var workspaceRoot = ResolveTargetWorkspaceRoot(path);
+                var resolved = Path.IsPathRooted(baselineFile)
+                    ? Path.GetFullPath(baselineFile)
+                    : Path.GetFullPath(Path.Combine(workspaceRoot, baselineFile));
                 if (Directory.Exists(resolved))
                 {
                     return McpResponseFormatter.Error(
@@ -652,6 +658,14 @@ public sealed class ArchLensTools(
                 }
                 if (!saveBaseline && !resetBaseline)
                 {
+                    if (!resolved.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return McpResponseFormatter.Error(
+                            "invalid_argument",
+                            $"Parameter 'baselineFile' must end with '.json' (received '{baselineFile}').",
+                            resolved,
+                            "Pass an ArchLens baseline '.json' file path, or omit baselineFile to use the session baseline.");
+                    }
                     if (!File.Exists(resolved))
                     {
                         return McpResponseFormatter.Error(
@@ -850,6 +864,19 @@ public sealed class ArchLensTools(
         }
     }
 
+    private static string ResolveTargetWorkspaceRoot(string targetPath)
+    {
+        if (string.IsNullOrWhiteSpace(targetPath))
+        {
+            return Directory.GetCurrentDirectory();
+        }
+
+        var full = Path.GetFullPath(targetPath);
+        return Directory.Exists(full)
+            ? full
+            : Path.GetDirectoryName(full) ?? Directory.GetCurrentDirectory();
+    }
+
     private static string ResolveWorkspaceBaselineSavePath(string baselineFile, string workspaceRoot)
     {
         var fullSavePath = Path.IsPathRooted(baselineFile)
@@ -863,20 +890,69 @@ public sealed class ArchLensTools(
 
         if (!string.IsNullOrWhiteSpace(workspaceRoot))
         {
-            var fullRoot = Path.GetFullPath(workspaceRoot);
-            var rootWithSep = fullRoot.EndsWith(Path.DirectorySeparatorChar)
-                ? fullRoot
-                : fullRoot + Path.DirectorySeparatorChar;
+            var canonicalRoot = ResolveCanonicalPath(workspaceRoot);
+            var canonicalSavePath = ResolveCanonicalPath(fullSavePath);
+            var rootWithSep = canonicalRoot.EndsWith(Path.DirectorySeparatorChar)
+                ? canonicalRoot
+                : canonicalRoot + Path.DirectorySeparatorChar;
             var comparison = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
                 ? StringComparison.OrdinalIgnoreCase
                 : StringComparison.Ordinal;
-            if (!fullSavePath.StartsWith(rootWithSep, comparison))
+            if (!canonicalSavePath.StartsWith(rootWithSep, comparison))
             {
-                throw new ArgumentException($"Parameter 'baselineFile' must resolve inside the target workspace '{fullRoot}' when saving a baseline via MCP.");
+                throw new ArgumentException($"Parameter 'baselineFile' must resolve inside the target workspace '{canonicalRoot}' when saving a baseline via MCP.");
             }
+            return canonicalSavePath;
         }
 
         return fullSavePath;
+    }
+
+    private static string ResolveCanonicalPath(string path, int depth = 0)
+    {
+        if (depth > 32)
+        {
+            throw new ArgumentException($"Path '{path}' exceeds maximum symbolic link resolution depth.");
+        }
+
+        var full = Path.GetFullPath(path);
+        var root = Path.GetPathRoot(full);
+        if (string.IsNullOrEmpty(root))
+        {
+            return full;
+        }
+
+        var relative = full[root.Length..];
+        var segments = relative.Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries);
+        var current = root;
+
+        for (var i = 0; i < segments.Length; i++)
+        {
+            current = Path.Combine(current, segments[i]);
+            string? linkTarget = null;
+            try
+            {
+                linkTarget = new FileInfo(current).LinkTarget ?? new DirectoryInfo(current).LinkTarget;
+            }
+            catch
+            {
+                // Ignore inaccessible segments
+            }
+
+            if (linkTarget is not null)
+            {
+                var parentDir = Path.GetDirectoryName(current) ?? root;
+                var resolvedTarget = Path.IsPathRooted(linkTarget)
+                    ? linkTarget
+                    : Path.Combine(parentDir, linkTarget);
+                var remaining = i + 1 < segments.Length
+                    ? Path.Combine([resolvedTarget, .. segments[(i + 1)..]])
+                    : resolvedTarget;
+                return ResolveCanonicalPath(remaining, depth + 1);
+            }
+        }
+
+        return Path.GetFullPath(current);
     }
 
     private static List<string> FormatDisambiguatedCandidates(IReadOnlyList<CodeNode> ambiguous, out bool hasProjPrefix)

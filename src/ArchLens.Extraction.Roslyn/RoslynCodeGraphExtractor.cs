@@ -22,6 +22,11 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
             ? StringComparer.OrdinalIgnoreCase
             : StringComparer.Ordinal;
 
+    private static readonly StringComparison PathComparison =
+        OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+
     private readonly bool _keepWorkspacesWarm;
     private readonly ConcurrentDictionary<string, WarmWorkspaceSession> _warmSessions = new(PathKeyComparer);
     private int _disposed;
@@ -1697,7 +1702,8 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
         List<DiRegistration> diRegistrations,
         List<AnalyzerDiagnostic> analyzerDiagnostics,
         List<ExtractionDiagnostic> diagnostics,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IReadOnlyDictionary<string, string>? extraAssemblyNameMap = null)
     {
         // Pass 2a: Extract DI registrations, Minimal API handlers, XAML UI metadata, and Razor (.razor) components across ALL projects first
         // so cross-project handlers, XAML references, and Blazor components are registered in knownTypeIds before edge extraction.
@@ -1865,6 +1871,47 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
 
         var projectsByRawType = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
         var projectNameByAssemblyName = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        if (extraAssemblyNameMap is not null)
+        {
+            foreach (var (asmName, projName) in extraAssemblyNameMap)
+            {
+                if (!string.IsNullOrWhiteSpace(asmName) && !string.IsNullOrWhiteSpace(projName))
+                {
+                    projectNameByAssemblyName.TryAdd(asmName, projName);
+                }
+            }
+        }
+
+        // Seed preserved projects' custom <AssemblyName> -> ProjectName mappings so cross-project edges
+        // to colliding types in unchanged projects resolve accurately during warm/cold incremental updates.
+        foreach (var preservedProj in projectInfos)
+        {
+            if (string.IsNullOrWhiteSpace(preservedProj.Name)) continue;
+            projectNameByAssemblyName.TryAdd(preservedProj.Name, preservedProj.Name);
+            if (!string.IsNullOrWhiteSpace(preservedProj.FilePath))
+            {
+                try
+                {
+                    var fullPreserved = Path.IsPathRooted(preservedProj.FilePath)
+                        ? Path.GetFullPath(preservedProj.FilePath)
+                        : Path.GetFullPath(Path.Combine(rootDir, preservedProj.FilePath));
+                    CsprojMetadata? preservedMeta = null;
+                    if (!projectMetaByPath.TryGetValue(fullPreserved, out preservedMeta) && File.Exists(fullPreserved))
+                    {
+                        preservedMeta = CsprojMetadataReader.Read(fullPreserved, preservedProj.TargetFramework);
+                    }
+                    if (!string.IsNullOrWhiteSpace(preservedMeta?.AssemblyName))
+                    {
+                        projectNameByAssemblyName.TryAdd(preservedMeta.AssemblyName, preservedProj.Name);
+                    }
+                }
+                catch
+                {
+                    // Ignore malformed path
+                }
+            }
+        }
 
         // Include preserved type nodes from unchanged projects during incremental updates so colliding
         // type/method IDs retain their {ProjectName}:: disambiguation prefix across warm edits.
@@ -3740,7 +3787,7 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
         CancellationToken cancellationToken)
     {
         // Pre-read all existing changed .cs files with FileShare.ReadWrite outside lock so IO failures leave warm state untouched
-        var fileContents = new Dictionary<string, SourceText?>(StringComparer.OrdinalIgnoreCase);
+        var fileContents = new Dictionary<string, SourceText?>(PathKeyComparer);
         foreach (var rawPath in changedFilePaths)
         {
             if (!rawPath.EndsWith(".cs", StringComparison.OrdinalIgnoreCase))
@@ -3781,7 +3828,7 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
                     var matchingDocIds = solution.Projects
                         .SelectMany(p => p.Documents)
                         .Where(d => d.FilePath is not null &&
-                                    string.Equals(Path.GetFullPath(d.FilePath), fullPath, StringComparison.OrdinalIgnoreCase))
+                                    string.Equals(Path.GetFullPath(d.FilePath), fullPath, PathComparison))
                         .Select(d => d.Id)
                         .ToList();
 
@@ -3807,7 +3854,7 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
                                     var prefix = projDir.EndsWith(Path.DirectorySeparatorChar) ? projDir : projDir + Path.DirectorySeparatorChar;
                                     return (Project: p, ProjDir: projDir, Prefix: prefix);
                                 })
-                                .Where(x => !string.IsNullOrEmpty(x.ProjDir) && fullPath.StartsWith(x.Prefix, StringComparison.OrdinalIgnoreCase))
+                                .Where(x => !string.IsNullOrEmpty(x.ProjDir) && fullPath.StartsWith(x.Prefix, PathComparison))
                                 .ToList();
 
                             if (matchingProjects.Count > 0)
@@ -3890,6 +3937,15 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
             return null;
         }
 
+        var warmAssemblyNameMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var warmSel in selectedWarmAll)
+        {
+            if (!string.IsNullOrWhiteSpace(warmSel.Project.AssemblyName))
+            {
+                warmAssemblyNameMap.TryAdd(warmSel.Project.AssemblyName, warmSel.NormalizedName);
+            }
+        }
+
         var knownTypeIds = preservedNodes
             .Where(n => n.Kind == NodeKind.Type)
             .Select(n => n.Id)
@@ -3928,7 +3984,8 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
         var (_, dirtyAnalyzersLoaded, dirtyAnalyzerCategories) = await ExtractGraphElementsAsync(
             compiledDirty, warm.ProjectMetaByPath, warmTestProjects, warmTestSupportProjects, options, rootDir,
             knownTypeIds, knownMethodIds, newNodes, edgeAggregator, projectInfos, namespacesSeen,
-            diRegistrations, analyzerDiagnostics, diagnostics, cancellationToken);
+            diRegistrations, analyzerDiagnostics, diagnostics, cancellationToken,
+            extraAssemblyNameMap: warmAssemblyNameMap);
 
         var mergedEdges = new List<DependencyEdge>(preservedEdges.Count + edgeAggregator.Count);
         mergedEdges.AddRange(preservedEdges);

@@ -136,7 +136,7 @@ public sealed class YamlRuleSetProvider : IRuleSetProvider
         }
     }
 
-    public IReadOnlyList<DeadCodeAcknowledgement> LoadDeadCodeAcknowledgements(string path)
+    public IReadOnlyList<DeadCodeAcknowledgement> LoadDeadCodeAcknowledgements(string path, NodeKind? scope = null)
     {
         if (!CanLoad(path))
         {
@@ -150,7 +150,24 @@ public sealed class YamlRuleSetProvider : IRuleSetProvider
             {
                 throw new InvalidDataException($"Unsupported .archlens.yaml version '{config.Version}'. Supported version: 1.");
             }
-            return AcknowledgeEntry.ParseDeadCode(config?.Acknowledge).ToList();
+            var combined = AcknowledgeEntry.ParseDeadCode(config?.Acknowledge).ToList();
+            if (config?.Rules is { Count: > 0 })
+            {
+                foreach (var rule in config.Rules)
+                {
+                    if (!string.Equals(rule.Type?.Trim(), "no_dead_code", StringComparison.OrdinalIgnoreCase) ||
+                        rule.Acknowledge is not { Count: > 0 })
+                    {
+                        continue;
+                    }
+                    if (scope.HasValue && ParseScope(rule.Scope ?? "type") != scope.Value)
+                    {
+                        continue;
+                    }
+                    combined = (MergeAcknowledgements(combined, AcknowledgeEntry.ParseDeadCode(rule.Acknowledge)) ?? []).ToList();
+                }
+            }
+            return combined;
         }
         catch (InvalidOperationException ex)
         {
@@ -162,7 +179,7 @@ public sealed class YamlRuleSetProvider : IRuleSetProvider
         }
     }
 
-    public IReadOnlyList<string> LoadDeadCodeExcludes(string path)
+    public IReadOnlyList<string> LoadDeadCodeExcludes(string path, NodeKind? scope = null)
     {
         if (!CanLoad(path))
         {
@@ -176,7 +193,25 @@ public sealed class YamlRuleSetProvider : IRuleSetProvider
             {
                 throw new InvalidDataException($"Unsupported .archlens.yaml version '{config.Version}'. Supported version: 1.");
             }
-            return ValidatePatternList(config?.Exclude, "top-level 'exclude'") ?? [];
+            var combined = ValidatePatternList(config?.Exclude, "top-level 'exclude'");
+            if (config?.Rules is { Count: > 0 })
+            {
+                foreach (var rule in config.Rules)
+                {
+                    if (!string.Equals(rule.Type?.Trim(), "no_dead_code", StringComparison.OrdinalIgnoreCase) ||
+                        rule.Exclude is not { Count: > 0 })
+                    {
+                        continue;
+                    }
+                    if (scope.HasValue && ParseScope(rule.Scope ?? "type") != scope.Value)
+                    {
+                        continue;
+                    }
+                    var ruleExcludes = ValidatePatternList(rule.Exclude, $"rule '{rule.Id ?? "no_dead_code"}' ('exclude')");
+                    combined = MergeExcludes(combined, ruleExcludes);
+                }
+            }
+            return combined ?? [];
         }
         catch (InvalidOperationException ex)
         {
