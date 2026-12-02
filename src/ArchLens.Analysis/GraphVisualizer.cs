@@ -49,9 +49,32 @@ public static class GraphVisualizer
               .Append(" nodes (truncated by maxNodes=").Append(Math.Max(1, maxNodes)).AppendLine(")");
         }
 
-        foreach (var node in nodes)
+        if (scope == NodeKind.Namespace)
         {
-            sb.Append("  ").Append(idMap[node]).Append("[\"").Append(EscapeMermaid(node)).AppendLine("\"]");
+            var projectByNs = BuildNamespaceProjectMap(graph);
+            var grouped = GroupNamespacesByProject(nodes, projectByNs);
+            var clusterIndex = 1;
+            foreach (var (projectName, nsList) in grouped.Clusters)
+            {
+                sb.Append("  subgraph P").Append(clusterIndex++).Append("[\"")
+                  .Append(EscapeMermaid(projectName)).AppendLine("\"]");
+                foreach (var node in nsList)
+                {
+                    sb.Append("    ").Append(idMap[node]).Append("[\"").Append(EscapeMermaid(node)).AppendLine("\"]");
+                }
+                sb.AppendLine("  end");
+            }
+            foreach (var node in grouped.Ungrouped)
+            {
+                sb.Append("  ").Append(idMap[node]).Append("[\"").Append(EscapeMermaid(node)).AppendLine("\"]");
+            }
+        }
+        else
+        {
+            foreach (var node in nodes)
+            {
+                sb.Append("  ").Append(idMap[node]).Append("[\"").Append(EscapeMermaid(node)).AppendLine("\"]");
+            }
         }
 
         var cycleLinkIndices = new List<int>();
@@ -106,10 +129,37 @@ public static class GraphVisualizer
         sb.AppendLine("  node [shape=box, style=\"rounded,filled\", fillcolor=\"#f8fafc\", color=\"#64748b\", fontname=\"Segoe UI\"];");
         sb.AppendLine("  edge [color=\"#475569\"];");
 
-        foreach (var node in nodes)
+        if (scope == NodeKind.Namespace)
         {
-            var extra = cycleNodes.Contains(node) ? ", fillcolor=\"#fee2e2\", color=\"#dc2626\"" : string.Empty;
-            sb.Append("  ").Append(idMap[node]).Append(" [label=\"").Append(EscapeDot(node)).Append('"').Append(extra).AppendLine("];");
+            var projectByNs = BuildNamespaceProjectMap(graph);
+            var grouped = GroupNamespacesByProject(nodes, projectByNs);
+            var clusterIndex = 1;
+            foreach (var (projectName, nsList) in grouped.Clusters)
+            {
+                sb.Append("  subgraph cluster_").Append(clusterIndex++).AppendLine(" {");
+                sb.Append("    label=\"").Append(EscapeDot(projectName)).AppendLine("\";");
+                sb.AppendLine("    style=\"rounded\";");
+                sb.AppendLine("    color=\"#cbd5e1\";");
+                foreach (var node in nsList)
+                {
+                    var extra = cycleNodes.Contains(node) ? ", fillcolor=\"#fee2e2\", color=\"#dc2626\"" : string.Empty;
+                    sb.Append("    ").Append(idMap[node]).Append(" [label=\"").Append(EscapeDot(node)).Append('"').Append(extra).AppendLine("];");
+                }
+                sb.AppendLine("  }");
+            }
+            foreach (var node in grouped.Ungrouped)
+            {
+                var extra = cycleNodes.Contains(node) ? ", fillcolor=\"#fee2e2\", color=\"#dc2626\"" : string.Empty;
+                sb.Append("  ").Append(idMap[node]).Append(" [label=\"").Append(EscapeDot(node)).Append('"').Append(extra).AppendLine("];");
+            }
+        }
+        else
+        {
+            foreach (var node in nodes)
+            {
+                var extra = cycleNodes.Contains(node) ? ", fillcolor=\"#fee2e2\", color=\"#dc2626\"" : string.Empty;
+                sb.Append("  ").Append(idMap[node]).Append(" [label=\"").Append(EscapeDot(node)).Append('"').Append(extra).AppendLine("];");
+            }
         }
 
         foreach (var (from, to) in edges)
@@ -243,9 +293,20 @@ public static class GraphVisualizer
             ? rawCycles.Where(c => CycleDetector.GetDefaultNamespaceSuppressionReason(c, adj) is null).ToList()
             : rawCycles;
 
+        var includeGlobalNamespace = scope != NodeKind.Namespace || FilterExplicitlyMatchesGlobal(filterPattern);
+        var inDegree = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var (_, targets) in adj)
+        {
+            foreach (var target in targets)
+            {
+                inDegree[target] = inDegree.GetValueOrDefault(target, 0) + 1;
+            }
+        }
+
         var matchingNodes = adj.Keys
-            .Where(k => GlobMatcher.IsMatch(k, filterPattern))
-            .OrderByDescending(k => adj[k].Count)
+            .Where(k => (includeGlobalNamespace || !string.Equals(k, "(global)", StringComparison.Ordinal)) &&
+                        GlobMatcher.IsMatch(k, filterPattern))
+            .OrderByDescending(k => adj[k].Count + inDegree.GetValueOrDefault(k, 0))
             .ThenBy(k => k, StringComparer.Ordinal)
             .ToList();
         var selectedNodes = matchingNodes
@@ -281,6 +342,70 @@ public static class GraphVisualizer
         }
 
         return (selectedNodes, edges, cycleEdges, matchingNodes.Count);
+    }
+
+    private static bool FilterExplicitlyMatchesGlobal(string? filterPattern) =>
+        !string.IsNullOrWhiteSpace(filterPattern) &&
+        filterPattern.Contains("global", StringComparison.OrdinalIgnoreCase) &&
+        GlobMatcher.IsMatch("(global)", filterPattern);
+
+    private static Dictionary<string, string> BuildNamespaceProjectMap(CodeGraph graph)
+    {
+        var counts = new Dictionary<string, Dictionary<string, int>>(StringComparer.Ordinal);
+        foreach (var type in graph.GetNodes(NodeKind.Type))
+        {
+            if (string.IsNullOrWhiteSpace(type.Namespace) || string.IsNullOrWhiteSpace(type.ProjectName))
+            {
+                continue;
+            }
+            if (!counts.TryGetValue(type.Namespace, out var projCounts))
+            {
+                projCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+                counts[type.Namespace] = projCounts;
+            }
+            projCounts[type.ProjectName] = projCounts.GetValueOrDefault(type.ProjectName, 0) + 1;
+        }
+
+        var map = new Dictionary<string, string>(counts.Count, StringComparer.Ordinal);
+        foreach (var (ns, projCounts) in counts)
+        {
+            var dominant = projCounts
+                .OrderByDescending(kv => kv.Value)
+                .ThenBy(kv => kv.Key, StringComparer.Ordinal)
+                .First().Key;
+            map[ns] = dominant;
+        }
+        return map;
+    }
+
+    private static (List<(string ProjectName, List<string> Namespaces)> Clusters, List<string> Ungrouped) GroupNamespacesByProject(
+        List<string> nodes,
+        Dictionary<string, string> projectByNs)
+    {
+        var byProject = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        var ungrouped = new List<string>();
+        foreach (var ns in nodes)
+        {
+            if (projectByNs.TryGetValue(ns, out var proj) && !string.IsNullOrWhiteSpace(proj))
+            {
+                if (!byProject.TryGetValue(proj, out var list))
+                {
+                    list = [];
+                    byProject[proj] = list;
+                }
+                list.Add(ns);
+            }
+            else
+            {
+                ungrouped.Add(ns);
+            }
+        }
+
+        var clusters = byProject
+            .OrderBy(kv => kv.Key, StringComparer.Ordinal)
+            .Select(kv => (kv.Key, kv.Value))
+            .ToList();
+        return (clusters, ungrouped);
     }
 
     private static Dictionary<string, string> BuildSafeIdMap(List<string> nodes, string prefix)

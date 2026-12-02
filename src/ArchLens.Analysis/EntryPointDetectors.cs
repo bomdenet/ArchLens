@@ -9,7 +9,8 @@ public static class EntryPointDetectors
 {
     public static IReadOnlyList<IEntryPointDetector> CreateBuiltIn(
         bool treatPublicApiAsEntryPoint = true,
-        bool includeDiRegistrations = true)
+        bool includeDiRegistrations = true,
+        bool treatReusableLibraryPublicApiAsEntryPoint = false)
     {
         var detectors = new List<IEntryPointDetector>
         {
@@ -29,7 +30,11 @@ public static class EntryPointDetectors
 
         if (treatPublicApiAsEntryPoint)
         {
-            detectors.Add(new PublicApiEntryPointDetector());
+            detectors.Add(new PublicApiEntryPointDetector(reusableLibrariesOnly: false));
+        }
+        else if (treatReusableLibraryPublicApiAsEntryPoint)
+        {
+            detectors.Add(new PublicApiEntryPointDetector(reusableLibrariesOnly: true));
         }
 
         return detectors;
@@ -79,6 +84,29 @@ public static class EntryPointDetectors
     internal static bool HasAnyBaseTypeContaining(CodeNode node, IReadOnlyList<string> patterns) =>
         SplitMetadataList(node, "baseTypes").Any(bt =>
             patterns.Any(p => bt.Contains(p, StringComparison.OrdinalIgnoreCase)));
+
+    internal static bool HasAnyBaseTypeOrEdgeContaining(CodeNode node, CodeGraph graph, IReadOnlyList<string> patterns)
+    {
+        if (HasAnyBaseTypeContaining(node, patterns))
+        {
+            return true;
+        }
+
+        foreach (var edge in graph.GetOutgoing(node.Id))
+        {
+            if (edge.Kind is not (DependencyKind.Inherits or DependencyKind.Implements))
+            {
+                continue;
+            }
+
+            if (patterns.Any(p => edge.ToId.Contains(p, StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 }
 
 public sealed class ProgramMainEntryPointDetector : IEntryPointDetector
@@ -205,11 +233,21 @@ public sealed class AspNetEntryPointDetector : IEntryPointDetector
         "AcceptVerbs", "Route", "McpServerTool", "McpServerPrompt", "McpServerResource"
     };
 
+    private static readonly HashSet<string> TagHelperTypeAttributes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "HtmlTargetElement"
+    };
+
     private static readonly string[] WebBaseTypes =
     [
         "ControllerBase", "Microsoft.AspNetCore.Mvc.Controller", "PageModel",
         "Microsoft.AspNetCore.Mvc.ViewComponent", "ViewComponent",
         "Microsoft.AspNetCore.SignalR.Hub",
+        "Microsoft.AspNetCore.Razor.TagHelpers.TagHelper", "Microsoft.AspNetCore.Razor.TagHelpers.ITagHelper",
+        "ITagHelper", "TagHelper",
+        "Microsoft.AspNetCore.Authentication.AuthenticationHandler", "AuthenticationHandler<",
+        "SignInAuthenticationHandler<", "RemoteAuthenticationHandler<",
+        "Microsoft.AspNetCore.Authentication.IAuthenticationHandler", "IAuthenticationHandler",
         "IMiddleware", "IAsyncActionFilter", "IActionFilter", "IExceptionFilter",
         "IExceptionHandler", "Microsoft.AspNetCore.Diagnostics.IExceptionHandler",
         "FastEndpoints.Endpoint", "FastEndpoints.EndpointWithoutRequest", "FastEndpoints.IEndpoint",
@@ -227,7 +265,9 @@ public sealed class AspNetEntryPointDetector : IEntryPointDetector
     private static readonly HashSet<string> FrameworkLifecycleMethods = new(StringComparer.Ordinal)
     {
         "Invoke", "InvokeAsync", "TryHandleAsync", "ExecuteAsync", "StartAsync", "StopAsync",
-        "Configure", "HandleAsync", "CheckHealthAsync", "AddRoute", "FromEntity", "ToEntity"
+        "Configure", "HandleAsync", "CheckHealthAsync", "AddRoute", "FromEntity", "ToEntity",
+        "Process", "ProcessAsync", "Init",
+        "HandleAuthenticateAsync", "HandleChallengeAsync", "HandleForbiddenAsync", "InitializeAsync"
     };
 
     public string Name => "AspNetEndpoints";
@@ -241,11 +281,9 @@ public sealed class AspNetEntryPointDetector : IEntryPointDetector
 
         if (node.Kind == NodeKind.Type)
         {
-            return EntryPointDetectors.HasMetadataFlag(node, "hasEndpointMethods") ||
-                   EntryPointDetectors.HasAnyAttribute(node, ControllerTypeAttributes) ||
+            return IsWebFrameworkType(node, graph) ||
                    EntryPointDetectors.HasAnyAttribute(node, McpTypeAttributes) ||
-                   EntryPointDetectors.HasAnyBaseTypeContaining(node, WebBaseTypes) ||
-                   (node.TypeKind == TypeKind.Class && node.Name.EndsWith("Controller", StringComparison.Ordinal) && node.Accessibility == AccessibilityKind.Public);
+                   IsConventionMiddleware(node, graph);
         }
 
         if (node.Kind == NodeKind.Method)
@@ -263,11 +301,19 @@ public sealed class AspNetEntryPointDetector : IEntryPointDetector
             if (node.ContainingTypeId is not null &&
                 graph.FindNode(node.ContainingTypeId) is { } parent)
             {
-                if (IsWebFrameworkType(parent))
+                if (IsWebFrameworkType(parent, graph))
                 {
                     if (node.Accessibility == AccessibilityKind.Public ||
                         node.Metadata?.GetValueOrDefault("methodKind") == "Constructor" ||
                         FrameworkLifecycleMethods.Contains(node.Name))
+                    {
+                        return true;
+                    }
+                }
+                else if (IsConventionMiddleware(parent, graph))
+                {
+                    if (node.Metadata?.GetValueOrDefault("methodKind") == "Constructor" ||
+                        node.Name is "Invoke" or "InvokeAsync")
                     {
                         return true;
                     }
@@ -290,12 +336,54 @@ public sealed class AspNetEntryPointDetector : IEntryPointDetector
         return false;
     }
 
-    private static bool IsWebFrameworkType(CodeNode node) =>
+    private static bool IsWebFrameworkType(CodeNode node, CodeGraph graph) =>
         node.Kind == NodeKind.Type &&
         (EntryPointDetectors.HasMetadataFlag(node, "hasEndpointMethods") ||
          EntryPointDetectors.HasAnyAttribute(node, ControllerTypeAttributes) ||
-         EntryPointDetectors.HasAnyBaseTypeContaining(node, WebBaseTypes) ||
+         EntryPointDetectors.HasAnyAttribute(node, TagHelperTypeAttributes) ||
+         EntryPointDetectors.HasAnyBaseTypeOrEdgeContaining(node, graph, WebBaseTypes) ||
          (node.TypeKind == TypeKind.Class && node.Name.EndsWith("Controller", StringComparison.Ordinal) && node.Accessibility == AccessibilityKind.Public));
+
+    private static bool IsConventionMiddleware(CodeNode node, CodeGraph graph)
+    {
+        if (node.Kind != NodeKind.Type || node.TypeKind != TypeKind.Class || node.IsAbstract)
+        {
+            return false;
+        }
+
+        if (node.Metadata is not null)
+        {
+            if (node.Metadata.TryGetValue("ctorParamTypes", out var ctorParams) &&
+                ctorParams.Contains("RequestDelegate", StringComparison.Ordinal))
+            {
+                return true;
+            }
+            if (node.Metadata.TryGetValue("ctorParamSets", out var ctorSets) &&
+                ctorSets.Contains("RequestDelegate", StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        foreach (var edge in graph.GetOutgoing(node.Id))
+        {
+            if (edge.Kind == DependencyKind.Parameter &&
+                edge.ToId.EndsWith("RequestDelegate", StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        if (node.Name.EndsWith("Middleware", StringComparison.Ordinal) &&
+            graph.GetNodes(NodeKind.Method).Any(m =>
+                string.Equals(m.ContainingTypeId, node.Id, StringComparison.Ordinal) &&
+                m.Name is "Invoke" or "InvokeAsync"))
+        {
+            return true;
+        }
+
+        return false;
+    }
 }
 
 public sealed class EfCoreAndFrameworkEntryPointDetector : IEntryPointDetector
@@ -353,7 +441,8 @@ public sealed class EfCoreAndFrameworkEntryPointDetector : IEntryPointDetector
                 EntryPointDetectors.HasMetadataFlag(node, "calledByGeneratedCode") ||
                 EntryPointDetectors.HasMetadataFlag(node, "hasRuntimeEntryMethods") ||
                 EntryPointDetectors.HasAnyAttribute(node, FrameworkTypeAttributes) ||
-                EntryPointDetectors.HasAnyBaseTypeContaining(node, FrameworkBaseTypes))
+                EntryPointDetectors.HasAnyBaseTypeOrEdgeContaining(node, graph, FrameworkBaseTypes) ||
+                IsAutoMapperProfile(node, graph))
             {
                 return true;
             }
@@ -384,6 +473,29 @@ public sealed class EfCoreAndFrameworkEntryPointDetector : IEntryPointDetector
             {
                 return node.Metadata?.GetValueOrDefault("methodKind") == "Constructor" ||
                        FrameworkMethods.Contains(node.Name);
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsAutoMapperProfile(CodeNode node, CodeGraph graph)
+    {
+        static bool MatchesProfile(string typeName) =>
+            typeName.Equals("AutoMapper.Profile", StringComparison.OrdinalIgnoreCase) ||
+            typeName.Equals("Profile", StringComparison.Ordinal) ||
+            typeName.EndsWith(".AutoMapper.Profile", StringComparison.OrdinalIgnoreCase);
+
+        if (EntryPointDetectors.SplitMetadataList(node, "baseTypes").Any(MatchesProfile))
+        {
+            return true;
+        }
+
+        foreach (var edge in graph.GetOutgoing(node.Id))
+        {
+            if (edge.Kind == DependencyKind.Inherits && MatchesProfile(edge.ToId))
+            {
+                return true;
             }
         }
 
@@ -433,12 +545,16 @@ public sealed class TestFrameworkEntryPointDetector : IEntryPointDetector
         "SetUp", "TearDown", "OneTimeSetUp", "OneTimeTearDown", "TestInitialize", "TestCleanup",
         "ClassInitialize", "ClassCleanup", "AssemblyInitialize", "AssemblyCleanup",
         "Benchmark", "GlobalSetup", "GlobalCleanup", "IterationSetup", "IterationCleanup",
-        "Arguments", "ArgumentsSource"
+        "Arguments", "ArgumentsSource",
+        "Given", "When", "Then", "StepDefinition",
+        "BeforeScenario", "AfterScenario", "BeforeFeature", "AfterFeature",
+        "BeforeTestRun", "AfterTestRun", "BeforeStep", "AfterStep",
+        "BeforeScenarioBlock", "AfterScenarioBlock", "StepArgumentTransformation"
     };
 
     private static readonly HashSet<string> TestTypeAttributes = new(StringComparer.OrdinalIgnoreCase)
     {
-        "TestFixture", "TestClass", "CollectionDefinition"
+        "TestFixture", "TestClass", "CollectionDefinition", "Binding"
     };
 
     public string Name => "TestFrameworks";
@@ -512,9 +628,11 @@ public sealed class DiRegistrationEntryPointDetector : IEntryPointDetector
     }
 }
 
-public sealed class PublicApiEntryPointDetector : IEntryPointDetector
+public sealed class PublicApiEntryPointDetector(bool reusableLibrariesOnly = false) : IEntryPointDetector
 {
-    public string Name => "PublicLibraryApi";
+    public bool ReusableLibrariesOnly { get; } = reusableLibrariesOnly;
+
+    public string Name => ReusableLibrariesOnly ? "PublicReusableLibraryApi" : "PublicLibraryApi";
 
     public bool IsEntryPoint(CodeNode node, CodeGraph graph)
     {
@@ -531,6 +649,11 @@ public sealed class PublicApiEntryPointDetector : IEntryPointDetector
         var outputKind = node.Metadata?.GetValueOrDefault("outputKind");
         if (string.Equals(outputKind, "ConsoleApplication", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(outputKind, "WindowsApplication", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (ReusableLibrariesOnly && !IsInReusableLibrary(node, graph))
         {
             return false;
         }
@@ -555,6 +678,28 @@ public sealed class PublicApiEntryPointDetector : IEntryPointDetector
         }
 
         return true;
+    }
+
+    private static bool IsInReusableLibrary(CodeNode node, CodeGraph graph)
+    {
+        if (EntryPointDetectors.HasMetadataFlag(node, "isReusableLibrary"))
+        {
+            return true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(node.ProjectName))
+        {
+            foreach (var proj in graph.GetNodes(NodeKind.Project))
+            {
+                if (string.Equals(proj.Name, node.ProjectName, StringComparison.Ordinal) &&
+                    EntryPointDetectors.HasMetadataFlag(proj, "isReusableLibrary"))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     private static bool IsExternallyVisible(AccessibilityKind accessibility) =>

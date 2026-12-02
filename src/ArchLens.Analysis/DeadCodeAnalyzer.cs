@@ -26,18 +26,23 @@ public sealed class DeadCodeAnalyzer
         string? profile = null,
         IReadOnlyList<DeadCodeAcknowledgement>? acknowledged = null,
         bool? treatPublicApiOverride = null,
-        IReadOnlyList<string>? excludePatterns = null)
+        IReadOnlyList<string>? excludePatterns = null,
+        bool includeTestOnly = false)
     {
         var effectiveScope = scope == NodeKind.Method ? NodeKind.Method : NodeKind.Type;
-        var (effectiveProfile, resolvedTreatPublicApi, includeDiRegistrations) =
+        var (effectiveProfile, resolvedTreatPublicApi, includeDiRegistrations, treatReusableLibraryPublicApi) =
             ResolveProfile(graph, profile, treatPublicApiAsEntryPoint);
         if (treatPublicApiOverride.HasValue)
         {
             resolvedTreatPublicApi = treatPublicApiOverride.Value;
+            if (!treatPublicApiOverride.Value)
+            {
+                treatReusableLibraryPublicApi = false;
+            }
         }
 
         var detectors = overrideDetectors?.ToList()
-            ?? [.. EntryPointDetectors.CreateBuiltIn(resolvedTreatPublicApi, includeDiRegistrations), .. _customDetectors];
+            ?? [.. EntryPointDetectors.CreateBuiltIn(resolvedTreatPublicApi, includeDiRegistrations, treatReusableLibraryPublicApi), .. _customDetectors];
 
         var nodes = graph.GetNodes(effectiveScope).ToList();
         var adjacency = graph.BuildAdjacency(effectiveScope);
@@ -47,7 +52,7 @@ public sealed class DeadCodeAnalyzer
         if (effectiveScope == NodeKind.Method)
         {
             reachableTypes = ComputeReachableSet(graph, NodeKind.Type, detectors, acknowledged, excludePatterns);
-            inSolutionContractImplMethodIds = WireInSolutionContractToImplEdges(graph, nodes, adjacency, reachableTypes);
+            inSolutionContractImplMethodIds = WireInSolutionContractToImplEdges(graph, nodes, adjacency, reachableTypes, includeDiRegistrations);
         }
 
         var entryPoints = new HashSet<string>(StringComparer.Ordinal);
@@ -191,6 +196,33 @@ public sealed class DeadCodeAnalyzer
             PropagatePairedOperators(nodes, reachable, adjacency);
         }
 
+        var testReferencesScanned = graph.Nodes.Any(n =>
+            EntryPointDetectors.HasMetadataFlag(n, "testReferencesScanned") ||
+            EntryPointDetectors.HasMetadataFlag(n, "referencedByTests"));
+
+        var directTestOnlyRoots = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var node in nodes)
+        {
+            if (reachable.Contains(node.Id) || skippedImplicitConstructors.Contains(node.Id))
+            {
+                continue;
+            }
+            if (excludePatterns is { Count: > 0 } && GlobMatcher.MatchesAny(node.FullName, excludePatterns))
+            {
+                continue;
+            }
+            if (EntryPointDetectors.HasMetadataFlag(node, "referencedByTests"))
+            {
+                directTestOnlyRoots.Add(node.Id);
+            }
+        }
+
+        var testOnlyReachable = directTestOnlyRoots.Count > 0
+            ? RunReachabilityBfs(directTestOnlyRoots, adjacency)
+            : new HashSet<string>(StringComparer.Ordinal);
+
+        var duplicateFullNames = FindDuplicateFullNamesAcrossProjects(nodes);
+
         var unreachableIncomingCounts = new Dictionary<string, int>(StringComparer.Ordinal);
         foreach (var (fromId, targets) in adjacency)
         {
@@ -202,6 +234,8 @@ public sealed class DeadCodeAnalyzer
         }
 
         var candidates = new List<DeadCodeCandidate>();
+        var testOnlyCandidates = new List<DeadCodeCandidate>();
+        var testOnlyInCandidatesCount = 0;
         foreach (var node in nodes)
         {
             if (reachable.Contains(node.Id) || skippedImplicitConstructors.Contains(node.Id))
@@ -219,6 +253,34 @@ public sealed class DeadCodeAnalyzer
                 continue;
             }
 
+            var displayFullName = FormatDisambiguatedFullName(node, duplicateFullNames);
+            if (testOnlyReachable.Contains(node.Id))
+            {
+                var testOnlyReason = directTestOnlyRoots.Contains(node.Id)
+                    ? "Referenced only by test projects (not reachable from production entry points)."
+                    : "Referenced only transitively by test projects (not reachable from production entry points).";
+
+                var testOnlyCandidate = new DeadCodeCandidate(
+                    NodeId: node.Id,
+                    FullName: displayFullName,
+                    Kind: node.Kind,
+                    ProjectName: node.ProjectName,
+                    Accessibility: node.Accessibility,
+                    Reason: testOnlyReason,
+                    Location: node.Location);
+
+                if (includeTestOnly)
+                {
+                    candidates.Add(testOnlyCandidate);
+                    testOnlyInCandidatesCount++;
+                }
+                else
+                {
+                    testOnlyCandidates.Add(testOnlyCandidate);
+                }
+                continue;
+            }
+
             var unreachableIncoming = unreachableIncomingCounts.GetValueOrDefault(node.Id, 0);
             var reason = unreachableIncoming == 0
                 ? "Unreferenced (0 incoming references and not a detected entry point)."
@@ -226,7 +288,7 @@ public sealed class DeadCodeAnalyzer
 
             candidates.Add(new DeadCodeCandidate(
                 NodeId: node.Id,
-                FullName: node.FullName,
+                FullName: displayFullName,
                 Kind: node.Kind,
                 ProjectName: node.ProjectName,
                 Accessibility: node.Accessibility,
@@ -235,6 +297,11 @@ public sealed class DeadCodeAnalyzer
         }
 
         var ordered = candidates
+            .OrderBy(c => c.ProjectName, StringComparer.Ordinal)
+            .ThenBy(c => c.FullName, StringComparer.Ordinal)
+            .ToList();
+
+        var orderedTestOnly = testOnlyCandidates
             .OrderBy(c => c.ProjectName, StringComparer.Ordinal)
             .ThenBy(c => c.FullName, StringComparer.Ordinal)
             .ToList();
@@ -254,11 +321,27 @@ public sealed class DeadCodeAnalyzer
         var excludedTestsCount = graph.ExcludedTestProjectCount;
         var refsFromTestsExcluded = testsExcluded ?? (excludedTestsCount > 0 ? true : (bool?)null);
         var noteParts = new List<string>();
-        if (refsFromTestsExcluded == true && (excludedTestsCount > 0 || ordered.Count > 0))
+        if (refsFromTestsExcluded == true && excludedTestsCount > 0)
         {
-            noteParts.Add(excludedTestsCount > 0
-                ? $"{excludedTestsCount} test project(s) excluded; symbols referenced only by tests may appear unreferenced. Pass --include-tests (MCP: includeTests: true) to include test references."
-                : "Test projects are excluded by default; symbols referenced only by tests may appear unreferenced. Pass --include-tests (MCP: includeTests: true) to include test references.");
+            if (testReferencesScanned)
+            {
+                if (!includeTestOnly && orderedTestOnly.Count > 0)
+                {
+                    noteParts.Add($"{excludedTestsCount} test project(s) excluded; {orderedTestOnly.Count} symbol(s) referenced only by tests were separated into testOnlyCandidates.");
+                }
+                else if (includeTestOnly && testOnlyInCandidatesCount > 0)
+                {
+                    noteParts.Add($"{excludedTestsCount} test project(s) excluded; {testOnlyInCandidatesCount} symbol(s) referenced only by tests are included in candidates.");
+                }
+            }
+            else
+            {
+                noteParts.Add($"{excludedTestsCount} test project(s) excluded; symbols referenced only by tests may appear unreferenced. Pass --include-tests (MCP: includeTests: true) to include test references.");
+            }
+        }
+        else if (!includeTestOnly && orderedTestOnly.Count > 0)
+        {
+            noteParts.Add($"{orderedTestOnly.Count} symbol(s) referenced only by tests were separated into testOnlyCandidates.");
         }
 
         if (string.Equals(effectiveProfile, "app", StringComparison.OrdinalIgnoreCase) &&
@@ -276,6 +359,9 @@ public sealed class DeadCodeAnalyzer
         }
 
         var note = noteParts.Count > 0 ? string.Join(" ", noteParts) : null;
+        var reportedTestOnlyCount = includeTestOnly
+            ? (testOnlyInCandidatesCount > 0 ? testOnlyInCandidatesCount : (testReferencesScanned ? 0 : (int?)null))
+            : (orderedTestOnly.Count > 0 ? orderedTestOnly.Count : (testReferencesScanned ? 0 : (int?)null));
 
         return new DeadCodeReport(
             Scope: effectiveScope,
@@ -290,14 +376,51 @@ public sealed class DeadCodeAnalyzer
             Note: note,
             Profile: effectiveProfile,
             AcknowledgedCount: matchedAcks.Count > 0 ? matchedAcks.Count : null,
-            Acknowledged: matchedAcks.Count > 0 ? matchedAcks.OrderBy(a => a.Symbol, StringComparer.Ordinal).ToList() : null);
+            Acknowledged: matchedAcks.Count > 0 ? matchedAcks.OrderBy(a => a.Symbol, StringComparer.Ordinal).ToList() : null,
+            TestOnlyCount: reportedTestOnlyCount,
+            TestOnlyCandidates: !includeTestOnly && orderedTestOnly.Count > 0 ? orderedTestOnly.Take(clampedMax).ToList() : null,
+            TestReferencesScanned: testReferencesScanned ? true : null);
+    }
+
+    private static HashSet<string> FindDuplicateFullNamesAcrossProjects(List<CodeNode> nodes)
+    {
+        var firstProjectByFullName = new Dictionary<string, string>(StringComparer.Ordinal);
+        var duplicates = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var node in nodes)
+        {
+            if (string.IsNullOrWhiteSpace(node.ProjectName))
+            {
+                continue;
+            }
+            if (!firstProjectByFullName.TryGetValue(node.FullName, out var firstProject))
+            {
+                firstProjectByFullName[node.FullName] = node.ProjectName;
+            }
+            else if (!string.Equals(firstProject, node.ProjectName, StringComparison.Ordinal))
+            {
+                duplicates.Add(node.FullName);
+            }
+        }
+        return duplicates;
+    }
+
+    internal static string FormatDisambiguatedFullName(CodeNode node, IReadOnlySet<string> duplicateFullNames)
+    {
+        if (duplicateFullNames.Contains(node.FullName) &&
+            !string.IsNullOrWhiteSpace(node.ProjectName) &&
+            !node.FullName.StartsWith(node.ProjectName + "::", StringComparison.Ordinal))
+        {
+            return $"{node.ProjectName}::{node.FullName}";
+        }
+        return node.FullName;
     }
 
     private static HashSet<string> WireInSolutionContractToImplEdges(
         CodeGraph graph,
         List<CodeNode> methodNodes,
         Dictionary<string, HashSet<string>> adjacency,
-        HashSet<string> reachableTypes)
+        HashSet<string> reachableTypes,
+        bool includeDiRegistrations)
     {
         var methodIdsByOwnerAndSig = new Dictionary<(string OwnerId, string Sig), List<string>>();
         var methodIdsByOwnerAndNormNameArity = new Dictionary<(string OwnerId, string NormName, int ParamCount), List<string>>();
@@ -323,27 +446,160 @@ public sealed class DeadCodeAnalyzer
             nameList.Add(m.Id);
         }
 
-        // Map each type -> its direct & transitive base/interface type IDs
-        var contractsByType = new Dictionary<string, List<string>>(StringComparer.Ordinal);
-        foreach (var t in graph.GetNodes(NodeKind.Type))
+        var typeNodes = graph.GetNodes(NodeKind.Type).ToList();
+        var typeIdsByStrippedName = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        foreach (var t in typeNodes)
         {
-            var contracts = new HashSet<string>(StringComparer.Ordinal);
+            void IndexTypeKey(string key)
+            {
+                if (!typeIdsByStrippedName.TryGetValue(key, out var list))
+                {
+                    list = [];
+                    typeIdsByStrippedName[key] = list;
+                }
+                if (!list.Contains(t.Id, StringComparer.Ordinal))
+                {
+                    list.Add(t.Id);
+                }
+            }
+
+            IndexTypeKey(StripGenericArguments(t.Id));
+            IndexTypeKey(StripGenericArguments(t.FullName));
+        }
+
+        // Collect direct contract edges per type, then close transitively so Derived : Base : IInterface
+        // and Concrete : ISubInterface : IBaseInterface both propagate polymorphic dispatch.
+        var directContractsByType = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        var rawExternalContractsByType = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        foreach (var t in typeNodes)
+        {
+            var direct = new HashSet<string>(StringComparer.Ordinal);
+            var external = new HashSet<string>(StringComparer.Ordinal);
             foreach (var e in graph.GetOutgoing(t.Id))
             {
                 if (e.Kind is DependencyKind.Implements or DependencyKind.Inherits)
                 {
-                    contracts.Add(e.ToId);
+                    if (graph.FindNode(e.ToId) is not null)
+                    {
+                        direct.Add(e.ToId);
+                    }
+                    else
+                    {
+                        external.Add(e.ToId);
+                    }
                 }
             }
             foreach (var bt in EntryPointDetectors.SplitMetadataList(t, "baseTypes"))
             {
-                contracts.Add(bt);
-                var lt = bt.IndexOf('<');
-                if (lt > 0) contracts.Add(bt[..lt]);
+                if (graph.FindNode(bt) is not null)
+                {
+                    direct.Add(bt);
+                }
+                else if (typeIdsByStrippedName.TryGetValue(StripGenericArguments(bt), out var resolvedIds))
+                {
+                    foreach (var rid in resolvedIds)
+                    {
+                        if (!string.Equals(rid, t.Id, StringComparison.Ordinal))
+                        {
+                            direct.Add(rid);
+                        }
+                    }
+                }
+                else
+                {
+                    external.Add(bt);
+                }
             }
-            if (contracts.Count > 0)
+            if (direct.Count > 0) directContractsByType[t.Id] = direct;
+            if (external.Count > 0) rawExternalContractsByType[t.Id] = external;
+        }
+
+        var contractsByType = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        foreach (var t in typeNodes)
+        {
+            if (!directContractsByType.ContainsKey(t.Id) && !rawExternalContractsByType.ContainsKey(t.Id))
             {
-                contractsByType[t.Id] = [.. contracts];
+                continue;
+            }
+
+            var allContracts = new HashSet<string>(StringComparer.Ordinal);
+            var queue = new Queue<string>();
+            if (directContractsByType.TryGetValue(t.Id, out var seed))
+            {
+                foreach (var c in seed)
+                {
+                    if (allContracts.Add(c)) queue.Enqueue(c);
+                }
+            }
+            while (queue.Count > 0)
+            {
+                var curr = queue.Dequeue();
+                if (directContractsByType.TryGetValue(curr, out var parents))
+                {
+                    foreach (var p in parents)
+                    {
+                        if (!string.Equals(p, t.Id, StringComparison.Ordinal) && allContracts.Add(p))
+                        {
+                            queue.Enqueue(p);
+                        }
+                    }
+                }
+            }
+            if (rawExternalContractsByType.TryGetValue(t.Id, out var ext))
+            {
+                foreach (var e in ext) allContracts.Add(e);
+            }
+            if (allContracts.Count > 0)
+            {
+                contractsByType[t.Id] = [.. allContracts];
+            }
+        }
+
+        var diRegisteredTypeIds = new HashSet<string>(StringComparer.Ordinal);
+        if (includeDiRegistrations && graph.DiRegistrations.Count > 0)
+        {
+            foreach (var reg in graph.DiRegistrations)
+            {
+                diRegisteredTypeIds.Add(reg.ImplementationTypeId);
+                if (typeIdsByStrippedName.TryGetValue(StripGenericArguments(reg.ImplementationTypeId), out var resolved))
+                {
+                    foreach (var id in resolved) diRegisteredTypeIds.Add(id);
+                }
+            }
+        }
+
+        bool IsReachableOrDiRegisteredType(string typeId) =>
+            reachableTypes.Contains(typeId) || diRegisteredTypeIds.Contains(typeId);
+
+        void AddDispatchEdge(string contractMethodId, string implMethodId)
+        {
+            if (string.Equals(contractMethodId, implMethodId, StringComparison.Ordinal))
+            {
+                return;
+            }
+            if (!adjacency.TryGetValue(contractMethodId, out var targets))
+            {
+                targets = new HashSet<string>(StringComparer.Ordinal);
+                adjacency[contractMethodId] = targets;
+            }
+            targets.Add(implMethodId);
+        }
+
+        // Propagate direct method-level override/implements edges (implMethod -> baseOrInterfaceMethod)
+        // in reverse so reachable base/interface methods dispatch to overrides on reachable/DI types.
+        foreach (var edge in graph.Edges)
+        {
+            if (edge.Kind is not (DependencyKind.Inherits or DependencyKind.Implements))
+            {
+                continue;
+            }
+            var fromNode = graph.FindNode(edge.FromId);
+            var toNode = graph.FindNode(edge.ToId);
+            if (fromNode is { Kind: NodeKind.Method, ContainingTypeId: not null } &&
+                toNode is { Kind: NodeKind.Method } &&
+                IsReachableOrDiRegisteredType(fromNode.ContainingTypeId))
+            {
+                AddDispatchEdge(toNode.Id, fromNode.Id);
             }
         }
 
@@ -354,12 +610,25 @@ public sealed class DeadCodeAnalyzer
         foreach (var m in methodNodes)
         {
             if (string.IsNullOrEmpty(m.ContainingTypeId)) continue;
-            var isImplOrOverride = EntryPointDetectors.HasMetadataFlag(m, "implementsInterface") ||
-                                   EntryPointDetectors.HasMetadataFlag(m, "isOverride");
-            if (!isImplOrOverride) continue;
+            var methodKind = m.Metadata?.GetValueOrDefault("methodKind");
+            if (methodKind is "Constructor" or "StaticConstructor" ||
+                string.Equals(m.Name, ".ctor", StringComparison.Ordinal) ||
+                string.Equals(m.Name, ".cctor", StringComparison.Ordinal))
+            {
+                continue;
+            }
             if (!contractsByType.TryGetValue(m.ContainingTypeId, out var contracts)) continue;
 
+            var isImplOrOverride = EntryPointDetectors.HasMetadataFlag(m, "implementsInterface") ||
+                                   EntryPointDetectors.HasMetadataFlag(m, "isOverride");
             var sig = ExtractMethodSignatureSuffix(m);
+            var isExplicitInterfaceImpl = IsExplicitInterfaceSignature(sig);
+            if (!isImplOrOverride && !isExplicitInterfaceImpl &&
+                (m.Accessibility == AccessibilityKind.Private || m.IsStatic))
+            {
+                continue;
+            }
+
             var explicitExternal = m.Metadata?.GetValueOrDefault("implementsExternalContract");
             var hasExternalContract = string.Equals(explicitExternal, "true", StringComparison.OrdinalIgnoreCase);
             var hasExplicitExternalFlag = explicitExternal is not null;
@@ -391,25 +660,17 @@ public sealed class DeadCodeAnalyzer
 
             if (matchedContractMethods.Count > 0)
             {
-                // Only propagate polymorphic contract calls into implementations whose owning type is itself reachable;
+                // Only propagate polymorphic contract calls into implementations whose owning type is reachable or DI-registered;
                 // methods on dead/uninstantiated types stay dead even if they implement a live interface method.
-                if (reachableTypes.Contains(m.ContainingTypeId))
+                if (IsReachableOrDiRegisteredType(m.ContainingTypeId))
                 {
                     foreach (var contractMethodId in matchedContractMethods)
                     {
-                        if (!string.Equals(contractMethodId, m.Id, StringComparison.Ordinal))
-                        {
-                            if (!adjacency.TryGetValue(contractMethodId, out var targets))
-                            {
-                                targets = new HashSet<string>(StringComparer.Ordinal);
-                                adjacency[contractMethodId] = targets;
-                            }
-                            targets.Add(m.Id);
-                        }
+                        AddDispatchEdge(contractMethodId, m.Id);
                     }
                 }
 
-                if (!hasExternalContract)
+                if (isImplOrOverride && !hasExternalContract)
                 {
                     inSolutionOnlyImpls.Add(m.Id);
                 }
@@ -417,6 +678,26 @@ public sealed class DeadCodeAnalyzer
         }
 
         return inSolutionOnlyImpls;
+    }
+
+    private static bool IsExplicitInterfaceSignature(string sigSuffix)
+    {
+        var openParen = sigSuffix.IndexOf('(');
+        var namePart = openParen >= 0 ? sigSuffix[..openParen] : sigSuffix;
+        var angleDepth = 0;
+        for (var i = 0; i < namePart.Length; i++)
+        {
+            if (namePart[i] == '<') angleDepth++;
+            else if (namePart[i] == '>') angleDepth = Math.Max(0, angleDepth - 1);
+            else if (namePart[i] == '.' && angleDepth == 0) return true;
+        }
+        return false;
+    }
+
+    private static string StripGenericArguments(string typeName)
+    {
+        var lt = typeName.IndexOf('<');
+        return lt > 0 ? typeName[..lt] : typeName;
     }
 
     private static bool IsReachableMethodEntryPoint(
@@ -476,10 +757,25 @@ public sealed class DeadCodeAnalyzer
 
     private static string ExtractMethodSignatureSuffix(CodeNode method)
     {
-        if (method.ContainingTypeId is { Length: > 0 } owner &&
-            method.FullName.StartsWith(owner + ".", StringComparison.Ordinal))
+        if (method.ContainingTypeId is { Length: > 0 } owner)
         {
-            return method.FullName[(owner.Length + 1)..];
+            if (method.FullName.StartsWith(owner + ".", StringComparison.Ordinal))
+            {
+                return method.FullName[(owner.Length + 1)..];
+            }
+            if (method.Id.StartsWith(owner + ".", StringComparison.Ordinal))
+            {
+                return method.Id[(owner.Length + 1)..];
+            }
+            var sep = owner.IndexOf("::", StringComparison.Ordinal);
+            if (sep >= 0 && sep + 2 < owner.Length)
+            {
+                var unprefixedOwner = owner[(sep + 2)..];
+                if (method.FullName.StartsWith(unprefixedOwner + ".", StringComparison.Ordinal))
+                {
+                    return method.FullName[(unprefixedOwner.Length + 1)..];
+                }
+            }
         }
         return method.Name;
     }
@@ -546,30 +842,30 @@ public sealed class DeadCodeAnalyzer
         return null;
     }
 
-    private static (string EffectiveProfile, bool TreatPublicApiAsEntryPoint, bool IncludeDiRegistrations) ResolveProfile(
+    private static (string EffectiveProfile, bool TreatPublicApiAsEntryPoint, bool IncludeDiRegistrations, bool TreatReusableLibraryPublicApiAsEntryPoint) ResolveProfile(
         CodeGraph graph,
         string? profile,
         bool treatPublicApiFallback)
     {
         if (string.IsNullOrWhiteSpace(profile))
         {
-            return (treatPublicApiFallback ? "lib" : "app", treatPublicApiFallback, true);
+            return (treatPublicApiFallback ? "lib" : "app", treatPublicApiFallback, true, false);
         }
 
         var normalized = profile.Trim().ToLowerInvariant();
         if (normalized == "app")
         {
-            return ("app", false, true);
+            return ("app", false, true, false);
         }
 
         if (normalized == "lib" || normalized == "library")
         {
-            return ("lib", true, true);
+            return ("lib", true, true, false);
         }
 
         if (normalized == "strict")
         {
-            return ("strict", false, false);
+            return ("strict", false, false, false);
         }
 
         if (normalized != "auto")
@@ -578,7 +874,8 @@ public sealed class DeadCodeAnalyzer
         }
 
         // "auto": treat a solution as "app" when it has a production executable project (excluding
-        // test/playground/sample/benchmark harnesses that live alongside reusable class libraries).
+        // test/playground/sample/benchmark harnesses that live alongside reusable class libraries),
+        // while still exempting public APIs of reusable libraries inside hybrid solutions.
         var projectNodes = graph.GetNodes(NodeKind.Project).ToList();
         var hasExecutableProject = projectNodes.Any(p =>
             !IsAuxiliaryExecutableProject(p) &&
@@ -598,8 +895,8 @@ public sealed class DeadCodeAnalyzer
         }
 
         return hasExecutableProject
-            ? ("app", false, true)
-            : ("lib", true, true);
+            ? ("app", false, true, true)
+            : ("lib", true, true, false);
     }
 
     private static bool IsAuxiliaryExecutableProject(CodeNode projectNode)

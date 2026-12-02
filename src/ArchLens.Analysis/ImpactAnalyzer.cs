@@ -360,15 +360,31 @@ public static class ImpactAnalyzer
         var notes = new List<string>();
         if (excludedRegistrationIds.Count > 0)
         {
-            notes.Add($"{excludedRegistrationIds.Count} direct DI registration edge(s) excluded (pass excludeRegistrations: false to include).");
+            notes.Add($"{excludedRegistrationIds.Count} direct DI registration edge(s) excluded by default.");
         }
         if (excludedTestIds.Count > 0)
         {
-            notes.Add($"{excludedTestIds.Count} test/test-support dependent(s) excluded (pass includeTests: true to include).");
+            notes.Add($"{excludedTestIds.Count} test/test-support dependent(s) excluded by default.");
         }
 
         var clamped = Math.Max(1, maxItems);
         var returned = allImpacted.Take(clamped).ToList();
+        var isTruncated = allImpacted.Count > returned.Count;
+        IReadOnlyList<ImpactNode>? topDirectDependents = null;
+        if (isTruncated || allImpacted.Count > 20)
+        {
+            var topDirect = allImpacted
+                .Where(n => n.Distance == 1 && string.Equals(n.Category, "consumer", StringComparison.Ordinal))
+                .OrderBy(n => n.FullName, StringComparer.Ordinal)
+                .ThenBy(n => n.NodeId, StringComparer.Ordinal)
+                .Take(5)
+                .ToList();
+            if (topDirect.Count > 0)
+            {
+                topDirectDependents = topDirect;
+            }
+        }
+
         return new ImpactAnalysisResult(
             TargetNodeId: targetNode.Id,
             TargetFullName: targetNode.FullName,
@@ -376,11 +392,12 @@ public static class ImpactAnalyzer
             TotalTransitiveDependentsCount: allImpacted.Count,
             AffectedProjects: affectedProjects,
             ImpactedNodes: returned,
-            Truncated: allImpacted.Count > returned.Count,
+            Truncated: isTruncated,
             ReturnedCount: returned.Count,
             ExcludedRegistrationCount: excludedRegistrationIds.Count > 0 ? excludedRegistrationIds.Count : null,
             ExcludedTestCount: excludedTestIds.Count > 0 ? excludedTestIds.Count : null,
-            Note: notes.Count > 0 ? string.Join(" ", notes) : null);
+            Note: notes.Count > 0 ? string.Join(" ", notes) : null,
+            TopDirectDependents: topDirectDependents);
     }
 
     private static CodeGraph CollapseNestedTypes(CodeGraph graph)

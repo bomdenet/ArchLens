@@ -47,7 +47,7 @@ public static class PluginLoader
         while (!string.IsNullOrWhiteSpace(dir))
         {
             var candidate = Path.Combine(dir, ".archlens", "plugins");
-            if (Directory.Exists(candidate))
+            if (Directory.Exists(candidate) && HasPluginAssemblies(candidate))
             {
                 return candidate;
             }
@@ -61,6 +61,26 @@ public static class PluginLoader
         }
 
         return null;
+    }
+
+    private static bool HasPluginAssemblies(string pluginsDirectory)
+    {
+        try
+        {
+            foreach (var dllPath in Directory.EnumerateFiles(pluginsDirectory, "*.dll", SearchOption.TopDirectoryOnly))
+            {
+                if (!IsHostAssemblyName(Path.GetFileNameWithoutExtension(dllPath)))
+                {
+                    return true;
+                }
+            }
+        }
+        catch
+        {
+            return false;
+        }
+
+        return false;
     }
 
     public static LoadedPlugins LoadFromDirectory(string? pluginsDirectory, bool allowUnmanagedDlls = false)

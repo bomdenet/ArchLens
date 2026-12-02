@@ -10,7 +10,10 @@ public static class CycleDetector
     internal static string GetCycleKey(CycleInfo cycle) =>
         $"{cycle.Scope}:{string.Join("|", cycle.Nodes.Order(StringComparer.Ordinal))}";
 
-    public static IReadOnlyList<CycleInfo> FindCycles(CodeGraph graph, NodeKind scope)
+    public static IReadOnlyList<CycleInfo> FindCycles(
+        CodeGraph graph,
+        NodeKind scope,
+        bool includeParentChild = false)
     {
         var adjacency = BuildCycleAdjacency(graph, scope);
         var index = 0;
@@ -87,6 +90,13 @@ public static class CycleDetector
                                 continue;
                             }
 
+                            if (!includeParentChild &&
+                                scope == NodeKind.Type &&
+                                IsNestedTypeCycle(graph, normalizedComponent, adjacency))
+                            {
+                                continue;
+                            }
+
                             var memberSet = component.ToHashSet(StringComparer.Ordinal);
                             var internalEdges = component.Sum(n =>
                                 adjacency.TryGetValue(n, out var adj)
@@ -94,7 +104,8 @@ public static class CycleDetector
                                                      !string.Equals(NormalizeCycleNamespaceDisplay(n), NormalizeCycleNamespaceDisplay(t), StringComparison.Ordinal))
                                     : 0);
 
-                            var cyclePath = FindShortestDirectedCyclePath(component, memberSet, adjacency);
+                            var preferNonParentChild = scope == NodeKind.Namespace && !includeParentChild;
+                            var cyclePath = FindShortestDirectedCyclePath(component, memberSet, adjacency, preferNonParentChild);
                             var sampleEdges = FindRepresentativeCycleEdges(graph, scope, cyclePath);
 
                             List<string>? normalizedPath = null;
@@ -130,6 +141,44 @@ public static class CycleDetector
             .OrderByDescending(c => c.Nodes.Count)
             .ThenBy(c => c.Nodes[0], StringComparer.Ordinal)
             .ToList();
+    }
+
+    public static (IReadOnlyList<CycleInfo> Cycles, IReadOnlyDictionary<string, int> SuppressedCounts) FindCyclesWithSuppression(
+        CodeGraph graph,
+        NodeKind scope,
+        bool includeParentChild = false,
+        bool includeMigrations = false)
+    {
+        // For Type scope, retrieve all SCCs so nested-type cycles can be counted in SuppressedCounts.
+        // For Namespace scope, FindCycles already preserves all SCCs while computing the preferred CyclePath.
+        var rawCycles = scope == NodeKind.Type
+            ? FindCycles(graph, scope, includeParentChild: true)
+            : FindCycles(graph, scope, includeParentChild);
+        var adjacency = rawCycles.Count > 0 ? graph.BuildAdjacency(scope) : null;
+        var kept = new List<CycleInfo>(rawCycles.Count);
+        var suppressed = new Dictionary<string, int>(StringComparer.Ordinal);
+
+        foreach (var cycle in rawCycles)
+        {
+            var reason = GetDefaultSuppressionReason(graph, cycle, adjacency);
+            var shouldSuppress = reason switch
+            {
+                "migrations" => !includeMigrations,
+                "parent_child" or "nested_type" => !includeParentChild,
+                _ => false
+            };
+
+            if (shouldSuppress && reason is not null)
+            {
+                suppressed[reason] = suppressed.GetValueOrDefault(reason, 0) + 1;
+            }
+            else
+            {
+                kept.Add(cycle);
+            }
+        }
+
+        return (kept, suppressed);
     }
 
     private static Dictionary<string, HashSet<string>> BuildCycleAdjacency(CodeGraph graph, NodeKind scope)
@@ -198,56 +247,130 @@ public static class CycleDetector
     private static List<string>? FindShortestDirectedCyclePath(
         List<string> sortedComponent,
         HashSet<string> memberSet,
-        Dictionary<string, HashSet<string>> adjacency)
+        Dictionary<string, HashSet<string>> adjacency,
+        bool preferNonParentChild = false)
     {
-        var start = sortedComponent[0];
-        var parent = new Dictionary<string, string>(StringComparer.Ordinal);
-        var queue = new Queue<string>();
-
-        if (!adjacency.TryGetValue(start, out var startNeighbors))
+        if (preferNonParentChild)
         {
-            return null;
+            var nonParentChildPath = FindShortestCycleInSubgraph(
+                sortedComponent, memberSet, adjacency, skipAncestorDescendantEdges: true);
+            if (nonParentChildPath is not null)
+            {
+                return nonParentChildPath;
+            }
         }
 
-        foreach (var next in startNeighbors.Where(memberSet.Contains).OrderBy(x => x, StringComparer.Ordinal))
-        {
-            parent[next] = start;
-            queue.Enqueue(next);
-        }
+        return FindShortestCycleInSubgraph(
+            sortedComponent, memberSet, adjacency, skipAncestorDescendantEdges: false);
+    }
 
-        while (queue.Count > 0)
+    private static List<string>? FindShortestCycleInSubgraph(
+        List<string> sortedComponent,
+        HashSet<string> memberSet,
+        Dictionary<string, HashSet<string>> adjacency,
+        bool skipAncestorDescendantEdges)
+    {
+        List<string>? bestPath = null;
+        var bestEdgeCount = int.MaxValue;
+
+        foreach (var start in sortedComponent)
         {
-            var current = queue.Dequeue();
-            if (!adjacency.TryGetValue(current, out var neighbors))
+            if (!adjacency.TryGetValue(start, out var startNeighbors) || startNeighbors.Count == 0)
             {
                 continue;
             }
 
-            foreach (var next in neighbors.Where(memberSet.Contains).OrderBy(x => x, StringComparer.Ordinal))
+            var parent = new Dictionary<string, string>(StringComparer.Ordinal);
+            var distance = new Dictionary<string, int>(StringComparer.Ordinal);
+            var queue = new Queue<string>();
+            var startDisplay = NormalizeCycleNamespaceDisplay(start);
+
+            foreach (var next in startNeighbors.Where(memberSet.Contains).OrderBy(x => x, StringComparer.Ordinal))
             {
-                if (string.Equals(next, start, StringComparison.Ordinal))
+                var nextDisplay = NormalizeCycleNamespaceDisplay(next);
+                if (string.Equals(startDisplay, nextDisplay, StringComparison.Ordinal))
                 {
-                    var path = new List<string> { start };
-                    var cursor = current;
-                    while (!string.Equals(cursor, start, StringComparison.Ordinal))
-                    {
-                        path.Add(cursor);
-                        cursor = parent[cursor];
-                    }
-                    path.Add(start);
-                    path.Reverse();
-                    return path;
+                    continue;
+                }
+                if (skipAncestorDescendantEdges && IsAncestorOrDescendant(startDisplay, nextDisplay))
+                {
+                    continue;
                 }
 
-                if (!parent.ContainsKey(next))
+                parent[next] = start;
+                distance[next] = 1;
+                queue.Enqueue(next);
+            }
+
+            while (queue.Count > 0)
+            {
+                var current = queue.Dequeue();
+                var currentDist = distance[current];
+                // Any cycle closing from `current` has length currentDist + 1; prune if it cannot beat bestEdgeCount.
+                if (currentDist + 1 >= bestEdgeCount)
                 {
-                    parent[next] = current;
-                    queue.Enqueue(next);
+                    break;
                 }
+
+                if (!adjacency.TryGetValue(current, out var neighbors))
+                {
+                    continue;
+                }
+
+                var currentDisplay = NormalizeCycleNamespaceDisplay(current);
+                var foundForStart = false;
+
+                foreach (var next in neighbors.Where(memberSet.Contains).OrderBy(x => x, StringComparer.Ordinal))
+                {
+                    var nextDisplay = NormalizeCycleNamespaceDisplay(next);
+                    if (string.Equals(currentDisplay, nextDisplay, StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+                    if (skipAncestorDescendantEdges && IsAncestorOrDescendant(currentDisplay, nextDisplay))
+                    {
+                        continue;
+                    }
+
+                    if (string.Equals(next, start, StringComparison.Ordinal))
+                    {
+                        var path = new List<string> { start };
+                        var cursor = current;
+                        while (!string.Equals(cursor, start, StringComparison.Ordinal))
+                        {
+                            path.Add(cursor);
+                            cursor = parent[cursor];
+                        }
+                        path.Add(start);
+                        path.Reverse();
+
+                        bestPath = path;
+                        bestEdgeCount = currentDist + 1;
+                        foundForStart = true;
+                        break;
+                    }
+
+                    if (!parent.ContainsKey(next) && currentDist + 2 < bestEdgeCount)
+                    {
+                        parent[next] = current;
+                        distance[next] = currentDist + 1;
+                        queue.Enqueue(next);
+                    }
+                }
+
+                if (foundForStart)
+                {
+                    break;
+                }
+            }
+
+            if (bestEdgeCount == 2)
+            {
+                break;
             }
         }
 
-        return null;
+        return bestPath;
     }
 
     private static List<CycleEdgeSample>? FindRepresentativeCycleEdges(
@@ -360,9 +483,8 @@ public static class CycleDetector
         return true;
     }
 
-    // Matches pure parent-child namespace cycles where all nodes share an ancestor root AND every internal
-    // edge directly involves that root (e.g. A <-> A.Sub or A <-> A.Sub1 & A <-> A.Sub2, never A.Sub1 -> A.Sub2
-    // or multi-level chains like A -> A.Sub -> A.Sub.Deeper -> A).
+    // Suppresses namespace SCCs where all nodes share a common ancestor root R in the SCC AND removing
+    // ancestor-descendant edges leaves a DAG (allowing one-way acyclic sibling edges while preserving real sibling cycles).
     internal static bool IsParentChildNamespaceCycle(
         IReadOnlyList<string> nodes,
         Dictionary<string, HashSet<string>>? namespaceAdjacency = null)
@@ -387,26 +509,154 @@ public static class CycleDetector
             }
         }
 
-        if (namespaceAdjacency is not null)
+        if (namespaceAdjacency is null)
         {
-            var memberSet = nodes.ToHashSet(StringComparer.Ordinal);
-            foreach (var from in nodes)
+            return true;
+        }
+
+        return IsAcyclicWithoutFilteredEdges(nodes, namespaceAdjacency, IsAncestorOrDescendant);
+    }
+
+    // Suppresses type-scope SCCs where all types belong to a single enclosing type in the SCC
+    // (via ContainingTypeId or nested-type prefix match within the same project/namespace)
+    // and removing enclosing<->nested edges leaves a DAG.
+    public static bool IsNestedTypeCycle(
+        CodeGraph graph,
+        IReadOnlyList<string> nodeIds,
+        Dictionary<string, HashSet<string>>? typeAdjacency = null)
+    {
+        if (nodeIds.Count < 2) return false;
+
+        var typeNodes = new Dictionary<string, CodeNode>(StringComparer.Ordinal);
+        foreach (var id in nodeIds)
+        {
+            var node = graph.FindNode(id);
+            if (node is null || node.Kind != NodeKind.Type)
             {
-                if (!namespaceAdjacency.TryGetValue(from, out var targets)) continue;
-                foreach (var to in targets)
+                return false;
+            }
+            typeNodes[id] = node;
+        }
+
+        // Find the outermost enclosing type present inside this SCC.
+        string? rootId = null;
+        foreach (var id in nodeIds)
+        {
+            var isEnclosingAll = true;
+            foreach (var otherId in nodeIds)
+            {
+                if (string.Equals(id, otherId, StringComparison.Ordinal)) continue;
+                if (!IsNestedInside(graph, typeNodes[otherId], typeNodes[id]))
                 {
-                    if (!memberSet.Contains(to) || string.Equals(from, to, StringComparison.Ordinal)) continue;
-                    var touchesRoot = string.Equals(from, root, StringComparison.Ordinal) ||
-                                      string.Equals(to, root, StringComparison.Ordinal);
-                    if (!touchesRoot || !IsAncestorOrDescendant(from, to))
-                    {
-                        return false;
-                    }
+                    isEnclosingAll = false;
+                    break;
+                }
+            }
+            if (isEnclosingAll)
+            {
+                rootId = id;
+                break;
+            }
+        }
+
+        if (rootId is null)
+        {
+            return false;
+        }
+
+        if (typeAdjacency is null)
+        {
+            return true;
+        }
+
+        return IsAcyclicWithoutFilteredEdges(
+            nodeIds,
+            typeAdjacency,
+            (a, b) => IsNestedInside(graph, typeNodes[a], typeNodes[b]) ||
+                      IsNestedInside(graph, typeNodes[b], typeNodes[a]));
+    }
+
+    private static bool IsNestedInside(CodeGraph graph, CodeNode inner, CodeNode outer)
+    {
+        if (string.Equals(inner.Id, outer.Id, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        var currentId = inner.ContainingTypeId;
+        var guard = 0;
+        while (!string.IsNullOrEmpty(currentId) && guard++ < 16)
+        {
+            if (string.Equals(currentId, outer.Id, StringComparison.Ordinal))
+            {
+                return true;
+            }
+            currentId = graph.FindNode(currentId)?.ContainingTypeId;
+        }
+
+        if (string.Equals(inner.ProjectName, outer.ProjectName, StringComparison.Ordinal) &&
+            string.Equals(inner.Namespace, outer.Namespace, StringComparison.Ordinal))
+        {
+            if (inner.FullName.StartsWith(outer.FullName + ".", StringComparison.Ordinal) ||
+                inner.FullName.StartsWith(outer.FullName + "+", StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsAcyclicWithoutFilteredEdges(
+        IReadOnlyList<string> nodes,
+        Dictionary<string, HashSet<string>> adjacency,
+        Func<string, string, bool> shouldSkipEdge)
+    {
+        var memberSet = nodes.ToHashSet(StringComparer.Ordinal);
+        var inDegree = new Dictionary<string, int>(memberSet.Count, StringComparer.Ordinal);
+        var keptNeighbors = new Dictionary<string, List<string>>(memberSet.Count, StringComparer.Ordinal);
+
+        foreach (var node in memberSet)
+        {
+            inDegree[node] = 0;
+            keptNeighbors[node] = [];
+        }
+
+        foreach (var from in memberSet)
+        {
+            if (!adjacency.TryGetValue(from, out var targets)) continue;
+            foreach (var to in targets)
+            {
+                if (!memberSet.Contains(to) || string.Equals(from, to, StringComparison.Ordinal)) continue;
+                if (shouldSkipEdge(from, to)) continue;
+
+                keptNeighbors[from].Add(to);
+                inDegree[to]++;
+            }
+        }
+
+        var queue = new Queue<string>();
+        foreach (var (node, deg) in inDegree)
+        {
+            if (deg == 0) queue.Enqueue(node);
+        }
+
+        var visited = 0;
+        while (queue.Count > 0)
+        {
+            var current = queue.Dequeue();
+            visited++;
+            foreach (var next in keptNeighbors[current])
+            {
+                inDegree[next]--;
+                if (inDegree[next] == 0)
+                {
+                    queue.Enqueue(next);
                 }
             }
         }
 
-        return true;
+        return visited == memberSet.Count;
     }
 
     private static bool IsAncestorOrDescendant(string a, string b) =>
@@ -420,6 +670,24 @@ public static class CycleDetector
         if (cycle.Scope != NodeKind.Namespace) return null;
         if (IsMigrationNamespaceCycle(cycle.Nodes, namespaceAdjacency)) return "migrations";
         if (IsParentChildNamespaceCycle(cycle.Nodes, namespaceAdjacency)) return "parent_child";
+        return null;
+    }
+
+    public static string? GetDefaultSuppressionReason(
+        CodeGraph graph,
+        CycleInfo cycle,
+        Dictionary<string, HashSet<string>>? adjacency = null)
+    {
+        if (cycle.Scope == NodeKind.Namespace)
+        {
+            return GetDefaultNamespaceSuppressionReason(cycle, adjacency);
+        }
+
+        if (cycle.Scope == NodeKind.Type && IsNestedTypeCycle(graph, cycle.Nodes, adjacency))
+        {
+            return "nested_type";
+        }
+
         return null;
     }
 }

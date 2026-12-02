@@ -15,11 +15,11 @@ public static class DiGraphAnalyzer
         "Microsoft.Extensions.DependencyInjection.IServiceProviderFactory"
     };
 
-    public static DiAnalysisReport Analyze(CodeGraph graph)
+    public static DiAnalysisReport Analyze(CodeGraph graph, bool sameProjectOnly = false)
     {
         var registrations = graph.DiRegistrations;
         var captiveIssues = DetectCaptiveDependencies(graph, registrations);
-        var singleImpls = DetectSingleImplementationInterfaces(graph, registrations);
+        var singleImpls = DetectSingleImplementationInterfaces(graph, registrations, sameProjectOnly);
 
         return new DiAnalysisReport(
             RegistrationCount: registrations.Count,
@@ -517,7 +517,8 @@ public static class DiGraphAnalyzer
 
     private static List<SingleImplementationInterfaceInfo> DetectSingleImplementationInterfaces(
         CodeGraph graph,
-        IReadOnlyList<DiRegistration> registrations)
+        IReadOnlyList<DiRegistration> registrations,
+        bool sameProjectOnly = false)
     {
         var interfaces = graph.GetNodes(NodeKind.Type)
             .Where(n => n.TypeKind == TypeKind.Interface)
@@ -713,12 +714,30 @@ public static class DiGraphAnalyzer
                 (TryParseGenericSignature(ifaceId, out var ifaceGen) &&
                  diRegisteredServices.Any(s => TryParseGenericSignature(s, out var sg) && sg == ifaceGen));
 
+            var ifaceNode = interfaces[ifaceId];
+            var implNodeForProject = graph.FindNode(implId);
+            var ifaceProject = string.IsNullOrWhiteSpace(ifaceNode.ProjectName) ? null : ifaceNode.ProjectName;
+            var implProject = implNodeForProject is not null && !string.IsNullOrWhiteSpace(implNodeForProject.ProjectName)
+                ? implNodeForProject.ProjectName
+                : null;
+            var isCrossProject = ifaceProject is not null &&
+                                 implProject is not null &&
+                                 !string.Equals(ifaceProject, implProject, StringComparison.OrdinalIgnoreCase);
+
+            if (sameProjectOnly && isCrossProject)
+            {
+                continue;
+            }
+
             results.Add(new SingleImplementationInterfaceInfo(
                 InterfaceTypeId: ifaceId,
                 ImplementationTypeId: implId,
                 IsDiRegistered: isRegistered,
                 ConsumerCount: consumerCount,
-                Location: interfaces[ifaceId].Location));
+                Location: ifaceNode.Location,
+                IsCrossProject: isCrossProject,
+                InterfaceProjectName: ifaceProject,
+                ImplementationProjectName: implProject));
         }
 
         return results

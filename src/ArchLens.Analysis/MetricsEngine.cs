@@ -38,6 +38,7 @@ public sealed class MetricsEngine
         var typeAdj = graph.BuildAdjacency(NodeKind.Type);
         var incomingCounts = BuildIncomingCounts(typeAdj);
         var customByNode = BuildCustomMetricsByNode(graph, extraCalculators);
+        var methodsByType = GroupMethodsByContainingType(graph);
         var result = new Dictionary<string, NodeMetrics>(StringComparer.Ordinal);
 
         foreach (var node in graph.GetNodes(NodeKind.Type))
@@ -48,6 +49,32 @@ public sealed class MetricsEngine
 
             var maxMethodComplexity = ParseMetadataInt(node, "maxMethodComplexity", node.CyclomaticComplexity);
             var maxMethodCognitive = ParseMetadataInt(node, "maxMethodCognitiveComplexity", node.CognitiveComplexity);
+
+            string? peakComplexityMethodName = null;
+            string? peakCognitiveMethodName = null;
+            if (methodsByType.TryGetValue(node.Id, out var typeMethods) && typeMethods.Count > 0)
+            {
+                var peakCc = typeMethods
+                    .Where(m => m.CyclomaticComplexity > 0)
+                    .OrderByDescending(m => m.CyclomaticComplexity)
+                    .ThenByDescending(m => m.CognitiveComplexity)
+                    .ThenByDescending(m => m.LineCount)
+                    .ThenBy(m => m.Name, StringComparer.Ordinal)
+                    .FirstOrDefault();
+                peakComplexityMethodName = peakCc?.Name;
+
+                var peakCog = typeMethods
+                    .Where(m => m.CognitiveComplexity > 0)
+                    .OrderByDescending(m => m.CognitiveComplexity)
+                    .ThenByDescending(m => m.CyclomaticComplexity)
+                    .ThenByDescending(m => m.LineCount)
+                    .ThenBy(m => m.Name, StringComparer.Ordinal)
+                    .FirstOrDefault();
+                peakCognitiveMethodName = peakCog?.Name;
+            }
+
+            peakComplexityMethodName ??= GetNonEmptyMetadata(node, "peakComplexityMethodName");
+            peakCognitiveMethodName ??= GetNonEmptyMetadata(node, "peakCognitiveMethodName");
 
             result[node.Id] = new NodeMetrics(
                 NodeId: node.Id,
@@ -66,10 +93,208 @@ public sealed class MetricsEngine
                 CognitiveComplexity: node.CognitiveComplexity,
                 MaxMethodCognitiveComplexity: maxMethodCognitive,
                 Lcom4: node.Lcom4,
-                CustomMetrics: customByNode.GetValueOrDefault(node.Id));
+                CustomMetrics: customByNode.GetValueOrDefault(node.Id),
+                PeakComplexityMethodName: peakComplexityMethodName,
+                PeakCognitiveMethodName: peakCognitiveMethodName);
         }
 
         return result;
+    }
+
+    public static IReadOnlyList<MethodSummaryInfo> GetTypeMethodSummaries(
+        CodeGraph graph,
+        string typeNodeId,
+        int maxMethods = 10)
+    {
+        if (string.IsNullOrWhiteSpace(typeNodeId) || maxMethods <= 0)
+        {
+            return [];
+        }
+
+        return graph.GetNodes(NodeKind.Method)
+            .Where(m => string.Equals(m.ContainingTypeId, typeNodeId, StringComparison.Ordinal) &&
+                        !EntryPointDetectors.HasMetadataFlag(m, "isCompilerSynthesizedCtor"))
+            .OrderByDescending(m => m.CognitiveComplexity)
+            .ThenByDescending(m => m.CyclomaticComplexity)
+            .ThenByDescending(m => m.LineCount)
+            .ThenBy(m => m.Name, StringComparer.Ordinal)
+            .ThenBy(m => m.Id, StringComparer.Ordinal)
+            .Take(maxMethods)
+            .Select(m => new MethodSummaryInfo(
+                NodeId: m.Id,
+                Name: m.Name,
+                CyclomaticComplexity: m.CyclomaticComplexity,
+                CognitiveComplexity: m.CognitiveComplexity,
+                LineCount: m.LineCount,
+                Location: m.Location))
+            .ToList();
+    }
+
+    /// <summary>
+    /// Computes connected components of instance methods within a type that explain LCOM4 &gt;= 2,
+    /// connecting methods via intra-type calls, shared field/member access metadata, or shared FieldOrProperty edges.
+    /// </summary>
+    public static IReadOnlyList<IReadOnlyList<string>> ComputeLcom4Clusters(
+        CodeGraph graph,
+        string typeNodeId)
+    {
+        if (string.IsNullOrWhiteSpace(typeNodeId))
+        {
+            return [];
+        }
+
+        var typeNode = graph.FindNode(typeNodeId);
+        if (typeNode?.Metadata is not null &&
+            typeNode.Metadata.TryGetValue("lcom4Clusters", out var rawClusters) &&
+            !string.IsNullOrWhiteSpace(rawClusters))
+        {
+            var clusterSeparator = rawClusters.Contains("||", StringComparison.Ordinal) ? "||" : "|";
+            var parsed = rawClusters
+                .Split(clusterSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .Select(group =>
+                {
+                    var memberDelimiter = group.Contains(';', StringComparison.Ordinal) ? ';' : ',';
+                    return (IReadOnlyList<string>)group
+                        .Split(memberDelimiter, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                        .Distinct(StringComparer.Ordinal)
+                        .OrderBy(n => n, StringComparer.Ordinal)
+                        .ToList();
+                })
+                .Where(c => c.Count > 0)
+                .OrderByDescending(c => c.Count)
+                .ThenBy(c => c[0], StringComparer.Ordinal)
+                .ToList();
+
+            if (parsed.Count > 0)
+            {
+                return parsed;
+            }
+        }
+
+        var methods = graph.GetNodes(NodeKind.Method)
+            .Where(m => string.Equals(m.ContainingTypeId, typeNodeId, StringComparison.Ordinal) &&
+                        !m.IsStatic &&
+                        !EntryPointDetectors.HasMetadataFlag(m, "isCompilerSynthesizedCtor") &&
+                        m.Metadata?.GetValueOrDefault("methodKind") is not ("Constructor" or "StaticConstructor" or "PropertyGet" or "PropertySet" or "EventAdd" or "EventRemove") &&
+                        !string.Equals(m.Name, ".ctor", StringComparison.Ordinal) &&
+                        !string.Equals(m.Name, ".cctor", StringComparison.Ordinal))
+            .OrderBy(m => m.Name, StringComparer.Ordinal)
+            .ThenBy(m => m.Id, StringComparer.Ordinal)
+            .ToList();
+
+        if (methods.Count == 0)
+        {
+            return [];
+        }
+
+        var nameCounts = methods
+            .GroupBy(m => m.Name, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
+
+        string FormatMethodLabel(CodeNode method)
+        {
+            if (nameCounts.GetValueOrDefault(method.Name, 0) <= 1)
+            {
+                return method.Name;
+            }
+            var prefix = typeNodeId + ".";
+            if (method.FullName.StartsWith(prefix, StringComparison.Ordinal))
+            {
+                return method.FullName[prefix.Length..];
+            }
+            return method.Id.StartsWith(prefix, StringComparison.Ordinal)
+                ? method.Id[prefix.Length..]
+                : method.Name;
+        }
+
+        if (methods.Count == 1)
+        {
+            return [[FormatMethodLabel(methods[0])]];
+        }
+
+        var indexById = new Dictionary<string, int>(methods.Count, StringComparer.Ordinal);
+        for (var i = 0; i < methods.Count; i++)
+        {
+            indexById[methods[i].Id] = i;
+        }
+
+        var parent = Enumerable.Range(0, methods.Count).ToArray();
+        int Find(int x)
+        {
+            while (parent[x] != x)
+            {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            return x;
+        }
+        void Union(int a, int b)
+        {
+            var ra = Find(a);
+            var rb = Find(b);
+            if (ra != rb) parent[ra] = rb;
+        }
+
+        var methodsBySharedState = new Dictionary<string, List<int>>(StringComparer.Ordinal);
+        void RecordSharedState(string key, int methodIdx)
+        {
+            if (!methodsBySharedState.TryGetValue(key, out var list))
+            {
+                list = [];
+                methodsBySharedState[key] = list;
+            }
+            list.Add(methodIdx);
+        }
+
+        for (var i = 0; i < methods.Count; i++)
+        {
+            var method = methods[i];
+            foreach (var edge in graph.GetOutgoing(method.Id))
+            {
+                if (indexById.TryGetValue(edge.ToId, out var targetIdx) && targetIdx != i)
+                {
+                    Union(i, targetIdx);
+                }
+                else if (edge.Kind == DependencyKind.FieldOrProperty)
+                {
+                    RecordSharedState("edge:" + edge.ToId, i);
+                }
+            }
+
+            foreach (var stateKey in new[] { "accessedFields", "accessedMembers", "stateMembers" })
+            {
+                foreach (var member in EntryPointDetectors.SplitMetadataList(method, stateKey))
+                {
+                    RecordSharedState("meta:" + member, i);
+                }
+            }
+        }
+
+        foreach (var group in methodsBySharedState.Values)
+        {
+            for (var i = 1; i < group.Count; i++)
+            {
+                Union(group[0], group[i]);
+            }
+        }
+
+        var components = new Dictionary<int, List<string>>();
+        for (var i = 0; i < methods.Count; i++)
+        {
+            var root = Find(i);
+            if (!components.TryGetValue(root, out var list))
+            {
+                list = [];
+                components[root] = list;
+            }
+            list.Add(FormatMethodLabel(methods[i]));
+        }
+
+        return components.Values
+            .Select(c => (IReadOnlyList<string>)c.OrderBy(n => n, StringComparer.Ordinal).ToList())
+            .OrderByDescending(c => c.Count)
+            .ThenBy(c => c[0], StringComparer.Ordinal)
+            .ToList();
     }
 
     public IReadOnlyDictionary<string, NodeMetrics> CalculateMethodMetrics(
@@ -244,6 +469,30 @@ public sealed class MetricsEngine
         node.Metadata is not null && node.Metadata.TryGetValue(key, out var raw) && int.TryParse(raw, out var parsed)
             ? parsed
             : fallback;
+
+    private static string? GetNonEmptyMetadata(CodeNode node, string key) =>
+        node.Metadata is not null && node.Metadata.TryGetValue(key, out var raw) && !string.IsNullOrWhiteSpace(raw)
+            ? raw
+            : null;
+
+    private static Dictionary<string, List<CodeNode>> GroupMethodsByContainingType(CodeGraph graph)
+    {
+        var map = new Dictionary<string, List<CodeNode>>(StringComparer.Ordinal);
+        foreach (var method in graph.GetNodes(NodeKind.Method))
+        {
+            if (string.IsNullOrWhiteSpace(method.ContainingTypeId))
+            {
+                continue;
+            }
+            if (!map.TryGetValue(method.ContainingTypeId, out var list))
+            {
+                list = [];
+                map[method.ContainingTypeId] = list;
+            }
+            list.Add(method);
+        }
+        return map;
+    }
 
     private static Dictionary<string, int> BuildIncomingCounts(Dictionary<string, HashSet<string>> adjacency)
     {
