@@ -14,7 +14,7 @@ namespace ArchLens.Extraction.Roslyn;
 /// </summary>
 public sealed class SqliteGraphCache : IPersistentGraphCache, IDisposable
 {
-    private const int BaseSchemaVersion = 33;
+    private const int BaseSchemaVersion = 34;
     private static readonly int CurrentSchemaVersion = ComputeEffectiveSchemaVersion();
 
     private static int ComputeEffectiveSchemaVersion()
@@ -236,7 +236,8 @@ public sealed class SqliteGraphCache : IPersistentGraphCache, IDisposable
                     ExcludedTestProjectCount: snapshot.Graph.ExcludedTestProjectCount,
                     MethodsIncluded: snapshot.Graph.MethodsIncluded,
                     AnalyzersLoadedCount: snapshot.Graph.AnalyzersLoadedCount,
-                    AvailableAnalyzerCategories: snapshot.Graph.AvailableAnalyzerCategories?.ToList());
+                    AvailableAnalyzerCategories: snapshot.Graph.AvailableAnalyzerCategories?.ToList(),
+                    RuleConfigurationFingerprint: snapshot.RuleConfigurationFingerprint);
 
                 var compressed = CompressUtf8(JsonSerializer.Serialize(dto, JsonOptions));
                 var rootsJson = JsonSerializer.Serialize(watchedRoots);
@@ -296,6 +297,146 @@ public sealed class SqliteGraphCache : IPersistentGraphCache, IDisposable
         }
     }
 
+    public bool TryGetBaseline(
+        string baselineKey,
+        out ArchitectureSnapshot? snapshot,
+        out string? savedAtUtc,
+        out string? gitHead)
+    {
+        snapshot = null;
+        savedAtUtc = null;
+        gitHead = null;
+
+        if (!IsAvailable || string.IsNullOrWhiteSpace(baselineKey))
+        {
+            return false;
+        }
+
+        lock (_syncLock)
+        {
+            if (!IsAvailable) return false;
+            try
+            {
+                using var conn = OpenConnection();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = """
+                    SELECT saved_at_utc, git_head, payload_json FROM baselines
+                    WHERE baseline_key = $key AND schema_version = $ver
+                    LIMIT 1;
+                    """;
+                cmd.Parameters.AddWithValue("$key", baselineKey);
+                cmd.Parameters.AddWithValue("$ver", CurrentSchemaVersion);
+
+                using var reader = cmd.ExecuteReader();
+                if (!reader.Read())
+                {
+                    return false;
+                }
+
+                var savedAt = reader.GetString(0);
+                var head = reader.IsDBNull(1) ? null : reader.GetString(1);
+                var payloadJson = reader.GetString(2);
+                if (!TryDeserializeSnapshotJson(payloadJson, out snapshot))
+                {
+                    return false;
+                }
+
+                savedAtUtc = savedAt;
+                gitHead = head;
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+    }
+
+    public void SetBaseline(string baselineKey, ArchitectureSnapshot snapshot, string? gitHead = null)
+    {
+        if (!IsAvailable || string.IsNullOrWhiteSpace(baselineKey))
+        {
+            return;
+        }
+
+        lock (_syncLock)
+        {
+            if (!IsAvailable) return;
+            try
+            {
+                var dto = CreateSnapshotDto(snapshot);
+                var payloadJson = JsonSerializer.Serialize(dto, JsonOptions);
+                var savedAtUtc = DateTimeOffset.UtcNow.ToString("O");
+
+                using var conn = OpenConnection();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = """
+                    INSERT INTO baselines (baseline_key, schema_version, saved_at_utc, git_head, payload_json)
+                    VALUES ($key, $ver, $at, $git, $payload)
+                    ON CONFLICT(baseline_key) DO UPDATE SET
+                        schema_version = excluded.schema_version,
+                        saved_at_utc = excluded.saved_at_utc,
+                        git_head = excluded.git_head,
+                        payload_json = excluded.payload_json;
+                    """;
+                cmd.Parameters.AddWithValue("$key", baselineKey);
+                cmd.Parameters.AddWithValue("$ver", CurrentSchemaVersion);
+                cmd.Parameters.AddWithValue("$at", savedAtUtc);
+                cmd.Parameters.AddWithValue("$git", (object?)gitHead ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("$payload", payloadJson);
+                cmd.ExecuteNonQuery();
+            }
+            catch
+            {
+                // Best-effort persistence: never fail analysis due to baseline write failure
+            }
+        }
+    }
+
+    public void DeleteBaseline(string baselineKey)
+    {
+        if (!IsAvailable || string.IsNullOrWhiteSpace(baselineKey))
+        {
+            return;
+        }
+
+        lock (_syncLock)
+        {
+            if (!IsAvailable) return;
+            try
+            {
+                using var conn = OpenConnection();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "DELETE FROM baselines WHERE baseline_key = $key;";
+                cmd.Parameters.AddWithValue("$key", baselineKey);
+                cmd.ExecuteNonQuery();
+            }
+            catch
+            {
+                // Ignore
+            }
+        }
+    }
+
+    private static CachedSnapshotDto CreateSnapshotDto(ArchitectureSnapshot snapshot) =>
+        new(
+            SnapshotId: snapshot.SnapshotId,
+            TargetPath: snapshot.TargetPath,
+            CapturedAt: snapshot.CapturedAt,
+            RootPath: snapshot.Graph.RootPath,
+            Nodes: snapshot.Graph.Nodes.ToList(),
+            Edges: snapshot.Graph.Edges.ToList(),
+            Projects: snapshot.Graph.Projects.ToList(),
+            Diagnostics: snapshot.Graph.Diagnostics.ToList(),
+            DiRegistrations: snapshot.Graph.DiRegistrations.ToList(),
+            AnalyzerDiagnostics: snapshot.Graph.AnalyzerDiagnostics.ToList(),
+            LoadStatus: snapshot.Graph.LoadStatus,
+            ExcludedTestProjectCount: snapshot.Graph.ExcludedTestProjectCount,
+            MethodsIncluded: snapshot.Graph.MethodsIncluded,
+            AnalyzersLoadedCount: snapshot.Graph.AnalyzersLoadedCount,
+            AvailableAnalyzerCategories: snapshot.Graph.AvailableAnalyzerCategories?.ToList(),
+            RuleConfigurationFingerprint: snapshot.RuleConfigurationFingerprint);
+
     private bool TryInitializeSchema()
     {
         lock (_syncLock)
@@ -320,6 +461,13 @@ public sealed class SqliteGraphCache : IPersistentGraphCache, IDisposable
                         extra_files TEXT NOT NULL DEFAULT '[]',
                         captured_at TEXT NOT NULL,
                         payload BLOB NOT NULL
+                    );
+                    CREATE TABLE IF NOT EXISTS baselines (
+                        baseline_key TEXT PRIMARY KEY,
+                        schema_version INTEGER NOT NULL,
+                        saved_at_utc TEXT NOT NULL,
+                        git_head TEXT,
+                        payload_json TEXT NOT NULL
                     );
                     """;
                 cmd.ExecuteNonQuery();
@@ -374,6 +522,17 @@ public sealed class SqliteGraphCache : IPersistentGraphCache, IDisposable
         }
 
         var json = DecompressUtf8(compressed);
+        return TryDeserializeSnapshotJson(json, out snapshot);
+    }
+
+    private static bool TryDeserializeSnapshotJson(string json, out ArchitectureSnapshot? snapshot)
+    {
+        snapshot = null;
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return false;
+        }
+
         var dto = JsonSerializer.Deserialize<CachedSnapshotDto>(json, JsonOptions);
         if (dto is null || string.IsNullOrWhiteSpace(dto.SnapshotId) || string.IsNullOrWhiteSpace(dto.TargetPath))
         {
@@ -394,7 +553,10 @@ public sealed class SqliteGraphCache : IPersistentGraphCache, IDisposable
             analyzersLoadedCount: dto.AnalyzersLoadedCount,
             availableAnalyzerCategories: dto.AvailableAnalyzerCategories);
 
-        snapshot = new ArchitectureSnapshot(dto.SnapshotId, dto.TargetPath, dto.CapturedAt, graph);
+        snapshot = new ArchitectureSnapshot(dto.SnapshotId, dto.TargetPath, dto.CapturedAt, graph)
+        {
+            RuleConfigurationFingerprint = dto.RuleConfigurationFingerprint
+        };
         return true;
     }
 
@@ -453,5 +615,6 @@ public sealed class SqliteGraphCache : IPersistentGraphCache, IDisposable
         int ExcludedTestProjectCount = 0,
         bool MethodsIncluded = false,
         int? AnalyzersLoadedCount = null,
-        List<string>? AvailableAnalyzerCategories = null);
+        List<string>? AvailableAnalyzerCategories = null,
+        string? RuleConfigurationFingerprint = null);
 }

@@ -99,6 +99,26 @@ internal static class SymbolDependencyExtractor
             return $"{extOwnerId}.{staticExtReceiverPrefix}{original.Name}{typeParamSuffix}({string.Join(", ", paramTypes)})";
         }
 
+        if (original.MethodKind == MethodKind.LocalFunction &&
+            original.ContainingType is { } localFuncOwner &&
+            original.ContainingSymbol is IMethodSymbol { Name: "<Main>$" })
+        {
+            var ownerId = GetTypeId(localFuncOwner);
+            var typeParamSuffix = original.TypeParameters.Length > 0
+                ? $"<{string.Join(", ", original.TypeParameters.Select(tp => tp.Name))}>"
+                : string.Empty;
+            var paramList = string.Join(", ", original.Parameters.Select(p =>
+                (p.RefKind switch
+                {
+                    RefKind.Ref => "ref ",
+                    RefKind.Out => "out ",
+                    RefKind.In => "in ",
+                    RefKind.RefReadOnlyParameter => "ref readonly ",
+                    _ => p.IsParams ? "params " : ""
+                }) + p.Type.ToDisplayString(ConstructedTypeIdFormat)));
+            return $"{ownerId}.{original.Name}{typeParamSuffix}({paramList})";
+        }
+
         if (original.MethodKind == MethodKind.ExplicitInterfaceImplementation && original.ContainingType is { } expOwner)
         {
             var ownerId = GetTypeId(expOwner);
@@ -284,23 +304,52 @@ internal static class SymbolDependencyExtractor
 
             if (syntax is CompilationUnitSyntax compilationUnit)
             {
-                // Top-level statements live in GlobalStatementSyntax nodes rather than a method declaration.
+                // Partition top-level statements so each top-level local function is scored as its own root
+                // and <Main>$ is scored only over non-local-function statements.
                 var globalStatements = compilationUnit.Members.OfType<GlobalStatementSyntax>().ToList();
                 if (globalStatements.Count > 0)
                 {
-                    var topLevelCc = 1;
-                    var topLevelCog = 0;
+                    var topLevelSemModel = getSemanticModel?.Invoke(syntaxRef.SyntaxTree);
+                    var mainStatements = new List<GlobalStatementSyntax>();
+                    var localFuncs = new List<LocalFunctionStatementSyntax>();
                     foreach (var gs in globalStatements)
                     {
                         if (!includeGenerated && GeneratedCodeClassifier.IsGeneratedSyntaxNode(gs)) continue;
-                        topLevelCc += CyclomaticComplexityWalker.Calculate(gs) - 1;
-                        topLevelCog += CognitiveComplexityWalker.Calculate(gs);
+                        if (gs.Statement is LocalFunctionStatementSyntax lf)
+                        {
+                            localFuncs.Add(lf);
+                        }
+                        else
+                        {
+                            mainStatements.Add(gs);
+                        }
                     }
 
-                    totalCyclomatic += topLevelCc;
-                    totalCognitive += topLevelCog;
-                    if (topLevelCc > maxCyclomatic) maxCyclomatic = topLevelCc;
-                    if (topLevelCog > maxCognitive) maxCognitive = topLevelCog;
+                    if (mainStatements.Count > 0 || localFuncs.Count == 0)
+                    {
+                        var topLevelCc = 1;
+                        var topLevelCog = 0;
+                        foreach (var gs in mainStatements)
+                        {
+                            topLevelCc += CyclomaticComplexityWalker.Calculate(gs) - 1;
+                            topLevelCog += CognitiveComplexityWalker.Calculate(gs, semanticModel: topLevelSemModel);
+                        }
+
+                        totalCyclomatic += topLevelCc;
+                        totalCognitive += topLevelCog;
+                        if (topLevelCc > maxCyclomatic) maxCyclomatic = topLevelCc;
+                        if (topLevelCog > maxCognitive) maxCognitive = topLevelCog;
+                    }
+
+                    foreach (var lf in localFuncs)
+                    {
+                        var lfCc = CyclomaticComplexityWalker.Calculate(lf);
+                        var lfCog = CognitiveComplexityWalker.Calculate(lf, semanticModel: topLevelSemModel);
+                        totalCyclomatic += lfCc;
+                        totalCognitive += lfCog;
+                        if (lfCc > maxCyclomatic) maxCyclomatic = lfCc;
+                        if (lfCog > maxCognitive) maxCognitive = lfCog;
+                    }
                 }
                 continue;
             }
@@ -342,6 +391,10 @@ internal static class SymbolDependencyExtractor
                     continue;
                 }
 
+                // Do not let synthetic Razor BuildRenderTree markup branching inflate peak method complexity.
+                var isSyntheticRenderTree = execNode is MethodDeclarationSyntax { Identifier.ValueText: "BuildRenderTree" } &&
+                    GeneratedCodeClassifier.IsRazorGeneratedFilePath(syntaxRef.SyntaxTree.FilePath);
+
                 var target = execNode switch
                 {
                     PropertyDeclarationSyntax prop => (SyntaxNode)prop.ExpressionBody!,
@@ -352,8 +405,11 @@ internal static class SymbolDependencyExtractor
                 var cog = CognitiveComplexityWalker.Calculate(target, semanticModel: semModel);
                 totalCyclomatic += cc;
                 totalCognitive += cog;
-                if (cc > maxCyclomatic) maxCyclomatic = cc;
-                if (cog > maxCognitive) maxCognitive = cog;
+                if (!isSyntheticRenderTree)
+                {
+                    if (cc > maxCyclomatic) maxCyclomatic = cc;
+                    if (cog > maxCognitive) maxCognitive = cog;
+                }
             }
         }
 
@@ -404,19 +460,28 @@ internal static class SymbolDependencyExtractor
             }
             else if (syntax is CompilationUnitSyntax compilationUnit)
             {
-                var globalStatements = compilationUnit.Members.OfType<GlobalStatementSyntax>().ToList();
-                if (globalStatements.Count > 0)
+                var globalStatements = compilationUnit.Members.OfType<GlobalStatementSyntax>()
+                    .Where(gs => includeGenerated || !GeneratedCodeClassifier.IsGeneratedSyntaxNode(gs))
+                    .ToList();
+                var mainStatements = globalStatements
+                    .Where(gs => gs.Statement is not LocalFunctionStatementSyntax)
+                    .ToList();
+                if (mainStatements.Count > 0)
                 {
-                    var firstSpan = globalStatements[0].GetLocation().GetLineSpan();
-                    var lastSpan = globalStatements[^1].GetLocation().GetLineSpan();
+                    var firstSpan = mainStatements[0].GetLocation().GetLineSpan();
+                    var lastSpan = mainStatements[^1].GetLocation().GetLineSpan();
                     lines += Math.Max(1, lastSpan.EndLinePosition.Line - firstSpan.StartLinePosition.Line + 1);
                     var topLevelCc = 1;
-                    foreach (var gs in globalStatements)
+                    foreach (var gs in mainStatements)
                     {
                         topLevelCc += CyclomaticComplexityWalker.Calculate(gs) - 1;
                         cog += CognitiveComplexityWalker.Calculate(gs, semanticModel: semModel);
                     }
                     cc += Math.Max(1, topLevelCc);
+                }
+                else if (globalStatements.Count > 0)
+                {
+                    cc += 1;
                 }
             }
             else
@@ -434,6 +499,9 @@ internal static class SymbolDependencyExtractor
     [ThreadStatic]
     private static Dictionary<string, string>? s_projectByAssemblyName;
 
+    [ThreadStatic]
+    private static bool s_skipUserDefinedConversionChecks;
+
     public static void ExtractTypeDependencies(
         INamedTypeSymbol sourceType,
         string sourceId,
@@ -442,10 +510,13 @@ internal static class SymbolDependencyExtractor
         Func<SyntaxTree, SemanticModel> getSemanticModel,
         Dictionary<(string From, string To, DependencyKind Kind), (int Weight, SourceLocation? Location)> aggregator,
         bool includeGenerated = false,
-        Dictionary<string, string>? projectNameByAssemblyName = null)
+        Dictionary<string, string>? projectNameByAssemblyName = null,
+        bool hasUserDefinedConversions = true)
     {
         var prevMap = s_projectByAssemblyName;
+        var prevSkipConv = s_skipUserDefinedConversionChecks;
         s_projectByAssemblyName = projectNameByAssemblyName;
+        s_skipUserDefinedConversionChecks = !hasUserDefinedConversions;
         try
         {
             ExtractTypeDependenciesCore(sourceType, sourceId, knownTypeIds, rootDir, getSemanticModel, aggregator, includeGenerated);
@@ -453,6 +524,7 @@ internal static class SymbolDependencyExtractor
         finally
         {
             s_projectByAssemblyName = prevMap;
+            s_skipUserDefinedConversionChecks = prevSkipConv;
         }
     }
 
@@ -483,7 +555,8 @@ internal static class SymbolDependencyExtractor
         {
             if (attr.AttributeClass is not null)
             {
-                RecordReferencedType(sourceId, attr.AttributeClass, DependencyKind.Attribute, primaryLoc, knownTypeIds, aggregator);
+                var attrLoc = GetAttributeLocation(attr, primaryLoc, rootDir, includeGenerated);
+                RecordReferencedType(sourceId, attr.AttributeClass, DependencyKind.Attribute, attrLoc, knownTypeIds, aggregator);
             }
         }
 
@@ -496,23 +569,49 @@ internal static class SymbolDependencyExtractor
         HashSet<string> knownMethodIds,
         IReadOnlyDictionary<string, string>? projectNameByAssemblyName = null)
     {
+        var asmName = targetMethod.ContainingAssembly?.Name;
+        // Fast O(1) skip for BCL / external NuGet assembly methods before allocating display strings.
+        if (projectNameByAssemblyName is { Count: > 0 } &&
+            asmName is not null &&
+            !projectNameByAssemblyName.ContainsKey(asmName))
+        {
+            return null;
+        }
+
         var raw = GetMethodId(targetMethod);
         if (knownMethodIds.Contains(raw))
         {
             return raw;
         }
 
-        var asmName = targetMethod.ContainingAssembly?.Name;
         if (asmName is not null)
         {
             if (projectNameByAssemblyName is not null &&
                 projectNameByAssemblyName.TryGetValue(asmName, out var projName))
             {
+                var dotQualified = $"{projName}.{raw}";
+                if (knownMethodIds.Contains(dotQualified))
+                {
+                    return dotQualified;
+                }
+
+                var collidingDotQualified = $"{projName}::{dotQualified}";
+                if (knownMethodIds.Contains(collidingDotQualified))
+                {
+                    return collidingDotQualified;
+                }
+
                 var qualified = $"{projName}::{raw}";
                 if (knownMethodIds.Contains(qualified))
                 {
                     return qualified;
                 }
+            }
+
+            var asmDotQualified = $"{asmName}.{raw}";
+            if (knownMethodIds.Contains(asmDotQualified))
+            {
+                return asmDotQualified;
             }
 
             var asmQualified = $"{asmName}::{raw}";
@@ -532,7 +631,8 @@ internal static class SymbolDependencyExtractor
         string rootDir,
         Func<SyntaxTree, SemanticModel> getSemanticModel,
         Dictionary<(string From, string To, DependencyKind Kind), (int Weight, SourceLocation? Location)> aggregator,
-        IReadOnlyDictionary<string, string>? projectNameByAssemblyName = null)
+        IReadOnlyDictionary<string, string>? projectNameByAssemblyName = null,
+        bool hasUserDefinedConversions = true)
     {
         var impl = ResolveImplementation(sourceMethod);
 
@@ -541,15 +641,33 @@ internal static class SymbolDependencyExtractor
             var declSyntax = syntaxRef.GetSyntax();
             var semanticModel = getSemanticModel(syntaxRef.SyntaxTree);
 
-            IEnumerable<SyntaxNode> roots = declSyntax is TypeDeclarationSyntax typeDecl
-                ? GetPrimaryConstructorNodes(typeDecl)
-                : [declSyntax];
+            IEnumerable<SyntaxNode> roots = declSyntax switch
+            {
+                TypeDeclarationSyntax typeDecl => GetPrimaryConstructorNodes(typeDecl),
+                CompilationUnitSyntax cu => cu.Members
+                    .OfType<GlobalStatementSyntax>()
+                    .Where(gs => gs.Statement is not LocalFunctionStatementSyntax),
+                _ => [declSyntax]
+            };
 
             foreach (var root in roots)
             {
-                WalkMethodBodyDependencies(root, sourceMethodId, knownMethodIds, rootDir, semanticModel, aggregator, projectNameByAssemblyName);
+                WalkMethodBodyDependencies(root, sourceMethodId, knownMethodIds, rootDir, semanticModel, aggregator, projectNameByAssemblyName, hasUserDefinedConversions);
             }
         }
+    }
+
+    public static void ExtractLocalFunctionDependencies(
+        LocalFunctionStatementSyntax localFunc,
+        string sourceMethodId,
+        HashSet<string> knownMethodIds,
+        string rootDir,
+        SemanticModel semanticModel,
+        Dictionary<(string From, string To, DependencyKind Kind), (int Weight, SourceLocation? Location)> aggregator,
+        IReadOnlyDictionary<string, string>? projectNameByAssemblyName = null,
+        bool hasUserDefinedConversions = true)
+    {
+        WalkMethodBodyDependencies(localFunc, sourceMethodId, knownMethodIds, rootDir, semanticModel, aggregator, projectNameByAssemblyName, hasUserDefinedConversions);
     }
 
     public static HashSet<string> CollectMethodsCalledFromPropertiesAndInitializers(
@@ -675,16 +793,25 @@ internal static class SymbolDependencyExtractor
                             continue;
                         }
 
-                        IMethodSymbol? target = node switch
+                        IMethodSymbol? target = null;
+                        if (node is InvocationExpressionSyntax inv && !IsNameofInvocation(inv))
                         {
-                            InvocationExpressionSyntax inv when !IsNameofInvocation(inv) =>
-                                semanticModel.GetSymbolInfo(inv).Symbol as IMethodSymbol
-                                ?? semanticModel.GetSymbolInfo(inv).CandidateSymbols.OfType<IMethodSymbol>().FirstOrDefault(),
-                            ObjectCreationExpressionSyntax create => semanticModel.GetSymbolInfo(create).Symbol as IMethodSymbol,
-                            ImplicitObjectCreationExpressionSyntax implCreate => semanticModel.GetSymbolInfo(implCreate).Symbol as IMethodSymbol,
-                            SimpleNameSyntax name when !IsDirectInvocationCallee(name) => semanticModel.GetSymbolInfo(name).Symbol as IMethodSymbol,
-                            _ => null
-                        };
+                            var invInfo = semanticModel.GetSymbolInfo(inv);
+                            target = invInfo.Symbol as IMethodSymbol
+                                ?? invInfo.CandidateSymbols.OfType<IMethodSymbol>().FirstOrDefault();
+                        }
+                        else if (node is ObjectCreationExpressionSyntax create)
+                        {
+                            target = semanticModel.GetSymbolInfo(create).Symbol as IMethodSymbol;
+                        }
+                        else if (node is ImplicitObjectCreationExpressionSyntax implCreate)
+                        {
+                            target = semanticModel.GetSymbolInfo(implCreate).Symbol as IMethodSymbol;
+                        }
+                        else if (node is SimpleNameSyntax name && !IsDirectInvocationCallee(name))
+                        {
+                            target = semanticModel.GetSymbolInfo(name).Symbol as IMethodSymbol;
+                        }
 
                         TryRecordMethod(target);
                     }
@@ -771,7 +898,8 @@ internal static class SymbolDependencyExtractor
         string rootDir,
         SemanticModel semanticModel,
         Dictionary<(string From, string To, DependencyKind Kind), (int Weight, SourceLocation? Location)> aggregator,
-        IReadOnlyDictionary<string, string>? projectNameByAssemblyName = null)
+        IReadOnlyDictionary<string, string>? projectNameByAssemblyName = null,
+        bool hasUserDefinedConversions = true)
     {
         foreach (var node in root.DescendantNodesAndSelf(descendIntoChildren: n =>
                      ShouldDescendIntoNode(root, n) && !IsNameofInvocation(n)))
@@ -900,7 +1028,7 @@ internal static class SymbolDependencyExtractor
                     break;
             }
 
-            if (node is ExpressionSyntax convExpr)
+            if (hasUserDefinedConversions && node is ExpressionSyntax convExpr && CanHaveUserDefinedConversion(convExpr))
             {
                 var conv = semanticModel.GetConversion(convExpr);
                 if (conv.IsUserDefined && conv.MethodSymbol is { } userConv)
@@ -910,6 +1038,26 @@ internal static class SymbolDependencyExtractor
                 }
             }
         }
+    }
+
+    private static bool CanHaveUserDefinedConversion(ExpressionSyntax expr)
+    {
+        var parent = expr.Parent;
+        if (parent is TypeSyntax or BaseTypeSyntax or TypeArgumentListSyntax or TypeOfExpressionSyntax
+            or NameColonSyntax or NameEqualsSyntax or AttributeSyntax)
+        {
+            return false;
+        }
+        if (parent is ObjectCreationExpressionSyntax oc && ReferenceEquals(oc.Type, expr)) return false;
+        if (parent is VariableDeclarationSyntax vd && ReferenceEquals(vd.Type, expr)) return false;
+        if (parent is ParameterSyntax p && ReferenceEquals(p.Type, expr)) return false;
+        if (parent is PropertyDeclarationSyntax prop && ReferenceEquals(prop.Type, expr)) return false;
+        if (parent is MethodDeclarationSyntax m && ReferenceEquals(m.ReturnType, expr)) return false;
+        if (parent is InvocationExpressionSyntax inv && ReferenceEquals(inv.Expression, expr)) return false;
+        if (parent is MemberAccessExpressionSyntax ma && ReferenceEquals(ma.Name, expr)) return false;
+        if (parent is MemberBindingExpressionSyntax mb && ReferenceEquals(mb.Name, expr)) return false;
+        if (parent is AssignmentExpressionSyntax assign && ReferenceEquals(assign.Left, expr)) return false;
+        return true;
     }
 
     private static bool IsNameofInvocation(SyntaxNode node) =>
@@ -1047,6 +1195,25 @@ internal static class SymbolDependencyExtractor
         return anyBaseListLoc;
     }
 
+    private static SourceLocation? GetAttributeLocation(
+        AttributeData attr,
+        SourceLocation? fallback,
+        string rootDir,
+        bool includeGenerated)
+    {
+        if (attr.ApplicationSyntaxReference is { } syntaxRef &&
+            (includeGenerated || !GeneratedCodeClassifier.IsGeneratedSyntaxTree(syntaxRef.SyntaxTree)))
+        {
+            var loc = ToSourceLocation(syntaxRef.GetSyntax().GetLocation(), rootDir);
+            if (loc is not null)
+            {
+                return loc;
+            }
+        }
+
+        return fallback;
+    }
+
     private static void ExtractMemberSignatureDependencies(
         INamedTypeSymbol sourceType,
         string sourceId,
@@ -1058,11 +1225,13 @@ internal static class SymbolDependencyExtractor
     {
         foreach (var tp in sourceType.TypeParameters)
         {
+            var tpLoc = GetPrimaryLocation(tp, rootDir, includeGenerated) ?? primaryLoc;
             foreach (var attr in tp.GetAttributes())
             {
                 if (attr.AttributeClass is not null)
                 {
-                    RecordReferencedType(sourceId, attr.AttributeClass, DependencyKind.Attribute, primaryLoc, knownTypeIds, aggregator);
+                    var attrLoc = GetAttributeLocation(attr, tpLoc, rootDir, includeGenerated);
+                    RecordReferencedType(sourceId, attr.AttributeClass, DependencyKind.Attribute, attrLoc, knownTypeIds, aggregator);
                 }
             }
         }
@@ -1072,21 +1241,25 @@ internal static class SymbolDependencyExtractor
             if (nested is { IsExtension: true, ExtensionParameter: { } extParam })
             {
                 var extLoc = GetPrimaryLocation(nested, rootDir, includeGenerated) ?? primaryLoc;
-                RecordReferencedType(sourceId, extParam.Type, DependencyKind.Parameter, extLoc, knownTypeIds, aggregator);
+                var extParamLoc = GetPrimaryLocation(extParam, rootDir, includeGenerated) ?? extLoc;
+                RecordReferencedType(sourceId, extParam.Type, DependencyKind.Parameter, extParamLoc, knownTypeIds, aggregator);
                 foreach (var attr in extParam.GetAttributes())
                 {
                     if (attr.AttributeClass is not null)
                     {
-                        RecordReferencedType(sourceId, attr.AttributeClass, DependencyKind.Attribute, extLoc, knownTypeIds, aggregator);
+                        var attrLoc = GetAttributeLocation(attr, extParamLoc, rootDir, includeGenerated);
+                        RecordReferencedType(sourceId, attr.AttributeClass, DependencyKind.Attribute, attrLoc, knownTypeIds, aggregator);
                     }
                 }
                 foreach (var tp in nested.TypeParameters)
                 {
+                    var tpLoc = GetPrimaryLocation(tp, rootDir, includeGenerated) ?? extLoc;
                     foreach (var attr in tp.GetAttributes())
                     {
                         if (attr.AttributeClass is not null)
                         {
-                            RecordReferencedType(sourceId, attr.AttributeClass, DependencyKind.Attribute, extLoc, knownTypeIds, aggregator);
+                            var attrLoc = GetAttributeLocation(attr, tpLoc, rootDir, includeGenerated);
+                            RecordReferencedType(sourceId, attr.AttributeClass, DependencyKind.Attribute, attrLoc, knownTypeIds, aggregator);
                         }
                     }
                 }
@@ -1115,7 +1288,8 @@ internal static class SymbolDependencyExtractor
             {
                 if (attr.AttributeClass is not null)
                 {
-                    RecordReferencedType(sourceId, attr.AttributeClass, DependencyKind.Attribute, memberLoc, knownTypeIds, aggregator);
+                    var attrLoc = GetAttributeLocation(attr, memberLoc, rootDir, includeGenerated);
+                    RecordReferencedType(sourceId, attr.AttributeClass, DependencyKind.Attribute, attrLoc, knownTypeIds, aggregator);
                 }
             }
 
@@ -1128,12 +1302,14 @@ internal static class SymbolDependencyExtractor
                     RecordReferencedType(sourceId, prop.Type, DependencyKind.FieldOrProperty, memberLoc, knownTypeIds, aggregator);
                     foreach (var param in prop.Parameters)
                     {
-                        RecordReferencedType(sourceId, param.Type, DependencyKind.Parameter, memberLoc, knownTypeIds, aggregator);
+                        var paramLoc = GetPrimaryLocation(param, rootDir, includeGenerated) ?? memberLoc;
+                        RecordReferencedType(sourceId, param.Type, DependencyKind.Parameter, paramLoc, knownTypeIds, aggregator);
                         foreach (var attr in param.GetAttributes())
                         {
                             if (attr.AttributeClass is not null)
                             {
-                                RecordReferencedType(sourceId, attr.AttributeClass, DependencyKind.Attribute, memberLoc, knownTypeIds, aggregator);
+                                var attrLoc = GetAttributeLocation(attr, paramLoc, rootDir, includeGenerated);
+                                RecordReferencedType(sourceId, attr.AttributeClass, DependencyKind.Attribute, attrLoc, knownTypeIds, aggregator);
                             }
                         }
                     }
@@ -1150,17 +1326,20 @@ internal static class SymbolDependencyExtractor
                     {
                         if (attr.AttributeClass is not null)
                         {
-                            RecordReferencedType(sourceId, attr.AttributeClass, DependencyKind.Attribute, memberLoc, knownTypeIds, aggregator);
+                            var attrLoc = GetAttributeLocation(attr, memberLoc, rootDir, includeGenerated);
+                            RecordReferencedType(sourceId, attr.AttributeClass, DependencyKind.Attribute, attrLoc, knownTypeIds, aggregator);
                         }
                     }
                     foreach (var param in method.Parameters)
                     {
-                        RecordReferencedType(sourceId, param.Type, DependencyKind.Parameter, memberLoc, knownTypeIds, aggregator);
+                        var paramLoc = GetPrimaryLocation(param, rootDir, includeGenerated) ?? memberLoc;
+                        RecordReferencedType(sourceId, param.Type, DependencyKind.Parameter, paramLoc, knownTypeIds, aggregator);
                         foreach (var attr in param.GetAttributes())
                         {
                             if (attr.AttributeClass is not null)
                             {
-                                RecordReferencedType(sourceId, attr.AttributeClass, DependencyKind.Attribute, memberLoc, knownTypeIds, aggregator);
+                                var attrLoc = GetAttributeLocation(attr, paramLoc, rootDir, includeGenerated);
+                                RecordReferencedType(sourceId, attr.AttributeClass, DependencyKind.Attribute, attrLoc, knownTypeIds, aggregator);
                             }
                         }
                     }
@@ -1370,7 +1549,7 @@ internal static class SymbolDependencyExtractor
                         break;
                 }
 
-                if (node is ExpressionSyntax convExpr)
+                if (!s_skipUserDefinedConversionChecks && node is ExpressionSyntax convExpr && CanHaveUserDefinedConversion(convExpr))
                 {
                     var conv = semanticModel.GetConversion(convExpr);
                     if (conv.IsUserDefined && conv.MethodSymbol?.ContainingType is { } convOwner)
@@ -1421,28 +1600,37 @@ internal static class SymbolDependencyExtractor
             // Redirect C# 14 extension block synthetic container types to their enclosing static class
             var effectiveNamed = named.IsExtension && named.ContainingType is { } extOwner ? extOwner : named;
             var original = effectiveNamed.OriginalDefinition;
-            var rawTargetId = GetTypeId(original);
-            var targetId = rawTargetId;
-            if (!knownTypeIds.Contains(targetId) &&
-                s_projectByAssemblyName is not null &&
-                original.ContainingAssembly?.Name is { } asmName &&
-                s_projectByAssemblyName.TryGetValue(asmName, out var targetProj))
+            var origAsm = original.ContainingAssembly?.Name;
+            var mayBeInSolution = original.SpecialType == SpecialType.None &&
+                                  (s_projectByAssemblyName is null ||
+                                   s_projectByAssemblyName.Count == 0 ||
+                                   origAsm is null ||
+                                   s_projectByAssemblyName.ContainsKey(origAsm));
+            if (mayBeInSolution)
             {
-                var qualified = $"{targetProj}::{rawTargetId}";
-                if (knownTypeIds.Contains(qualified))
+                var rawTargetId = GetTypeId(original);
+                var targetId = rawTargetId;
+                if (!knownTypeIds.Contains(targetId) &&
+                    s_projectByAssemblyName is not null &&
+                    origAsm is not null &&
+                    s_projectByAssemblyName.TryGetValue(origAsm, out var targetProj))
                 {
-                    targetId = qualified;
+                    var qualified = $"{targetProj}::{rawTargetId}";
+                    if (knownTypeIds.Contains(qualified))
+                    {
+                        targetId = qualified;
+                    }
                 }
-            }
 
-            if (!string.Equals(sourceId, targetId, StringComparison.Ordinal) && knownTypeIds.Contains(targetId))
-            {
-                AddEdge(aggregator, sourceId, targetId, kind, location);
+                if (!string.Equals(sourceId, targetId, StringComparison.Ordinal) && knownTypeIds.Contains(targetId))
+                {
+                    AddEdge(aggregator, sourceId, targetId, kind, location);
+                }
             }
 
             for (var cur = named; cur is not null; cur = cur.ContainingType)
             {
-                if (!ReferenceEquals(cur, named) && !cur.IsExtension)
+                if (!ReferenceEquals(cur, named) && !cur.IsExtension && mayBeInSolution)
                 {
                     var outerOrig = cur.OriginalDefinition;
                     var outerRawId = GetTypeId(outerOrig);

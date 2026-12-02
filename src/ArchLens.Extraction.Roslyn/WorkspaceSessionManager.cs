@@ -43,7 +43,10 @@ public sealed class WorkspaceSessionManager : IDisposable
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
         var extractor = SelectExtractor(targetPath, options);
-        var key = NormalizeKey(targetPath, options, extractor.Name);
+        var opt = options ?? new ExtractionOptions();
+        var key = NormalizeKey(targetPath, opt, extractor.Name, ignoreAnalyzerFilters: opt.IncludeAnalyzerDiagnostics);
+        var diskKey = NormalizeKey(targetPath, opt, extractor.Name, ignoreAnalyzerFilters: false);
+        var requestedAnalyzerFilterSig = BuildAnalyzerFilterSignature(opt);
         var gate = _locks.GetOrAdd(key, _ => new SemaphoreSlim(1, 1));
         await gate.WaitAsync(cancellationToken);
         try
@@ -59,7 +62,25 @@ public sealed class WorkspaceSessionManager : IDisposable
                 }
                 if (!forceFull && changedFiles.Count == 0)
                 {
-                    return existing.Snapshot;
+                    if (!opt.IncludeAnalyzerDiagnostics)
+                    {
+                        return existing.Snapshot;
+                    }
+
+                    // Fast path (<5ms): filter cached raw analyzer diagnostics without recompiling Roslyn analyzers!
+                    if (RoslynAnalyzerRunner.TryGetRawBundle(existing.Snapshot.Graph, out var rawBundle) &&
+                        rawBundle is not null)
+                    {
+                        return ProjectAnalyzerSnapshot(existing.Snapshot, rawBundle, opt);
+                    }
+
+                    if (string.Equals(existing.AnalyzerFilterSignature, requestedAnalyzerFilterSig, StringComparison.Ordinal))
+                    {
+                        return existing.Snapshot;
+                    }
+
+                    // Entry came from persistent disk cache without raw analyzer bundle and caller changed filter params
+                    forceFull = true;
                 }
 
                 if (!forceFull && existing.Extractor is IIncrementalCodeGraphExtractor incremental)
@@ -74,7 +95,8 @@ public sealed class WorkspaceSessionManager : IDisposable
                             targetPath, existing.Snapshot, changedFiles, options, cancellationToken);
                         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
                         existing.Snapshot = updated;
-                        PersistToCache(key, existing.Tracker, updated);
+                        existing.AnalyzerFilterSignature = requestedAnalyzerFilterSig;
+                        PersistToCache(diskKey, existing.Tracker, updated);
                         return updated;
                     }
                     catch
@@ -115,7 +137,7 @@ public sealed class WorkspaceSessionManager : IDisposable
             {
                 var evaluatedWatchedRoots = false;
                 var hit = _persistentCache.TryGetWithWatchedRoots(
-                    key,
+                    diskKey,
                     (roots, extras) =>
                     {
                         evaluatedWatchedRoots = true;
@@ -162,7 +184,7 @@ public sealed class WorkspaceSessionManager : IDisposable
 
                 if (!hit && !evaluatedWatchedRoots)
                 {
-                    hit = _persistentCache.TryGet(key, tracker.ComputeCapturedFingerprint(), out diskCached);
+                    hit = _persistentCache.TryGet(diskKey, tracker.ComputeCapturedFingerprint(), out diskCached);
                 }
 
                 if (hit && diskCached is not null)
@@ -178,7 +200,7 @@ public sealed class WorkspaceSessionManager : IDisposable
                     {
                         tracker = ExpandTrackerIfNeeded(initialWatchRoot, diskCached, tracker, watchBinaries);
                     }
-                    StoreEntry(key, diskCached, tracker, extractor);
+                    StoreEntry(key, diskCached, tracker, extractor, requestedAnalyzerFilterSig);
                     return diskCached;
                 }
             }
@@ -212,8 +234,8 @@ public sealed class WorkspaceSessionManager : IDisposable
             {
                 tracker = ExpandTrackerIfNeeded(initialWatchRoot, snapshot, tracker, watchBinaries);
             }
-            StoreEntry(key, snapshot, tracker, extractor);
-            PersistToCache(key, tracker, snapshot);
+            StoreEntry(key, snapshot, tracker, extractor, requestedAnalyzerFilterSig);
+            PersistToCache(diskKey, tracker, snapshot);
             return snapshot;
         }
         finally
@@ -239,6 +261,48 @@ public sealed class WorkspaceSessionManager : IDisposable
         var key = NormalizeKeyForLookup(targetPath, options);
         _baselineSnapshots[key] = snapshot;
         _explicitBaselineKeys[key] = 0;
+    }
+
+    public string GetBaselineKey(string targetPath, ExtractionOptions? options = null) =>
+        NormalizeKeyForLookup(targetPath, options);
+
+    public bool TryGetPersistentBaseline(
+        string targetPath,
+        ExtractionOptions? options,
+        out ArchitectureSnapshot? snapshot,
+        out string? savedAtUtc,
+        out string? gitHead)
+    {
+        snapshot = null;
+        savedAtUtc = null;
+        gitHead = null;
+        if (_persistentCache is null)
+        {
+            return false;
+        }
+
+        var key = NormalizeKeyForLookup(targetPath, options);
+        return _persistentCache.TryGetBaseline(key, out snapshot, out savedAtUtc, out gitHead);
+    }
+
+    public void SavePersistentBaseline(
+        string targetPath,
+        ArchitectureSnapshot snapshot,
+        ExtractionOptions? options = null,
+        string? gitHead = null)
+    {
+        var key = NormalizeKeyForLookup(targetPath, options);
+        _baselineSnapshots[key] = snapshot;
+        _explicitBaselineKeys[key] = 0;
+        _persistentCache?.SetBaseline(key, snapshot, gitHead);
+    }
+
+    public void DeletePersistentBaseline(string targetPath, ExtractionOptions? options = null)
+    {
+        var key = NormalizeKeyForLookup(targetPath, options);
+        _baselineSnapshots.TryRemove(key, out _);
+        _explicitBaselineKeys.TryRemove(key, out _);
+        _persistentCache?.DeleteBaseline(key);
     }
 
     public void RecordBaselineRuleConfiguration(
@@ -337,9 +401,9 @@ public sealed class WorkspaceSessionManager : IDisposable
         return new FileChangeTracker(allWatchRoots, allExtras, watchBinaries);
     }
 
-    private void StoreEntry(string key, ArchitectureSnapshot snapshot, FileChangeTracker tracker, ICodeGraphExtractor extractor)
+    private void StoreEntry(string key, ArchitectureSnapshot snapshot, FileChangeTracker tracker, ICodeGraphExtractor extractor, string analyzerFilterSignature)
     {
-        var newEntry = new CacheEntry(snapshot, tracker, extractor);
+        var newEntry = new CacheEntry(snapshot, tracker, extractor, analyzerFilterSignature);
         if (_entries.TryGetValue(key, out var previous))
         {
             previous.Tracker.Dispose();
@@ -571,6 +635,51 @@ public sealed class WorkspaceSessionManager : IDisposable
         }
     }
 
+    private static ArchitectureSnapshot ProjectAnalyzerSnapshot(
+        ArchitectureSnapshot baseSnapshot,
+        CachedRawAnalyzerBundle bundle,
+        ExtractionOptions options)
+    {
+        var filtered = RoslynAnalyzerRunner.FilterDiagnostics(
+            bundle.RawDiagnostics,
+            options.AnalyzerCategories,
+            options.ElevateAnalyzerSeverity,
+            options.AnalyzerProfile,
+            bundle.AvailableCategories);
+
+        var src = baseSnapshot.Graph;
+        var projectedGraph = new CodeGraph(
+            rootPath: src.RootPath,
+            nodes: src.Nodes,
+            edges: src.Edges,
+            projects: src.Projects,
+            diagnostics: src.Diagnostics,
+            diRegistrations: src.DiRegistrations,
+            analyzerDiagnostics: filtered,
+            loadStatus: src.LoadStatus,
+            excludedTestProjectCount: src.ExcludedTestProjectCount,
+            methodsIncluded: src.MethodsIncluded,
+            analyzersLoadedCount: src.AnalyzersLoadedCount ?? bundle.LoadedAnalyzerCount,
+            availableAnalyzerCategories: src.AvailableAnalyzerCategories ?? bundle.AvailableCategories);
+        RoslynAnalyzerRunner.AttachRawBundle(projectedGraph, bundle);
+        return baseSnapshot with { Graph = projectedGraph };
+    }
+
+    private static string BuildAnalyzerFilterSignature(ExtractionOptions opt)
+    {
+        var cats = opt.AnalyzerCategories is { Count: > 0 }
+            ? string.Join(",", opt.AnalyzerCategories
+                .Where(c => !string.IsNullOrWhiteSpace(c))
+                .Select(c => c.Trim().ToLowerInvariant())
+                .Distinct(StringComparer.Ordinal)
+                .OrderBy(c => c, StringComparer.Ordinal))
+            : string.Empty;
+        var profile = string.IsNullOrWhiteSpace(opt.AnalyzerProfile)
+            ? string.Empty
+            : opt.AnalyzerProfile.Trim().ToLowerInvariant();
+        return $"elevate={opt.ElevateAnalyzerSeverity}|profile={profile}|cats={cats}";
+    }
+
     private string NormalizeKeyForLookup(string targetPath, ExtractionOptions? options)
     {
         string? resolvedBackend = null;
@@ -582,26 +691,30 @@ public sealed class WorkspaceSessionManager : IDisposable
         {
             // Fall back to raw backend option if target path doesn't resolve yet
         }
-        return NormalizeKey(targetPath, options, resolvedBackend);
+        var opt = options ?? new ExtractionOptions();
+        return NormalizeKey(targetPath, opt, resolvedBackend, ignoreAnalyzerFilters: opt.IncludeAnalyzerDiagnostics);
     }
 
-    private static string NormalizeKey(string targetPath, ExtractionOptions? options, string? resolvedBackendName = null)
+    private static string NormalizeKey(
+        string targetPath,
+        ExtractionOptions? options,
+        string? resolvedBackendName = null,
+        bool ignoreAnalyzerFilters = false)
     {
         var canonical = ResolveCanonicalTargetPath(targetPath);
 
         var opt = options ?? new ExtractionOptions();
-        var cats = opt.AnalyzerCategories is { Count: > 0 }
-            ? string.Join(",", opt.AnalyzerCategories
-                .Where(c => !string.IsNullOrWhiteSpace(c))
-                .Select(c => c.Trim().ToLowerInvariant())
-                .Distinct(StringComparer.Ordinal)
-                .OrderBy(c => c, StringComparer.Ordinal))
-            : string.Empty;
         var rawBackend = !string.IsNullOrWhiteSpace(resolvedBackendName)
             ? resolvedBackendName.Trim().ToLowerInvariant()
             : (string.IsNullOrWhiteSpace(opt.Backend) ? "auto" : opt.Backend.Trim().ToLowerInvariant());
         var backend = rawBackend is "metadata" or "cecil" ? "il" : rawBackend;
-        return $"{canonical}|backend={backend}|tests={opt.IncludeTestProjects}|gen={opt.IncludeGeneratedCode}|methods={opt.IncludeMethods}|tfm={opt.TargetFramework ?? string.Empty}|analyzers={opt.IncludeAnalyzerDiagnostics}|elevate={opt.ElevateAnalyzerSeverity}|cats={cats}";
+        var basePart = $"{canonical}|backend={backend}|tests={opt.IncludeTestProjects}|gen={opt.IncludeGeneratedCode}|methods={opt.IncludeMethods}|tfm={opt.TargetFramework ?? string.Empty}|scanTests={opt.ScanTestReferences}|analyzers={opt.IncludeAnalyzerDiagnostics}";
+        if (ignoreAnalyzerFilters || !opt.IncludeAnalyzerDiagnostics)
+        {
+            return basePart;
+        }
+
+        return $"{basePart}|{BuildAnalyzerFilterSignature(opt)}";
     }
 
     public void Dispose()
@@ -623,10 +736,15 @@ public sealed class WorkspaceSessionManager : IDisposable
         _targetLocks.Clear();
     }
 
-    private sealed class CacheEntry(ArchitectureSnapshot snapshot, FileChangeTracker tracker, ICodeGraphExtractor extractor)
+    private sealed class CacheEntry(
+        ArchitectureSnapshot snapshot,
+        FileChangeTracker tracker,
+        ICodeGraphExtractor extractor,
+        string analyzerFilterSignature)
     {
         public ArchitectureSnapshot Snapshot { get; set; } = snapshot;
         public FileChangeTracker Tracker { get; } = tracker;
         public ICodeGraphExtractor Extractor { get; } = extractor;
+        public string AnalyzerFilterSignature { get; set; } = analyzerFilterSignature;
     }
 }

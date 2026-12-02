@@ -43,6 +43,12 @@ public sealed class CognitiveComplexityWalker : CSharpSyntaxWalker
         SemanticModel? semanticModel = null,
         IMethodSymbol? enclosingMethod = null)
     {
+        // Unwrap top-level local function wrapped in GlobalStatementSyntax so it is scored as its own root without a +1 nesting penalty.
+        if (node is GlobalStatementSyntax { Statement: LocalFunctionStatementSyntax topLevelLocalFunc })
+        {
+            node = topLevelLocalFunc;
+        }
+
         var effectiveMethod = enclosingMethod;
         if (effectiveMethod is null && semanticModel is not null && node is MethodDeclarationSyntax or LocalFunctionStatementSyntax)
         {
@@ -240,39 +246,52 @@ public sealed class CognitiveComplexityWalker : CSharpSyntaxWalker
     {
         if (!_countedRecursion && !string.IsNullOrEmpty(_methodName))
         {
-            if (_semanticModel is not null && _enclosingMethod is not null)
-            {
-                var invokedSym = _semanticModel.GetSymbolInfo(node).Symbol as IMethodSymbol;
-                if (invokedSym is not null)
-                {
-                    var baseInvoked = invokedSym.ReducedFrom ?? invokedSym;
-                    var normalizedInvoked = baseInvoked.OriginalDefinition.PartialDefinitionPart ?? baseInvoked.OriginalDefinition;
-                    var normalizedEnclosing = _enclosingMethod.PartialDefinitionPart ?? _enclosingMethod;
-                    if (SymbolEqualityComparer.Default.Equals(normalizedInvoked, normalizedEnclosing))
-                    {
-                        Complexity += 1;
-                        _countedRecursion = true;
-                    }
-                    base.VisitInvocationExpression(node);
-                    return;
-                }
-            }
-
-            var invokedName = node.Expression switch
+            var syntaxCalleeName = node.Expression switch
             {
                 IdentifierNameSyntax id => id.Identifier.ValueText,
                 GenericNameSyntax gen => gen.Identifier.ValueText,
-                MemberAccessExpressionSyntax { Expression: ThisExpressionSyntax, Name: SimpleNameSyntax sn } => sn.Identifier.ValueText,
+                MemberAccessExpressionSyntax { Name: SimpleNameSyntax sn } => sn.Identifier.ValueText,
+                MemberBindingExpressionSyntax { Name: SimpleNameSyntax mb } => mb.Identifier.ValueText,
                 _ => null
             };
 
-            var arityMatches = !_parameterCount.HasValue ||
-                               node.ArgumentList.Arguments.Count == _parameterCount.Value;
-
-            if (arityMatches && string.Equals(invokedName, _methodName, StringComparison.Ordinal))
+            // Fast syntactic pre-filter avoids expensive SemanticModel.GetSymbolInfo on 99%+ of non-recursive calls.
+            if (string.Equals(syntaxCalleeName, _methodName, StringComparison.Ordinal))
             {
-                Complexity += 1;
-                _countedRecursion = true;
+                if (_semanticModel is not null && _enclosingMethod is not null)
+                {
+                    var invokedSym = _semanticModel.GetSymbolInfo(node).Symbol as IMethodSymbol;
+                    if (invokedSym is not null)
+                    {
+                        var baseInvoked = invokedSym.ReducedFrom ?? invokedSym;
+                        var normalizedInvoked = baseInvoked.OriginalDefinition.PartialDefinitionPart ?? baseInvoked.OriginalDefinition;
+                        var normalizedEnclosing = _enclosingMethod.PartialDefinitionPart ?? _enclosingMethod;
+                        if (SymbolEqualityComparer.Default.Equals(normalizedInvoked, normalizedEnclosing))
+                        {
+                            Complexity += 1;
+                            _countedRecursion = true;
+                        }
+                        base.VisitInvocationExpression(node);
+                        return;
+                    }
+                }
+
+                var invokedName = node.Expression switch
+                {
+                    IdentifierNameSyntax id => id.Identifier.ValueText,
+                    GenericNameSyntax gen => gen.Identifier.ValueText,
+                    MemberAccessExpressionSyntax { Expression: ThisExpressionSyntax, Name: SimpleNameSyntax sn } => sn.Identifier.ValueText,
+                    _ => null
+                };
+
+                var arityMatches = !_parameterCount.HasValue ||
+                                   node.ArgumentList.Arguments.Count == _parameterCount.Value;
+
+                if (arityMatches && string.Equals(invokedName, _methodName, StringComparison.Ordinal))
+                {
+                    Complexity += 1;
+                    _countedRecursion = true;
+                }
             }
         }
 
