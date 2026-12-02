@@ -119,13 +119,13 @@ public sealed class ArchitectureAnalyzerService
 
         Dictionary<string, int>? suppressedCycles = null;
         IReadOnlyList<CycleInfo> allCycles;
-        if (!includeSuppressedCycles && scope == NodeKind.Namespace)
+        if (!includeSuppressedCycles && scope is NodeKind.Namespace or NodeKind.Type)
         {
             var actionable = new List<CycleInfo>(scopedCycles.Count);
             var suppressed = new Dictionary<string, int>(StringComparer.Ordinal);
             foreach (var cycle in scopedCycles)
             {
-                var reason = CycleDetector.GetDefaultNamespaceSuppressionReason(cycle, adj);
+                var reason = CycleDetector.GetDefaultSuppressionReason(graph, cycle, adj);
                 if (reason is not null)
                 {
                     suppressed[reason] = suppressed.GetValueOrDefault(reason, 0) + 1;
@@ -681,15 +681,16 @@ public sealed class ArchitectureAnalyzerService
         string? profile = null,
         IReadOnlyList<DeadCodeAcknowledgement>? acknowledged = null,
         bool? treatPublicApiOverride = null,
-        IReadOnlyList<string>? excludePatterns = null)
+        IReadOnlyList<string>? excludePatterns = null,
+        bool includeTestOnly = false)
     {
         if (extraDetectors is null)
         {
-            return _deadCodeAnalyzer.Analyze(graph, scope, treatPublicApiAsEntryPoint, filterPattern, maxItems, testsExcluded: testsExcluded, profile: profile, acknowledged: acknowledged, treatPublicApiOverride: treatPublicApiOverride, excludePatterns: excludePatterns);
+            return _deadCodeAnalyzer.Analyze(graph, scope, treatPublicApiAsEntryPoint, filterPattern, maxItems, testsExcluded: testsExcluded, profile: profile, acknowledged: acknowledged, treatPublicApiOverride: treatPublicApiOverride, excludePatterns: excludePatterns, includeTestOnly: includeTestOnly);
         }
 
         var combined = new DeadCodeAnalyzer(MergeDetectors(extraDetectors));
-        return combined.Analyze(graph, scope, treatPublicApiAsEntryPoint, filterPattern, maxItems, testsExcluded: testsExcluded, profile: profile, acknowledged: acknowledged, treatPublicApiOverride: treatPublicApiOverride, excludePatterns: excludePatterns);
+        return combined.Analyze(graph, scope, treatPublicApiAsEntryPoint, filterPattern, maxItems, testsExcluded: testsExcluded, profile: profile, acknowledged: acknowledged, treatPublicApiOverride: treatPublicApiOverride, excludePatterns: excludePatterns, includeTestOnly: includeTestOnly);
     }
 
     private IReadOnlyList<IEntryPointDetector>? MergeDetectors(IEnumerable<IEntryPointDetector>? extraDetectors)
@@ -713,8 +714,8 @@ public sealed class ArchitectureAnalyzerService
         return [.. _customEntryPointDetectors, .. extraList];
     }
 
-    public DiAnalysisReport AnalyzeDi(CodeGraph graph) =>
-        DiGraphAnalyzer.Analyze(graph);
+    public DiAnalysisReport AnalyzeDi(CodeGraph graph, bool sameProjectOnly = false) =>
+        DiGraphAnalyzer.Analyze(graph, sameProjectOnly);
 
     public AnalyzerDiagnosticsReport GetAnalyzerDiagnostics(
         CodeGraph graph,
@@ -734,9 +735,9 @@ public sealed class ArchitectureAnalyzerService
             normalizedProfile = profile.Trim().ToLowerInvariant() switch
             {
                 "architectural" or "arch" => "architectural",
-                "all" or "default" => "all",
+                "all" or "default" or "project" => "all",
                 _ => throw new ArgumentException(
-                    $"Unknown analyzer profile '{profile}'. Supported profiles: 'architectural', 'all'.",
+                    $"Unknown analyzer profile '{profile}'. Supported profiles: 'architectural', 'project', 'all'.",
                     nameof(profile))
             };
         }

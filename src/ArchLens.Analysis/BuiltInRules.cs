@@ -391,6 +391,13 @@ public sealed class NoCyclesRule(
                 continue;
             }
 
+            if (excludeParentChild && Scope == NodeKind.Type &&
+                CycleDetector.IsNestedTypeCycle(graph, cycle.Nodes))
+            {
+                RecordSuppressed("nested_type", cycle);
+                continue;
+            }
+
             if (!string.IsNullOrWhiteSpace(targetPattern) &&
                 !cycle.Nodes.Any(n => GlobMatcher.IsMatch(n, targetPattern)))
             {

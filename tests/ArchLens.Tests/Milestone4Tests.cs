@@ -302,7 +302,7 @@ public class Milestone4Tests
     [Fact]
     public void ArchitecturePresets_EnforcesAllFourPresets_RootlessNamespaces_NestedSlices_AndAliasDedup()
     {
-        Assert.Equal(4, ArchitecturePresets.All.Count);
+        Assert.Equal(6, ArchitecturePresets.All.Count);
         Assert.True(ArchitecturePresets.TryResolvePresetId("clean", out var cleanId));
         Assert.Equal("clean-architecture", cleanId);
         Assert.True(ArchitecturePresets.TryResolvePresetId("vsa", out var vsaId));

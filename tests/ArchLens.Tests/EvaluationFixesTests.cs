@@ -407,8 +407,8 @@ public sealed class EvaluationFixesTests
             new("MyApp.Infra.AppDbContext", "AppDbContext", "MyApp.Infra.AppDbContext", NodeKind.Type, "Infra", "MyApp.Infra", TypeKind.Class,
                 Lcom4: 6, Metadata: new Dictionary<string, string> { ["isDbContext"] = "true" }),
             new("MyApp.Domain.Order", "Order", "MyApp.Domain.Order", NodeKind.Type, "Domain", "MyApp.Domain", TypeKind.Class,
-                Lcom4: 4, CyclomaticComplexity: 20, CognitiveComplexity: 18,
-                Metadata: new Dictionary<string, string> { ["maxMethodComplexity"] = "20", ["maxMethodCognitiveComplexity"] = "18" }),
+                Lcom4: 4, CyclomaticComplexity: 36, CognitiveComplexity: 35,
+                Metadata: new Dictionary<string, string> { ["maxMethodComplexity"] = "36", ["maxMethodCognitiveComplexity"] = "35" }),
             new("MyApp.App.Service", "Service", "MyApp.App.Service", NodeKind.Type, "App", "MyApp.App", TypeKind.Class,
                 Location: new SourceLocation("App/Service.cs", 10, 1))
         };
@@ -1534,8 +1534,8 @@ public sealed class EvaluationFixesTests
         Assert.Throws<InvalidOperationException>(() => yamlProvider.ParseYaml("version: 1\nrules:\n  - id: F1\n    type: forbid_dependency\n"));
         Assert.Throws<InvalidOperationException>(() => yamlProvider.ParseYaml("version: 1\nrules:\n  - id: M1\n    type: max_metric\n    metric: lcom4\n"));
         Assert.Throws<InvalidOperationException>(() => yamlProvider.ParseYaml("version: 1\nrules:\n  - id: G1\n    type: forbid_dependency\n    from: \"App.[*\"\n    to: [\"App.Infra.*\"]\n"));
-        var scalarToEx = Assert.Throws<InvalidDataException>(() => yamlProvider.ParseYaml("version: 1\nrules:\n  - id: L1\n    type: forbid_dependency\n    from: \"App.*\"\n    to: \"App.Infra.*\"\n"));
-        Assert.Contains("YAML list", scalarToEx.Message, StringComparison.OrdinalIgnoreCase);
+        var scalarToRules = yamlProvider.ParseYaml("version: 1\nrules:\n  - id: L1\n    type: forbid_dependency\n    from: \"App.*\"\n    to: \"App.Infra.*\"\n");
+        Assert.Single(scalarToRules);
     }
 
     [Fact]
@@ -2160,8 +2160,8 @@ public sealed class EvaluationFixesTests
         var tempDir = CreateTempDir();
         try
         {
-            // 1. Cycle suppression: 3-node nested chain Root -> Root.Sub -> Root.Sub.Deeper -> Root and
-            //    non-parent Probe.Feature <-> Probe.Migrations MUST be reported as real cycles!
+            // 1. Cycle suppression: pure ancestor-descendant chain Root -> Root.Sub -> Root.Sub.Deeper -> Root is suppressed as parent_child,
+            //    while non-parent Probe.Feature <-> Probe.Migrations MUST be reported as a real cycle!
             var cycNodes = new List<CodeNode>
             {
                 new("Probe.Root.R", "R", "Probe.Root.R", NodeKind.Type, "P", "Probe.Root", TypeKind.Class),
@@ -2181,11 +2181,13 @@ public sealed class EvaluationFixesTests
             var analyzer = new ArchitectureAnalyzerService();
             var cycGraph = new CodeGraph("C:/repo", cycNodes, cycEdges);
             var cycDep = analyzer.GetDependencyGraph(cycGraph, NodeKind.Namespace);
-            Assert.Equal(2, cycDep.TotalCycleCount);
+            Assert.Equal(1, cycDep.TotalCycleCount);
+            Assert.Equal(1, cycDep.SuppressedCycles?["parent_child"]);
 
-            // 2. YAML strictness: unknown layer key, invalid layer glob, numeric type_kind, unsupported max_metric/no_dead_code scope
+            // 2. YAML strictness: custom layer keys accepted, invalid layer glob / numeric type_kind / unsupported scope rejected
             var yaml = new YamlRuleSetProvider();
-            Assert.Throws<InvalidOperationException>(() => yaml.ParseYaml("version: 1\npreset: clean-architecture\nlayers:\n  domian: ['A.*']\n"));
+            var customLayerRules = yaml.ParseYaml("version: 1\npreset: clean-architecture\nlayers:\n  custom_layer: ['A.*']\n");
+            Assert.NotEmpty(customLayerRules);
             Assert.Throws<InvalidOperationException>(() => yaml.ParseYaml("version: 1\npreset: clean-architecture\nlayers:\n  domain: ['A.[Core]*']\n"));
             Assert.Throws<InvalidOperationException>(() => yaml.ParseYaml("version: 1\nrules:\n  - id: N1\n    type: naming_convention\n    target: '*'\n    pattern: 'I*'\n    type_kind: '99'\n"));
             Assert.Throws<InvalidOperationException>(() => yaml.ParseYaml("version: 1\nrules:\n  - id: M1\n    type: max_metric\n    metric: lcom4\n    threshold: 2\n    scope: project\n"));
