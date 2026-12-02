@@ -17,7 +17,9 @@ public sealed record NodeMetrics(
     int CognitiveComplexity = 0,
     int MaxMethodCognitiveComplexity = 0,
     int Lcom4 = 0,
-    IReadOnlyDictionary<string, double>? CustomMetrics = null);
+    IReadOnlyDictionary<string, double>? CustomMetrics = null,
+    string? PeakComplexityMethodName = null,
+    string? PeakCognitiveMethodName = null);
 
 public sealed record RuleViolation(
     string RuleId,
@@ -61,7 +63,8 @@ public sealed record ImpactAnalysisResult(
     int? ReturnedCount = null,
     int? ExcludedRegistrationCount = null,
     int? ExcludedTestCount = null,
-    string? Note = null);
+    string? Note = null,
+    IReadOnlyList<ImpactNode>? TopDirectDependents = null);
 
 public sealed record SnapshotDiffResult(
     string BaselineSnapshotId,
@@ -79,7 +82,11 @@ public sealed record SnapshotDiffResult(
     int? BaselineViolationCount = null,
     int? CurrentViolationCount = null,
     bool ConfigurationError = false,
-    bool? BaselineRulesDiffer = null);
+    bool? BaselineRulesDiffer = null,
+    int? TotalComplexityDelta = null,
+    int? TotalCognitiveDelta = null,
+    int? DeadCodeCountDelta = null,
+    string? BaselineSource = null);
 
 public sealed record DiRegistration(
     string ServiceTypeId,
@@ -109,7 +116,10 @@ public sealed record SingleImplementationInterfaceInfo(
     string ImplementationTypeId,
     bool IsDiRegistered,
     int ConsumerCount,
-    SourceLocation? Location = null);
+    SourceLocation? Location = null,
+    bool IsCrossProject = false,
+    string? InterfaceProjectName = null,
+    string? ImplementationProjectName = null);
 
 public sealed record DiAnalysisReport(
     int RegistrationCount,
@@ -145,7 +155,10 @@ public sealed record DeadCodeReport(
     string? Note = null,
     string? Profile = null,
     int? AcknowledgedCount = null,
-    IReadOnlyList<DeadCodeAcknowledgement>? Acknowledged = null);
+    IReadOnlyList<DeadCodeAcknowledgement>? Acknowledged = null,
+    int? TestOnlyCount = null,
+    IReadOnlyList<DeadCodeCandidate>? TestOnlyCandidates = null,
+    bool? TestReferencesScanned = null);
 
 public sealed record AnalyzerDiagnostic(
     string Id,
@@ -155,6 +168,15 @@ public sealed record AnalyzerDiagnostic(
     string Message,
     SourceLocation? Location = null,
     string? ProjectName = null);
+
+public sealed record AnalyzerRuleSummary(
+    string Id,
+    string Title,
+    string Category,
+    RuleSeverity Severity,
+    int Count,
+    int ProjectCount,
+    IReadOnlyList<SourceLocation> SampleLocations);
 
 public sealed record AnalyzerDiagnosticsReport(
     int TotalDiagnostics,
@@ -166,4 +188,28 @@ public sealed record AnalyzerDiagnosticsReport(
     IReadOnlyList<AnalyzerDiagnostic> Diagnostics,
     int? HiddenBySeverityCount = null,
     int? AnalyzersLoaded = null,
-    string? Note = null);
+    string? Note = null,
+    IReadOnlyList<AnalyzerRuleSummary>? RuleSummary = null,
+    IReadOnlyDictionary<string, int>? ByCategory = null,
+    IReadOnlyDictionary<string, int>? ByProject = null,
+    string? Profile = null);
+
+public sealed record SuggestedConfigResult(
+    string RootNamespace,
+    string RecommendedPreset,
+    IReadOnlyDictionary<string, IReadOnlyList<string>> Layers,
+    IReadOnlyList<string> ExcludePatterns,
+    int SuggestedCognitiveThreshold,
+    int SuggestedLcom4Threshold,
+    int SuggestedConstructorParamsThreshold,
+    string Yaml,
+    string Rationale,
+    IReadOnlyList<string>? Notes = null);
+
+public sealed record MethodSummaryInfo(
+    string NodeId,
+    string Name,
+    int CyclomaticComplexity,
+    int CognitiveComplexity,
+    int LineCount,
+    SourceLocation? Location = null);

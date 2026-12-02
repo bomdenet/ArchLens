@@ -8,7 +8,9 @@ public sealed record ExtractionOptions(
     bool IncludeAnalyzerDiagnostics = false,
     IReadOnlyList<string>? AnalyzerCategories = null,
     string? Backend = null,
-    bool ElevateAnalyzerSeverity = false);
+    bool ElevateAnalyzerSeverity = false,
+    bool ScanTestReferences = false,
+    string? AnalyzerProfile = null);
 
 /// <summary>
 /// Extension point for extracting a canonical CodeGraph from a target (.slnx, .sln, .csproj, or compiled assemblies).
@@ -111,4 +113,20 @@ public interface IPersistentGraphCache
         IReadOnlyList<string> watchedRoots,
         IReadOnlyList<string> extraFiles) =>
         Set(cacheKey, contentFingerprint, snapshot);
+
+    bool TryGetBaseline(
+        string baselineKey,
+        out ArchitectureSnapshot? snapshot,
+        out string? savedAtUtc,
+        out string? gitHead)
+    {
+        snapshot = null;
+        savedAtUtc = null;
+        gitHead = null;
+        return false;
+    }
+
+    void SetBaseline(string baselineKey, ArchitectureSnapshot snapshot, string? gitHead = null) { }
+
+    void DeleteBaseline(string baselineKey) { }
 }
