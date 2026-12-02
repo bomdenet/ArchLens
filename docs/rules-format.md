@@ -4,9 +4,27 @@ Place `.archlens.yaml` (or `.archlens.yml`) at the repository root alongside `.s
 
 ---
 
-## Architecture Presets & Custom Layer Mapping
+## Smart `init`, `suggest-config`, and Built-In Presets
 
-Enable one or more built-in presets (`clean-architecture`, `vertical-slice`, `modular-monolith`, `ddd`) and optionally customize layer namespaces via `layers:` when your repository does not follow the default `*.Domain.*` / `*.Application.*` / `*.Infrastructure.*` / `*.Presentation.*` naming conventions:
+Run `archlens init .` in any C# repository to inspect the solution topology and generate a tailored `.archlens.yaml` automatically (inferred `root_namespace`, `preset`, concrete `layers:`, vendored `exclude:`, and calibrated P95 cognitive complexity thresholds):
+
+```bash
+archlens init .                                        # smart topology-inferred .archlens.yaml
+archlens init . --stdout                               # preview inferred config without writing
+archlens suggest-config . [--json]                     # print inferred config / rationale directly
+archlens init . --template-only --preset library       # static template without inspecting the repo
+```
+
+Built-in presets (calibrated thresholds: cognitive complexity `<= 30`, `LCOM4 <= 3`, constructor params `<= 8`):
+
+| Preset | Aliases | Intended For |
+| :--- | :--- | :--- |
+| `clean-architecture` | `clean`, `onion` | Layered Domain / Application / Infrastructure / Presentation apps |
+| `vertical-slice` | `vsa`, `slices` | Feature-sliced (`*.Features/Pages/Endpoints.<Slice>.*`) apps |
+| `modular-monolith` | `modular`, `modules` | Module-isolated (`*.Modules.<Module>.*`) monoliths |
+| `ddd` | `domain-driven-design` | Domain-centric architectures with aggregate & repository conventions |
+| `library` | `lib`, `sdk`, `nuget` | Reusable NuGet packages, SDKs, and class libraries (no vacuous app-layer rules) |
+| `minimal` | `min`, `basic` | Small or flat apps needing cycle, complexity, god-class, and captive-DI guards |
 
 ```yaml
 version: 1
@@ -32,10 +50,10 @@ rules:
     severity: warning
     type: max_metric
     metric: lcom4
-    threshold: 2
+    threshold: 3
 ```
 
-Generate a starter template with `archlens init --preset clean-architecture --root-namespace MyApp`.
+> **Forgiving Scalar-or-List YAML:** List-valued fields (`to`, `from`, `allow`, `exclude`, `exclude_from`, `exclude_to`, `from_projects`, `to_projects`, `presets`, and `layers:` entries) accept either a single string scalar (`to: "MyApp.Data.*"`) or a YAML list (`to: ["MyApp.Data.*", "MyApp.Web.*"]`).
 
 ---
 
@@ -105,7 +123,7 @@ Supported `metric` values:
 - `instability` — Robert C. Martin instability index ($0.0 \dots 1.0$)
 - `line_count` (or `loc`) — source line count
 - `constructor_params` — maximum constructor parameter count (excludes pure data/DTO records and classes without methods by default; pass `include_ef_and_generated: true` to include all types)
-- *Any custom metric* (`MetricName`) registered via an `ICustomMetricCalculator` plugin in `.archlens/plugins/*.dll`
+- *Any custom metric* (`MetricName`) registered via an `ICustomMetricCalculator` plugin in `.archlens/plugins/*.dll` (see [docs/plugins.md](plugins.md))
 
 > **Note on the IL backend:** `--backend il` is intended for fast `overview` and dependency maps; use `--backend roslyn` for CI gates on `max_metric` (especially `cognitive_complexity`).
 
@@ -115,7 +133,7 @@ Supported `metric` values:
   severity: warning
   type: max_metric
   metric: constructor_params
-  threshold: 6
+  threshold: 8
   target: "MyApp.*"
   include_ef_and_generated: false
   acknowledge:
@@ -171,7 +189,7 @@ Forbids DI captive dependencies (`Singleton -> Scoped`, including transitive cha
 ```
 
 ### 8. `no_dead_code`
-Flags unreachable (potentially dead) types or methods relative to built-in and plugin entry-point detectors (`IEntryPointDetector`). Symbols listed under top-level `acknowledge:` or rule-level `acknowledge:` are excluded from violations and reported separately.
+Flags unreachable (potentially dead) types or methods relative to built-in and plugin entry-point detectors (`IEntryPointDetector`). When running without `--include-tests`, ArchLens automatically scans test projects for references so production symbols used solely by unit tests are classified as **test-only** rather than false dead-code violations. Symbols listed under top-level `acknowledge:` or rule-level `acknowledge:` are excluded from violations and reported separately.
 
 ```yaml
 - id: ARCH-007
@@ -219,6 +237,6 @@ Isolates vertical feature slices or business modules (e.g., `*.Modules.<Module>.
 | --- | --- |
 | `0` | Success / clean check (no failing rule violations) |
 | `1` | Analysis findings triggered a gate (`check` errors, `--fail-on-warning`, `diff --fail-on-new-errors`, `diff --fail-on-new-warnings`, `di --fail-on-captive`, `analyzers` errors, or missing symbol in `inspect`/`impact`) |
-| `2` | Usage, configuration, or input error (unknown or repeated scalar option, invalid option value, invalid YAML/glob, vacuous `root_namespace`, missing/empty explicit rules file, missing baseline file, existing `.archlens.yaml` on `init` without `--force`, ambiguous symbol, 0 analyzable projects, or degraded/partially-loaded Roslyn/IL workspace or baseline in `check`/`diff`/`baseline`/`di`/`analyzers`/`report` without `--include-degraded`) |
+| `2` | Usage, configuration, or input error (unknown or repeated scalar option, invalid option value, invalid YAML/glob, vacuous `root_namespace`, missing/empty explicit rules file, missing baseline file/SQLite baseline, invalid `--git-ref`, existing `.archlens.yaml` on `init` without `--force`, ambiguous symbol, 0 analyzable projects, or degraded/partially-loaded Roslyn/IL workspace or baseline in `check`/`diff`/`baseline`/`di`/`analyzers`/`report` without `--include-degraded` — aborted before printing clean headlines) |
 
-`diff` evaluates both graphs with the active rules. Cycle deltas follow the configured `no_cycles` scopes and filters. With no cycle rule configured, actionable namespace cycles are used as the default and added cycles trigger `--fail-on-new-errors`. Configured cycle rules retain their declared severity. JSON includes `baselineRulesDiffer` when the saved YAML, preset selection, and root namespace can be compared.
+`diff` supports `--git-ref <ref>` (ephemeral detached worktree), `--baseline` / `--baseline-file`, auto-discovered `.archlens-baseline.json`, and local SQLite baseline fallback (saved automatically by `archlens baseline`). It evaluates both graphs with the active rules and reports `baselineSource`, `totalComplexityDelta`, `totalCognitiveDelta`, and `deadCodeCountDelta`. Cycle deltas follow the configured `no_cycles` scopes and filters (defaulting to actionable namespace cycles when no cycle rule is configured). JSON includes `baselineRulesDiffer` when the saved YAML, preset selection, and root namespace can be compared.
