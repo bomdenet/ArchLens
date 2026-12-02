@@ -41,11 +41,9 @@ for (var i = 0; i < args.Length; i++)
 var builder = Host.CreateApplicationBuilder(hostArgs.ToArray());
 
 // CRITICAL for MCP over stdio: all logs must go to stderr so stdout carries only JSON-RPC frames.
+// Suppresses noisy multi-frame stack traces for expected client McpProtocolException errors.
 builder.Logging.ClearProviders();
-builder.Logging.AddConsole(options =>
-{
-    options.LogToStandardErrorThreshold = LogLevel.Trace;
-});
+builder.Logging.AddProvider(new CleanStderrLoggerProvider(LogLevel.Warning));
 builder.Logging.SetMinimumLevel(LogLevel.Warning);
 
 builder.Services.AddSingleton(new PluginHostOptions(allowPlugins, explicitPluginsDir));
@@ -95,22 +93,7 @@ builder.Services
         filters.AddListToolsFilter(next => async (context, cancellationToken) =>
         {
             var result = await next(context, cancellationToken);
-            if (result.Tools is { Count: > 0 })
-            {
-                foreach (var tool in result.Tools)
-                {
-                    if (tool.InputSchema.ValueKind == System.Text.Json.JsonValueKind.Object &&
-                        !tool.InputSchema.TryGetProperty("additionalProperties", out _))
-                    {
-                        var node = System.Text.Json.Nodes.JsonNode.Parse(tool.InputSchema.GetRawText())?.AsObject();
-                        if (node is not null)
-                        {
-                            node["additionalProperties"] = false;
-                            tool.InputSchema = System.Text.Json.JsonDocument.Parse(node.ToJsonString()).RootElement.Clone();
-                        }
-                    }
-                }
-            }
+            McpSchemaEnhancer.ApplyListToolsFilter(result, feedbackOptions.Mode);
             return result;
         });
         filters.AddCallToolFilter(next => async (context, cancellationToken) =>

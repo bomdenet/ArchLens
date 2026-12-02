@@ -15,7 +15,7 @@ public static class ArchLensPrompts
     [Description("Run a comprehensive, structured architectural audit of a C#/.NET codebase using ArchLens tools and produce a prioritized remediation plan.")]
     public static string AuditArchitecture(
         [Description("Path to .slnx, .sln, .csproj, .dll, or repository/binary directory.")] string path,
-        [Description("Optional architectural preset or style to audit against (built-in presets: 'clean-architecture', 'modular-monolith', 'vertical-slice', 'ddd').")] string? style = null)
+        [Description("Optional architectural preset or style to audit against (built-in presets: 'clean-architecture', 'vertical-slice', 'modular-monolith', 'ddd', 'library', 'minimal').")] string? style = null)
     {
         RequireNonEmpty(path, nameof(path));
         var safePath = EscapeArg(path);
@@ -29,25 +29,25 @@ public static class ArchLensPrompts
         var displayStyle = string.IsNullOrWhiteSpace(style) ? string.Empty : SanitizeInlineCode(style);
 
         var styleNote = string.IsNullOrWhiteSpace(style)
-            ? "Auto-discover `.archlens.yaml` if present; otherwise evaluate structural health and cycles."
+            ? "Auto-discover `.archlens.yaml` if present; otherwise call `suggest_config` to infer the best-fitting preset, layers, and calibrated thresholds."
             : hasBuiltInPreset
                 ? (isBinary
                     ? $"Note: `{displayPath}` is a compiled binary (`.dll`/`.exe`), so Step 2 evaluates structural dependency cycles only; the built-in `{resolvedPreset}` preset includes source-only DI/cognitive rules that require passing a `.slnx`/`.csproj` source path."
                     : $"Evaluate against the built-in `{resolvedPreset}` preset (standalone; pass `rulesPath` alongside `preset` if you also want to combine custom rules from an existing `.archlens.yaml`).")
-                : $"Evaluate against the `{displayStyle}` architectural style conceptually (auto-discovering `.archlens.yaml` if present; note `{displayStyle}` is not a built-in `preset` ID — built-in presets are `clean-architecture`, `vertical-slice`, `modular-monolith`, `ddd`).";
+                : $"Evaluate against the `{displayStyle}` architectural style conceptually (auto-discovering `.archlens.yaml` if present; note `{displayStyle}` is not a built-in `preset` ID — built-in presets are `clean-architecture`, `vertical-slice`, `modular-monolith`, `ddd`, `library`, `minimal`).";
         var presetArg = resolvedPreset is null ? "" : $", preset: \"{EscapeArg(resolvedPreset)}\"";
 
         var step2 = isBinary
             ? (hasBuiltInPreset
-                ? $"2. **Rule Compliance**: Call `check_rules(path: \"{safePath}\")` to identify structural dependency cycles (note: compiled `.dll`/`.exe` targets use the IL backend, which cannot evaluate DI or cognitive complexity rules inside the `{resolvedPreset}` preset; pass a `.slnx`/`.csproj` source target for full `{resolvedPreset}` preset evaluation, and omit `includeAnalyzers` and `di_analysis`)."
-                : $"2. **Rule Compliance**: Call `check_rules(path: \"{safePath}\")` to identify architecture rule violations and dependency cycles (note: compiled `.dll`/`.exe` targets use the IL backend, so omit `includeAnalyzers` and `di_analysis`).")
-            : $"2. **Rule Compliance**: Call `check_rules(path: \"{safePath}\"{presetArg}, includeAnalyzers: true)` to identify all architecture rule violations and Roslyn analyzer diagnostics (`Design`, `Maintainability`, `Performance`).";
+                ? $"2. **Rule Compliance**: Call `check_rules(path: \"{safePath}\")` to identify structural dependency cycles (note: compiled `.dll`/`.exe` targets use the IL backend, which cannot evaluate DI or cognitive complexity rules inside the `{resolvedPreset}` preset; pass a `.slnx`/`.csproj` source target for full `{resolvedPreset}` preset evaluation, and omit `analyzers` and `di_analysis`)."
+                : $"2. **Rule Compliance**: Call `check_rules(path: \"{safePath}\")` to identify architecture rule violations and dependency cycles (note: compiled `.dll`/`.exe` targets use the IL backend, so omit `analyzers` and `di_analysis`).")
+            : $"2. **Topology & Rule Compliance**: If no `.archlens.yaml` exists, call `suggest_config(path: \"{safePath}\")` to inspect inferred layers and preset fit. Call `check_rules(path: \"{safePath}\"{presetArg})` for architectural rules and `analyzers(path: \"{safePath}\", profile: \"architectural\")` for curated Roslyn architectural/correctness diagnostics.";
         var step3 = isBinary
             ? $"3. **Complexity & Coupling Hotspots**: Call `hotspots(path: \"{safePath}\", sortBy: \"complexity\")` and `hotspots(path: \"{safePath}\", sortBy: \"coupling\")` to locate complex types and high-coupling hubs (note: IL backend does not compute cognitive complexity)."
             : $"3. **Complexity & Cohesion Hotspots**: Call `hotspots(path: \"{safePath}\", sortBy: \"cognitive\")` and `hotspots(path: \"{safePath}\", sortBy: \"lcom4\")` to locate types with high-complexity methods (`maxMethodCognitive`) and low-cohesion God classes (`LCOM4 >= 2`).";
         var step4 = isBinary
             ? "4. **Dead Code Audit**: Call `dead_code(path: \"" + safePath + "\", scope: \"type\")` to flag unreferenced types and unreachable dead islands."
-            : $"4. **DI Container Safety**: Call `di_analysis(path: \"{safePath}\")` to detect captive dependencies (`Singleton -> Scoped`, direct or via `Transient`) and unnecessary single-implementation interfaces.\n5. **Dead Code Audit**: Call `dead_code(path: \"{safePath}\", scope: \"type\")` to flag unreferenced types and unreachable dead islands.";
+            : $"4. **DI Container Safety**: Call `di_analysis(path: \"{safePath}\")` to detect captive dependencies (`Singleton -> Scoped`, direct or via `Transient`) and unnecessary single-implementation interfaces (`sameProjectOnly: true` to exclude cross-project DIP ports).\n5. **Dead Code Audit**: Call `dead_code(path: \"{safePath}\", scope: \"type\")` to flag unreferenced types and unreachable dead islands (test-only references are separated into `testOnlyCount` / `testOnlyCandidates` automatically).";
         var finalStepNum = isBinary ? "5" : "6";
 
         return $"""
@@ -145,8 +145,10 @@ public static class ArchLensPrompts
         return $"""
             Conduct a safe dead-code triage in `{displayPath}`:
             1. Call `dead_code(path: "{safePath}", scope: "type"{filterArg})` and `dead_code(path: "{safePath}", scope: "method"{filterArg})`.
+               - `dead_code` automatically scans test project references and splits test-only symbols out of `candidates` into `testOnlyCount` / `testOnlyCandidates`. Pass `includeTestOnly: true` if you also want to audit symbols referenced only by tests.
             2. Group candidates into:
                - **Safe to delete** (private/internal symbols with 0 references and no reflection/DI/serialization usage)
+               - **Test-only symbols** (check `testOnlyCount` / `testOnlyCandidates`, or re-run with `includeTestOnly: true` to review production code kept alive only by tests)
                - **Verify reflection/framework usage** (public APIs, DTOs serialized via JSON/ORM, dynamically activated types)
                - **Unreachable islands** (mutually referencing dead clusters that should be removed together).
             3. For each candidate proposed for removal, double-check with `impact` (passing `includeMethods: true` for method candidates) that `totalTransitiveDependentsCount == 0` (or all dependents are inside the same dead island).

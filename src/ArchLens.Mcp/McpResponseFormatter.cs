@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 using ArchLens.Analysis;
 using ArchLens.Model;
 using ModelContextProtocol.Protocol;
@@ -10,8 +11,10 @@ namespace ArchLens.Mcp;
 /// Formats ArchLens analysis reports into compact, token-efficient JSON payloads and structured MCP error results.
 /// Keeps field projection, pagination, deduplication, and error classification cleanly separated from MCP tool wiring.
 /// </summary>
-internal static class McpResponseFormatter
+internal static partial class McpResponseFormatter
 {
+    [GeneratedRegex(@"(?<=[\(,< \[])System\.(?:Collections\.(?:Generic|Immutable|Concurrent)\.|Threading\.(?:Tasks\.)?)?", RegexOptions.CultureInvariant)]
+    private static partial Regex VerboseSystemPrefixRegex();
     public static readonly JsonSerializerOptions JsonOptions = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
@@ -341,6 +344,27 @@ internal static class McpResponseFormatter
         };
     }
 
+    public static object FormatSuggestedConfig(
+        SuggestedConfigResult suggested,
+        GraphLoadStatus? loadStatus = null) =>
+        new
+        {
+            rootNamespace = suggested.RootNamespace,
+            recommendedPreset = suggested.RecommendedPreset,
+            layers = suggested.Layers,
+            excludePatterns = suggested.ExcludePatterns,
+            thresholds = new
+            {
+                cognitiveComplexity = suggested.SuggestedCognitiveThreshold,
+                lcom4 = suggested.SuggestedLcom4Threshold,
+                constructorParams = suggested.SuggestedConstructorParamsThreshold
+            },
+            yaml = suggested.Yaml,
+            rationale = suggested.Rationale,
+            notes = suggested.Notes is { Count: > 0 } ? suggested.Notes : null,
+            loadStatus = FormatCompactLoadStatus(loadStatus)
+        };
+
     public static object FormatHotspots(
         CodeGraph graph,
         HotspotsReport report,
@@ -356,10 +380,29 @@ internal static class McpResponseFormatter
         var parsedFields = ParseFields(fields);
         var includeAll = parsedFields is { Count: > 0 } && parsedFields.Contains("all");
 
+        HashSet<string>? duplicateTypeNames = null;
+        if (!summaryOnly && report.Scope == NodeKind.Type)
+        {
+            var projByFullName = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var t in graph.GetNodes(NodeKind.Type))
+            {
+                if (string.IsNullOrWhiteSpace(t.ProjectName)) continue;
+                if (!projByFullName.TryGetValue(t.FullName, out var firstProj))
+                {
+                    projByFullName[t.FullName] = t.ProjectName;
+                }
+                else if (!string.Equals(firstProj, t.ProjectName, StringComparison.Ordinal))
+                {
+                    duplicateTypeNames ??= new HashSet<string>(StringComparer.Ordinal);
+                    duplicateTypeNames.Add(t.FullName);
+                }
+            }
+        }
+
         var isApproximate = graph.LoadStatus?.Approximate == true;
         var itemsPayload = summaryOnly
             ? null
-            : paged.Select(m => ProjectHotspotItem(m, report.SortBy, parsedFields, includeAll, isApproximate)).ToList();
+            : paged.Select(m => ProjectHotspotItem(graph, m, report.SortBy, parsedFields, includeAll, isApproximate, duplicateTypeNames)).ToList();
 
         return new
         {
@@ -551,6 +594,9 @@ internal static class McpResponseFormatter
                     implementationTypeId = s.ImplementationTypeId,
                     isDiRegistered = s.IsDiRegistered,
                     consumerCount = s.ConsumerCount,
+                    isCrossProject = s.IsCrossProject,
+                    interfaceProject = s.IsCrossProject ? s.InterfaceProjectName : null,
+                    implementationProject = s.IsCrossProject ? s.ImplementationProjectName : null,
                     location = s.Location?.ToShortString()
                 })
                 .ToList();
@@ -608,23 +654,39 @@ internal static class McpResponseFormatter
         GraphLoadStatus? loadStatus,
         int offset,
         int limit,
-        bool summaryOnly)
+        bool summaryOnly,
+        bool includeTestOnly = false)
     {
         var safeOffset = Math.Max(0, offset);
         var paged = summaryOnly ? [] : report.Candidates.Skip(safeOffset).Take(limit).ToList();
         var truncated = !summaryOnly && (safeOffset + paged.Count < report.UnreferencedCount);
 
+        static object ProjectCandidate(DeadCodeCandidate c) => new
+        {
+            name = c.FullName,
+            nodeId = string.Equals(c.NodeId, c.FullName, StringComparison.Ordinal) ? null : c.NodeId,
+            project = c.ProjectName,
+            accessibility = c.Accessibility,
+            reason = CompactDeadCodeReason(c.Reason),
+            location = c.Location?.ToShortString()
+        };
+
         var candidates = summaryOnly
             ? null
-            : paged.Select(c => new
-            {
-                name = c.FullName,
-                nodeId = string.Equals(c.NodeId, c.FullName, StringComparison.Ordinal) ? null : c.NodeId,
-                project = c.ProjectName,
-                accessibility = c.Accessibility,
-                reason = CompactDeadCodeReason(c.Reason),
-                location = c.Location?.ToShortString()
-            }).ToList();
+            : paged.Select(ProjectCandidate).ToList();
+
+        var testOnlyLimit = Math.Min(limit, 25);
+        var testOnlyCandidates = !summaryOnly && !includeTestOnly && safeOffset == 0 && report.TestOnlyCandidates is { Count: > 0 }
+            ? report.TestOnlyCandidates.Take(testOnlyLimit).Select(ProjectCandidate).ToList()
+            : null;
+
+        var note = report.Note;
+        if (!includeTestOnly && report.TestOnlyCount is > 0 &&
+            (string.IsNullOrWhiteSpace(note) || !note.Contains("includeTestOnly", StringComparison.OrdinalIgnoreCase)))
+        {
+            const string hint = "Pass includeTestOnly: true to include test-only symbols in candidates.";
+            note = string.IsNullOrWhiteSpace(note) ? hint : $"{note} {hint}";
+        }
 
         return new
         {
@@ -633,6 +695,8 @@ internal static class McpResponseFormatter
             totalEvaluated = report.TotalEvaluated,
             entryPointCount = report.EntryPointCount,
             unreferencedCount = report.UnreferencedCount,
+            testOnlyCount = report.TestOnlyCount,
+            testReferencesScanned = report.TestReferencesScanned,
             acknowledgedCount = report.AcknowledgedCount,
             returnedCount = summaryOnly ? (int?)null : paged.Count,
             offset = safeOffset > 0 ? (int?)safeOffset : null,
@@ -641,10 +705,11 @@ internal static class McpResponseFormatter
             activeDetectors = report.ActiveDetectors,
             referencesFromTestsExcluded = report.ReferencesFromTestsExcluded,
             excludedTestProjectCount = report.ExcludedTestProjectCount,
-            note = report.Note,
+            note,
             loadStatus = FormatCompactLoadStatus(loadStatus),
             acknowledged = report.Acknowledged,
-            candidates
+            candidates,
+            testOnlyCandidates
         };
     }
 
@@ -812,6 +877,9 @@ internal static class McpResponseFormatter
                 edgeCountDelta = diff.EdgeCountDelta,
                 cycleCountDelta = diff.CycleCountDelta,
                 violationCountDelta = diff.ViolationCountDelta,
+                totalComplexityDelta = diff.TotalComplexityDelta,
+                totalCognitiveDelta = diff.TotalCognitiveDelta,
+                deadCodeCountDelta = diff.DeadCodeCountDelta,
                 baselineViolationCount = diff.BaselineViolationCount,
                 currentViolationCount = diff.CurrentViolationCount,
                 totalAddedCycles = diff.AddedCycles.Count,
@@ -840,13 +908,29 @@ internal static class McpResponseFormatter
     {
         var safeOffset = Math.Max(0, offset);
         var paged = summaryOnly ? [] : report.Diagnostics.Skip(safeOffset).Take(maxItems).ToList();
-        var truncated = !summaryOnly && (safeOffset + paged.Count < report.TotalDiagnostics);
+        var hasNextPage = !summaryOnly && (safeOffset + paged.Count < report.Diagnostics.Count);
+        var truncated = !summaryOnly && (hasNextPage || report.Truncated || safeOffset + paged.Count < report.TotalDiagnostics);
 
         var ruleTitles = paged.Count > 0
             ? paged
                 .GroupBy(d => d.Id, StringComparer.Ordinal)
                 .ToDictionary(g => g.Key, g => g.First().Title, StringComparer.Ordinal)
             : null;
+
+        var ruleSummary = (report.RuleSummary ?? [])
+            .Select(s => new
+            {
+                id = s.Id,
+                title = s.Title,
+                category = s.Category,
+                severity = s.Severity,
+                count = s.Count,
+                projectCount = s.ProjectCount,
+                sampleLocations = s.SampleLocations.Count > 0
+                    ? s.SampleLocations.Select(l => l.ToShortString()).ToList()
+                    : null
+            })
+            .ToList();
 
         var diagnostics = summaryOnly
             ? null
@@ -864,6 +948,7 @@ internal static class McpResponseFormatter
         {
             snapshotId,
             capturedAt,
+            profile = report.Profile,
             analyzersLoaded = report.AnalyzersLoaded,
             totalDiagnostics = report.TotalDiagnostics,
             errorCount = report.ErrorCount,
@@ -872,9 +957,12 @@ internal static class McpResponseFormatter
             hiddenBySeverityCount = report.HiddenBySeverityCount,
             returnedCount = summaryOnly ? (int?)null : paged.Count,
             offset = safeOffset > 0 ? (int?)safeOffset : null,
-            nextOffset = truncated ? (int?)(safeOffset + paged.Count) : null,
+            nextOffset = hasNextPage ? (int?)(safeOffset + paged.Count) : null,
             truncated,
             categories = report.Categories,
+            byCategory = report.ByCategory ?? new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase),
+            byProject = report.ByProject ?? new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase),
+            ruleSummary,
             note = report.Note,
             loadStatus = FormatCompactLoadStatus(loadStatus),
             ruleTitles,
@@ -888,7 +976,8 @@ internal static class McpResponseFormatter
         string? fields,
         int maxEdges,
         int offset,
-        int? incomingOffset = null)
+        int? incomingOffset = null,
+        CodeGraph? graph = null)
     {
         var node = report.Node;
         var m = report.Metrics;
@@ -905,6 +994,34 @@ internal static class McpResponseFormatter
 
         var isSynthetic = node.Metadata?.TryGetValue("isSynthetic", out var syn) == true &&
                           syn.Equals("true", StringComparison.OrdinalIgnoreCase);
+
+        object? typeMethods = null;
+        IReadOnlyList<IReadOnlyList<string>>? lcom4Clusters = null;
+        if (node.Kind == NodeKind.Type && graph is not null)
+        {
+            var summaries = MetricsEngine.GetTypeMethodSummaries(graph, node.Id, 10);
+            if (summaries.Count > 0)
+            {
+                var isApprox = loadStatus?.Approximate == true;
+                typeMethods = summaries.Select(ms => new
+                {
+                    name = ms.Name,
+                    cyclomaticComplexity = ms.CyclomaticComplexity,
+                    cognitiveComplexity = isApprox ? (int?)null : ms.CognitiveComplexity,
+                    lineCount = ms.LineCount,
+                    location = ms.Location?.ToShortString()
+                }).ToList();
+            }
+
+            if ((m?.Lcom4 ?? node.Lcom4) >= 2)
+            {
+                var clusters = MetricsEngine.ComputeLcom4Clusters(graph, node.Id);
+                if (clusters.Count > 0)
+                {
+                    lcom4Clusters = clusters;
+                }
+            }
+        }
 
         var parsedFields = ParseFields(fields);
         var full = new Dictionary<string, object?>(StringComparer.Ordinal)
@@ -935,6 +1052,8 @@ internal static class McpResponseFormatter
                 lcom4 = node.Kind == NodeKind.Method ? (int?)null : m.Lcom4,
                 customMetrics = m.CustomMetrics
             },
+            ["methods"] = typeMethods,
+            ["lcom4Clusters"] = lcom4Clusters,
             ["outgoingCount"] = report.OutgoingDependencies.Count,
             ["incomingCount"] = report.IncomingDependents.Count,
             ["offset"] = safeOutOffset > 0 ? safeOutOffset : null,
@@ -1057,6 +1176,9 @@ internal static class McpResponseFormatter
             affectedProjects = result.AffectedProjects,
             excludedRegistrationCount = result.ExcludedRegistrationCount,
             excludedTestCount = result.ExcludedTestCount,
+            topDirectDependents = summaryOnly && result.TopDirectDependents is { Count: > 0 }
+                ? result.TopDirectDependents.Select(n => ProjectImpactNode(n, parsedFields)).ToList()
+                : null,
             note,
             loadStatus = FormatCompactLoadStatus(loadStatus),
             impactedNodes = nodesPayload
@@ -1072,17 +1194,34 @@ internal static class McpResponseFormatter
     };
 
     private static Dictionary<string, object?> ProjectHotspotItem(
+        CodeGraph graph,
         NodeMetrics m,
         string sortBy,
         HashSet<string>? requestedFields,
         bool includeAll,
-        bool isApproximate = false)
+        bool isApproximate = false,
+        HashSet<string>? duplicateTypeNames = null)
     {
+        var displayName = m.Name;
+        if (m.Kind == NodeKind.Method)
+        {
+            displayName = CompactMethodDisplayName(m.Name);
+        }
+        else if (m.Kind == NodeKind.Type && duplicateTypeNames is not null && duplicateTypeNames.Contains(m.Name))
+        {
+            var projName = graph.FindNode(m.NodeId)?.ProjectName;
+            if (!string.IsNullOrWhiteSpace(projName))
+            {
+                displayName = $"{projName}::{m.Name}";
+            }
+        }
+
         var d = new Dictionary<string, object?>(StringComparer.Ordinal)
         {
-            ["name"] = m.Name
+            ["name"] = displayName
         };
-        if (m.NodeId.Contains("::", StringComparison.Ordinal))
+        if (m.NodeId.Contains("::", StringComparison.Ordinal) &&
+            !string.Equals(m.NodeId, displayName, StringComparison.Ordinal))
         {
             d["nodeId"] = m.NodeId;
         }
@@ -1109,28 +1248,55 @@ internal static class McpResponseFormatter
         return d;
     }
 
+    internal static string CompactMethodDisplayName(string fullName)
+    {
+        var openParen = fullName.IndexOf('(');
+        if (openParen < 0)
+        {
+            return fullName;
+        }
+
+        var header = fullName[..openParen];
+        var args = VerboseSystemPrefixRegex().Replace(fullName[openParen..], string.Empty);
+        return header + args;
+    }
+
     private static void AddDefaultSortMetrics(Dictionary<string, object?> d, NodeMetrics m, string sortBy, bool isApproximate = false)
     {
+        var isMethod = m.Kind == NodeKind.Method;
         switch (sortBy.ToLowerInvariant())
         {
             case "god_class" or "godclass":
                 d["godClassScore"] = ArchitectureAnalyzerService.ComputeGodClassScore(m);
                 d["cyclomaticComplexity"] = m.CyclomaticComplexity;
                 d["maxMethodComplexity"] = m.MaxMethodComplexity;
+                if (!string.IsNullOrWhiteSpace(m.PeakComplexityMethodName)) d["peakComplexityMethod"] = m.PeakComplexityMethodName;
                 d["efferentCoupling"] = m.EfferentCoupling;
                 break;
             case "cognitive" or "cognitive_complexity":
                 if (!isApproximate)
                 {
-                    d["maxMethodCognitive"] = m.MaxMethodCognitiveComplexity;
-                    d["cognitive"] = m.CognitiveComplexity;
+                    if (isMethod)
+                    {
+                        d["cognitive"] = m.CognitiveComplexity;
+                    }
+                    else
+                    {
+                        d["maxMethodCognitive"] = m.MaxMethodCognitiveComplexity;
+                        d["cognitive"] = m.CognitiveComplexity;
+                        if (!string.IsNullOrWhiteSpace(m.PeakCognitiveMethodName)) d["peakCognitiveMethod"] = m.PeakCognitiveMethodName;
+                    }
                 }
                 break;
             case "total_cognitive":
                 if (!isApproximate)
                 {
                     d["cognitive"] = m.CognitiveComplexity;
-                    d["maxMethodCognitive"] = m.MaxMethodCognitiveComplexity;
+                    if (!isMethod)
+                    {
+                        d["maxMethodCognitive"] = m.MaxMethodCognitiveComplexity;
+                        if (!string.IsNullOrWhiteSpace(m.PeakCognitiveMethodName)) d["peakCognitiveMethod"] = m.PeakCognitiveMethodName;
+                    }
                 }
                 break;
             case "lcom4" or "cohesion":
@@ -1157,7 +1323,15 @@ internal static class McpResponseFormatter
                 d["instability"] = m.Instability;
                 break;
             case "lines" or "loc" or "size":
-                d["maxMethodComplexity"] = m.MaxMethodComplexity;
+                if (isMethod)
+                {
+                    d["cyclomaticComplexity"] = m.CyclomaticComplexity;
+                }
+                else
+                {
+                    d["maxMethodComplexity"] = m.MaxMethodComplexity;
+                    if (!string.IsNullOrWhiteSpace(m.PeakComplexityMethodName)) d["peakComplexityMethod"] = m.PeakComplexityMethodName;
+                }
                 break;
             case "ctor" or "constructor_params":
                 d["constructorParameterCount"] = m.ConstructorParameterCount;
@@ -1165,21 +1339,38 @@ internal static class McpResponseFormatter
                 break;
             case "total_complexity" or "total_cyclomatic":
                 d["cyclomaticComplexity"] = m.CyclomaticComplexity;
-                d["maxMethodComplexity"] = m.MaxMethodComplexity;
+                if (!isMethod)
+                {
+                    d["maxMethodComplexity"] = m.MaxMethodComplexity;
+                    if (!string.IsNullOrWhiteSpace(m.PeakComplexityMethodName)) d["peakComplexityMethod"] = m.PeakComplexityMethodName;
+                }
                 break;
             case "complexity" or "cyclomatic" or "cyclomatic_complexity":
-                d["maxMethodComplexity"] = m.MaxMethodComplexity;
-                d["cyclomaticComplexity"] = m.CyclomaticComplexity;
+                if (isMethod)
+                {
+                    d["cyclomaticComplexity"] = m.CyclomaticComplexity;
+                }
+                else
+                {
+                    d["maxMethodComplexity"] = m.MaxMethodComplexity;
+                    d["cyclomaticComplexity"] = m.CyclomaticComplexity;
+                    if (!string.IsNullOrWhiteSpace(m.PeakComplexityMethodName)) d["peakComplexityMethod"] = m.PeakComplexityMethodName;
+                }
                 break;
             default:
                 if (m.CustomMetrics is not null && m.CustomMetrics.TryGetValue(sortBy, out var customVal))
                 {
                     d[sortBy] = customVal;
                 }
+                else if (isMethod)
+                {
+                    d["cyclomaticComplexity"] = m.CyclomaticComplexity;
+                }
                 else
                 {
                     d["maxMethodComplexity"] = m.MaxMethodComplexity;
                     d["cyclomaticComplexity"] = m.CyclomaticComplexity;
+                    if (!string.IsNullOrWhiteSpace(m.PeakComplexityMethodName)) d["peakComplexityMethod"] = m.PeakComplexityMethodName;
                 }
                 break;
         }
@@ -1187,23 +1378,39 @@ internal static class McpResponseFormatter
 
     private static void AddAllHotspotFields(Dictionary<string, object?> d, NodeMetrics m, bool isApproximate)
     {
-        if (!string.Equals(m.NodeId, m.Name, StringComparison.Ordinal)) d["nodeId"] = m.NodeId;
+        var isMethod = m.Kind == NodeKind.Method;
+        if (!string.Equals(m.NodeId, m.Name, StringComparison.Ordinal) &&
+            !string.Equals(m.NodeId, d.GetValueOrDefault("name") as string, StringComparison.Ordinal))
+        {
+            d["nodeId"] = m.NodeId;
+        }
         d["afferentCoupling"] = m.AfferentCoupling;
         d["efferentCoupling"] = m.EfferentCoupling;
         d["instability"] = m.Instability;
         if (m.Abstractness.HasValue) d["abstractness"] = m.Abstractness.Value;
         if (m.DistanceFromMainSequence.HasValue) d["distanceFromMainSequence"] = m.DistanceFromMainSequence.Value;
         d["cyclomaticComplexity"] = m.CyclomaticComplexity;
-        d["maxMethodComplexity"] = m.MaxMethodComplexity;
+        if (!isMethod)
+        {
+            d["maxMethodComplexity"] = m.MaxMethodComplexity;
+            if (!string.IsNullOrWhiteSpace(m.PeakComplexityMethodName)) d["peakComplexityMethod"] = m.PeakComplexityMethodName;
+        }
         if (!isApproximate)
         {
             d["cognitiveComplexity"] = m.CognitiveComplexity;
-            d["maxMethodCognitiveComplexity"] = m.MaxMethodCognitiveComplexity;
+            if (!isMethod)
+            {
+                d["maxMethodCognitiveComplexity"] = m.MaxMethodCognitiveComplexity;
+                if (!string.IsNullOrWhiteSpace(m.PeakCognitiveMethodName)) d["peakCognitiveMethod"] = m.PeakCognitiveMethodName;
+            }
         }
-        d["lcom4"] = m.Lcom4;
+        if (!isMethod)
+        {
+            d["lcom4"] = m.Lcom4;
+            d["constructorParameterCount"] = m.ConstructorParameterCount;
+            d["godClassScore"] = ArchitectureAnalyzerService.ComputeGodClassScore(m);
+        }
         d["lineCount"] = m.LineCount;
-        d["constructorParameterCount"] = m.ConstructorParameterCount;
-        d["godClassScore"] = ArchitectureAnalyzerService.ComputeGodClassScore(m);
         if (m.Location is not null) d["location"] = m.Location.ToShortString();
         if (m.CustomMetrics is { Count: > 0 }) d["customMetrics"] = m.CustomMetrics;
     }
@@ -1214,6 +1421,7 @@ internal static class McpResponseFormatter
         "instability", "abstractness", "distance", "distancefrommainsequence",
         "cc", "complexity", "cyclomaticcomplexity", "maxcc", "maxmethodcomplexity",
         "cognitive", "cognitivecomplexity", "maxcognitive", "maxmethodcognitive", "maxmethodcognitivecomplexity",
+        "peakcomplexitymethod", "peakcognitivemethod",
         "lcom4", "lines", "loc", "linecount", "ctor", "constructorparams", "constructorparametercount",
         "location", "custommetrics", "godclassscore"
     };
@@ -1222,7 +1430,7 @@ internal static class McpResponseFormatter
     {
         "all", "id", "name", "kind", "typeKind", "project", "namespace", "accessibility",
         "isAbstract", "isStatic", "isSynthetic", "location", "lineCount", "memberCount",
-        "constructorParameterCount", "metrics", "outgoingCount", "incomingCount",
+        "constructorParameterCount", "metrics", "methods", "lcom4Clusters", "outgoingCount", "incomingCount",
         "offset", "incomingOffset", "outgoingDependencies", "incomingDependents",
         "outgoingTruncated", "incomingTruncated", "nextOffset", "incomingNextOffset",
         "truncated", "loadStatus"
@@ -1264,7 +1472,7 @@ internal static class McpResponseFormatter
         if (invalid.Count > 0)
         {
             throw new ArgumentException(
-                $"Unknown inspect_symbol fields: {string.Join(", ", invalid)}. Supported fields: all, id, name, kind, typeKind, project, namespace, accessibility, isAbstract, isStatic, isSynthetic, location, lineCount, memberCount, constructorParameterCount, metrics, outgoingCount, incomingCount, outgoingDependencies, incomingDependents, truncated, loadStatus.");
+                $"Unknown inspect_symbol fields: {string.Join(", ", invalid)}. Supported fields: all, id, name, kind, typeKind, project, namespace, accessibility, isAbstract, isStatic, isSynthetic, location, lineCount, memberCount, constructorParameterCount, metrics, methods, lcom4Clusters, outgoingCount, incomingCount, outgoingDependencies, incomingDependents, truncated, loadStatus.");
         }
     }
 
@@ -1296,6 +1504,8 @@ internal static class McpResponseFormatter
                 case "maxcc" or "maxmethodcomplexity": d["maxMethodComplexity"] = m.MaxMethodComplexity; break;
                 case "cognitive" or "cognitivecomplexity": if (!isApproximate) d["cognitiveComplexity"] = m.CognitiveComplexity; break;
                 case "maxcognitive" or "maxmethodcognitive" or "maxmethodcognitivecomplexity": if (!isApproximate) d["maxMethodCognitiveComplexity"] = m.MaxMethodCognitiveComplexity; break;
+                case "peakcomplexitymethod": if (!string.IsNullOrWhiteSpace(m.PeakComplexityMethodName)) d["peakComplexityMethod"] = m.PeakComplexityMethodName; break;
+                case "peakcognitivemethod": if (!isApproximate && !string.IsNullOrWhiteSpace(m.PeakCognitiveMethodName)) d["peakCognitiveMethod"] = m.PeakCognitiveMethodName; break;
                 case "lcom4": d["lcom4"] = m.Lcom4; break;
                 case "lines" or "loc" or "linecount": d["lineCount"] = m.LineCount; break;
                 case "ctor" or "constructorparams" or "constructorparametercount": d["constructorParameterCount"] = m.ConstructorParameterCount; break;
@@ -1360,6 +1570,16 @@ internal static class McpResponseFormatter
         if (reason.StartsWith("Unreferenced", StringComparison.OrdinalIgnoreCase))
         {
             return "unreferenced";
+        }
+
+        if (reason.StartsWith("Referenced only transitively by test", StringComparison.OrdinalIgnoreCase))
+        {
+            return "test_only_transitive";
+        }
+
+        if (reason.StartsWith("Referenced only by test", StringComparison.OrdinalIgnoreCase))
+        {
+            return "test_only";
         }
 
         var idx = reason.IndexOf("by ", StringComparison.OrdinalIgnoreCase);

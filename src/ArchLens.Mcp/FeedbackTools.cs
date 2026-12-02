@@ -26,21 +26,14 @@ public sealed class FeedbackTools(FeedbackService feedback)
     private readonly FeedbackService _feedback = feedback;
 
     [McpServerTool(Name = "give_feedback", Title = "Give ArchLens Feedback", ReadOnly = false, Destructive = false, Idempotent = false, OpenWorld = true)]
-    [Description(
-        "Report a bug, a wrong or confusing result, a missing capability, or a performance problem in ArchLens " +
-        "itself (its MCP tools, CLI, rules, presets, metrics or payload format). Use it after a long analysis run or " +
-        "when a tool clearly did not behave as documented. Report ArchLens only, never the user's own codebase or an " +
-        "unrelated project; write in English and include the concrete call and the observed versus expected result. " +
-        "Never include secrets, tokens, credentials, personal data or proprietary source code. Do not report the same " +
-        "issue twice. Delivery goes to the shared bomdenet feedback intake (or the ArchLens GitHub issue tracker when " +
-        "configured); when neither is reachable the report stays on this machine and is retried at the next server start.")]
+    [Description("Report a bug, wrong result, missing feature, or performance issue in ArchLens itself (never the user's codebase). Write in English with observed vs expected behavior; omit secrets or proprietary code.")]
     public async Task<CallToolResult> GiveFeedbackAsync(
-        [Description("Kind of feedback: 'bug', 'missing_feature', 'usability', 'performance', 'security', or 'other'.")] string category,
-        [Description("How much the issue affected the work: 'low', 'medium', or 'high'.")] string severity,
-        [Description("One-sentence report, at most 240 characters.")] string summary,
-        [Description("Optional reproduction steps plus observed and expected behavior, at most 4000 characters.")] string? details = null,
-        [Description("Optional affected area such as an MCP tool name, CLI command, rule id or preset, at most 100 characters.")] string? area = null,
-        [Description("Optional ArchLens MCP tool that misbehaved, e.g. 'hotspots', 'check_rules', 'query'.")] string? tool = null,
+        [Description("Feedback category.")] string category,
+        [Description("Issue severity.")] string severity,
+        [Description("One-sentence summary (max 240 chars).")] string summary,
+        [Description("Reproduction steps and observed vs expected behavior (max 4000 chars).")] string? details = null,
+        [Description("Affected area, e.g. tool, CLI command, rule, or preset (max 100 chars).")] string? area = null,
+        [Description("Misbehaving ArchLens MCP tool name.")] string? tool = null,
         CancellationToken cancellationToken = default)
     {
         var cleanCategory = FeedbackSanitizer.Clean(category, 32).ToLowerInvariant();

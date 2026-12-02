@@ -25,23 +25,24 @@ public sealed class ArchLensTools(
     ArchitectureAnalyzerService analyzer,
     GraphSqlQueryEngine sqlEngine,
     IEnumerable<IRuleSetProvider> ruleProviders,
-    PluginHostOptions? pluginHostOptions = null)
+    PluginHostOptions? pluginHostOptions = null,
+    IPersistentGraphCache? persistentCache = null)
 {
     private readonly PluginHostOptions _pluginOptions = pluginHostOptions ?? new PluginHostOptions();
 
-    [McpServerTool(Name = "overview", Title = "Solution Overview", ReadOnly = false, Destructive = false, Idempotent = true, OpenWorld = false)]
-    [Description("Load (or read cached with auto-invalidation and persistent SQLite cache) C# solution/project/assemblies and return a compact architectural overview with load health status. Note: cold Roslyn loads on healthy solutions take ~10-45s (unrestored repos with MSBuild failures can take longer; clean snapshots are cached across processes for <1s warm loads, while degraded snapshots are re-evaluated across sessions so restore/compile fixes take effect immediately; Roslyn MSBuildWorkspace design-time evaluation may refresh standard MSBuild intermediate files under obj/ without touching tracked source files — use backend='il' for ~1s zero-write approximate overview on built assemblies). Reports actionable namespaceCycleCount (matching check_rules defaults) plus namespaceCycleCountRaw and suppressedNamespaceCycles when noise cycles (EF migrations, parent-child namespaces) are suppressed.")]
+    [McpServerTool(Name = "overview", Title = "Solution Overview", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
+    [Description("Return project, namespace, type, cycle counts, and workspace health. Use backend=il for fast approximate assembly overview.")]
     public Task<CallToolResult> GetOverviewAsync(
-        [Description("Path to .slnx, .sln, .csproj, .dll, .exe, or repository/subdirectory/binary directory.")] string path,
-        [Description("Set true to force a full reload from disk (disk changes are normally auto-detected).")] bool refresh = false,
-        [Description("Include test projects in the graph (default: false; triggers separate cold extraction when enabled).")] bool includeTests = false,
-        [Description("Include method-level call graph nodes (default: false; first method-scope load takes ~10-60s on large solutions).")] bool includeMethods = false,
-        [Description("Return only summary counts and loadStatus without project/namespace arrays (default: false).")] bool summaryOnly = false,
-        [Description("Include NuGet packageReferences lists on each project (or compact unique packages list when summaryOnly is true). Default: false.")] bool includePackages = false,
-        [Description("Return full untruncated diagnostic messages instead of 220-char single-line summaries (and include diagnostics even when summaryOnly is true). Default: false.")] bool includeFullDiagnostics = false,
-        [Description("Maximum top namespaces to return (default: 25, max: 200).")] int topNamespacesLimit = 25,
-        [Description("Optional target framework moniker for multi-targeted projects (e.g. 'net8.0', 'net10.0').")] string? targetFramework = null,
-        [Description("Optional extraction backend: 'auto' (default), 'roslyn' (full source semantics), or 'il' (fast compiled .dll+.pdb reader; auto-selects the most recently built .dll under bin/ or pass a specific .dll path).")] string? backend = null,
+        [Description("Target .slnx/.sln/.csproj/.dll/.exe or dir.")] string path,
+        bool refresh = false,
+        bool includeTests = false,
+        bool includeMethods = false,
+        bool summaryOnly = false,
+        bool includePackages = false,
+        bool includeFullDiagnostics = false,
+        [Description("Max namespaces (1-200).")] int topNamespacesLimit = 25,
+        string? targetFramework = null,
+        string? backend = null,
         CancellationToken cancellationToken = default) =>
         ExecuteSafeAsync(path, async () =>
         {
@@ -52,22 +53,39 @@ public sealed class ArchLensTools(
             return McpResponseFormatter.Ok(McpResponseFormatter.FormatOverview(report, summaryOnly, includePackages, includeFullDiagnostics));
         }, cancellationToken);
 
-    [McpServerTool(Name = "dependency_graph", Title = "Dependency Graph", ReadOnly = false, Destructive = false, Idempotent = true, OpenWorld = false)]
-    [Description("Return the dependency graph and detected cycles at project, namespace, type, or method scope. Defaults to compact node-index edges [[fromIdx,toIdx]] strictly scoped to returned nodes.")]
+    [McpServerTool(Name = "suggest_config", Title = "Suggest Config", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
+    [Description("Infer a tailored .archlens.yaml config (rootNamespace, preset, layers, excludePatterns, calibrated thresholds) from repo topology.")]
+    public Task<CallToolResult> SuggestConfigAsync(
+        [Description("Target .slnx/.sln/.csproj/.dll/.exe or dir.")] string path,
+        bool refresh = false,
+        bool includeTests = false,
+        string? targetFramework = null,
+        string? backend = null,
+        CancellationToken cancellationToken = default) =>
+        ExecuteSafeAsync(path, async () =>
+        {
+            var opts = new ExtractionOptions(IncludeTestProjects: includeTests, TargetFramework: NormalizeTfm(targetFramework), Backend: backend);
+            var snapshot = await sessions.GetOrLoadAsync(path, refresh, opts, cancellationToken);
+            var suggested = analyzer.SuggestConfig(snapshot.Graph);
+            return McpResponseFormatter.Ok(McpResponseFormatter.FormatSuggestedConfig(suggested, snapshot.Graph.LoadStatus));
+        }, cancellationToken);
+
+    [McpServerTool(Name = "dependency_graph", Title = "Dependency Graph", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
+    [Description("Return dependency graph and cycles at project/namespace/type/method scope. Defaults to compact index edges [[from,to]].")]
     public Task<CallToolResult> GetDependencyGraphAsync(
-        [Description("Path to .slnx, .sln, .csproj, .dll, .exe, or repository/subdirectory/binary directory.")] string path,
-        [Description("Granularity: 'project', 'namespace' (default), 'type', or 'method' (first method-scope load takes ~10-60s on large solutions).")] string scope = "namespace",
-        [Description("Optional glob filter (e.g. 'MyApp.Domain.*').")] string? filter = null,
-        [Description("Maximum number of nodes to return (default: 50, max: 200).")] int maxNodes = 50,
-        [Description("Maximum number of edges between returned nodes to return (default: auto ~3x maxNodes, max: 500).")] int? maxEdges = null,
-        [Description("Include detected cycles array (default: true for 'compact'/'full', false for 'names' unless explicitly set to true).")] bool? includeCycles = null,
-        [Description("Maximum number of cycles to return (default: 20, max: 100).")] int maxCycles = 20,
-        [Description("Include suppressed noise namespace cycles (EF migrations, parent-child) in cycles list (default: false — matches overview/check_rules).")] bool includeSuppressedCycles = false,
-        [Description("Output edge format: 'compact' (default, edges as [fromIdx, toIdx] pairs), 'full' ({from, to} objects), or 'names' (lightweight nodes-only list, omits edges and cycles array unless includeCycles: true).")] string format = "compact",
-        [Description("Include test projects in the graph (default: false; triggers separate cold extraction when enabled).")] bool includeTests = false,
-        [Description("Set true to force a full reload from disk.")] bool refresh = false,
-        [Description("Optional target framework moniker for multi-targeted projects.")] string? targetFramework = null,
-        [Description("Optional extraction backend: 'auto' (default), 'roslyn', or 'il'.")] string? backend = null,
+        [Description("Target .slnx/.sln/.csproj/.dll/.exe or dir.")] string path,
+        string scope = "namespace",
+        [Description("Glob filter.")] string? filter = null,
+        [Description("Max nodes (1-200).")] int maxNodes = 50,
+        [Description("Max edges (0-500).")] int? maxEdges = null,
+        bool? includeCycles = null,
+        [Description("Max cycles (0-100).")] int maxCycles = 20,
+        [Description("Include suppressed noise cycles.")] bool includeSuppressedCycles = false,
+        string format = "compact",
+        bool includeTests = false,
+        bool refresh = false,
+        string? targetFramework = null,
+        string? backend = null,
         CancellationToken cancellationToken = default) =>
         ExecuteSafeAsync(path, async () =>
         {
@@ -91,21 +109,21 @@ public sealed class ArchLensTools(
             return McpResponseFormatter.Ok(McpResponseFormatter.FormatDependencyGraph(report, normalizedFormat, effectiveIncludeCycles, snapshot.Graph.LoadStatus, effectiveMaxEdges));
         }, cancellationToken);
 
-    [McpServerTool(Name = "hotspots", Title = "Architectural Hotspots", ReadOnly = false, Destructive = false, Idempotent = true, OpenWorld = false)]
-    [Description("Find top architectural hotspots (cyclomatic/cognitive complexity, LCOM4 cohesion, coupling, god classes, unstable namespaces, bloated constructors, or custom plugin metrics). Returns compact sort-tailored JSON fields by default (e.g. 'maxMethodComplexity'/'cyclomaticComplexity' for complexity, 'maxMethodCognitive'/'cognitive' for cognitive); pass fields='all' or explicit full metric field names (e.g. 'cognitiveComplexity,maxMethodCognitiveComplexity,lineCount,location') for full names. Note: 'complexity' and 'cognitive' rank by peak method complexity, whereas 'total_complexity'/'total_cognitive' rank by type total. Cold scope='method' extraction on healthy large solutions takes ~30-90s (unrestored/degraded repos can take longer; cached thereafter).")]
+    [McpServerTool(Name = "hotspots", Title = "Hotspots", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
+    [Description("Rank top complexity, cognitive, LCOM4, coupling, god_class, instability, distance, lines, ctor, or custom metric hotspots.")]
     public Task<CallToolResult> GetHotspotsAsync(
-        [Description("Path to .slnx, .sln, .csproj, .dll, .exe, or repository/subdirectory/binary directory.")] string path,
-        [Description("Metric to rank by: 'complexity' (default, peak method CC), 'total_complexity', 'god_class' (type scope only), 'cognitive' (peak method cognitive), 'total_cognitive', 'lcom4' (type scope only), 'coupling', 'afferent', 'instability', 'distance' (namespace scope only), 'lines', 'ctor' (type scope only), or any custom plugin metric name.")] string sortBy = "complexity",
-        [Description("Granularity: 'type' (default), 'namespace', or 'method'.")] string scope = "type",
-        [Description("Optional glob filter (e.g. 'MyApp.*').")] string? filter = null,
-        [Description("Number of top hotspots to return (default: 15, max: 100).")] int topN = 15,
-        [Description("Zero-based pagination offset (default: 0).")] int offset = 0,
-        [Description("Optional comma-separated fields to return (e.g. 'cognitiveComplexity,maxMethodCognitiveComplexity,lineCount,location' or 'all'). Omit for compact sort-tailored fields.")] string? fields = null,
-        [Description("Return only summary counts without item list (default: false).")] bool summaryOnly = false,
-        [Description("Include test projects in the graph (default: false; triggers separate cold extraction when enabled).")] bool includeTests = false,
-        [Description("Set true to force a full reload from disk.")] bool refresh = false,
-        [Description("Optional target framework moniker for multi-targeted projects.")] string? targetFramework = null,
-        [Description("Optional extraction backend: 'auto' (default), 'roslyn', or 'il'.")] string? backend = null,
+        [Description("Target .slnx/.sln/.csproj/.dll/.exe or dir.")] string path,
+        [Description("Metric: complexity, total_complexity, god_class, cognitive, total_cognitive, lcom4, coupling, afferent, instability, distance, lines, ctor, or custom.")] string sortBy = "complexity",
+        string scope = "type",
+        [Description("Glob filter.")] string? filter = null,
+        [Description("Max items (1-100).")] int topN = 15,
+        int offset = 0,
+        [Description("CSV fields or all.")] string? fields = null,
+        bool summaryOnly = false,
+        bool includeTests = false,
+        bool refresh = false,
+        string? targetFramework = null,
+        string? backend = null,
         CancellationToken cancellationToken = default) =>
         ExecuteSafeAsync(path, async () =>
         {
@@ -122,25 +140,25 @@ public sealed class ArchLensTools(
             return McpResponseFormatter.Ok(McpResponseFormatter.FormatHotspots(snapshot.Graph, report, offset, clampedTopN, fields, summaryOnly));
         }, cancellationToken);
 
-    [McpServerTool(Name = "check_rules", Title = "Check Architecture Rules", ReadOnly = false, Destructive = false, Idempotent = true, OpenWorld = false)]
-    [Description("Evaluate architecture rules from .archlens.yaml, built-in architectural presets, and enabled plugins, optionally aggregating Roslyn analyzer diagnostics.")]
+    [McpServerTool(Name = "check_rules", Title = "Check Rules", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
+    [Description("Evaluate architecture rules from .archlens.yaml, built-in presets, and enabled plugins.")]
     public Task<CallToolResult> CheckRulesAsync(
-        [Description("Path to .slnx, .sln, .csproj, .dll, .exe, or repository/subdirectory/binary directory.")] string path,
-        [Description("Optional path to a .archlens.yaml rule file. Auto-discovered if omitted.")] string? rulesPath = null,
-        [Description("Optional built-in architectural preset: 'clean-architecture' (aliases: clean, onion), 'vertical-slice' (vsa, slices), 'modular-monolith' (modular, modules), or 'ddd' (domain-driven-design).")] string? preset = null,
-        [Description("Optional root namespace prefix for presets (e.g. 'MyApp').")] string? rootNamespace = null,
-        [Description("Maximum violations to return (default: 50, max: 200).")] int maxViolations = 50,
-        [Description("Zero-based pagination offset (default: 0).")] int offset = 0,
-        [Description("Return only violation counts without violation items (default: false).")] bool summaryOnly = false,
-        [Description("Set true to force a full reload from disk.")] bool refresh = false,
-        [Description("Include test projects in the graph (default: false; triggers separate cold extraction when enabled).")] bool includeTests = false,
-        [Description("Include method-level call graph nodes (auto-enabled if rules require method graph).")] bool includeMethods = false,
-        [Description("Include Roslyn analyzer diagnostics (Design, Maintainability, Performance) in the report (default: false; cold analyzer run adds ~15-60s).")] bool includeAnalyzers = false,
-        [Description("Optional comma-separated Roslyn analyzer categories (default: 'Design,Maintainability,Performance'; use 'all' for everything).")] string? analyzerCategories = null,
-        [Description("Elevate Info/suppressed analyzer rules in the requested categories to Warning severity when includeAnalyzers is true (default: false).")] bool elevateToWarning = false,
-        [Description("Include violations from degraded projects that had MSBuild load failures (default: false).")] bool includeDegraded = false,
-        [Description("Optional target framework moniker for multi-targeted projects.")] string? targetFramework = null,
-        [Description("Optional extraction backend: 'auto' (default), 'roslyn', or 'il'.")] string? backend = null,
+        [Description("Target .slnx/.sln/.csproj/.dll/.exe or dir.")] string path,
+        [Description("Path to .archlens.yaml.")] string? rulesPath = null,
+        [Description("Preset CSV: clean-architecture, vertical-slice, modular-monolith, ddd, library, minimal.")] string? preset = null,
+        [Description("Root namespace for presets.")] string? rootNamespace = null,
+        [Description("Max violations (1-200).")] int maxViolations = 50,
+        int offset = 0,
+        bool summaryOnly = false,
+        bool refresh = false,
+        bool includeTests = false,
+        bool includeMethods = false,
+        bool includeAnalyzers = false,
+        [Description("Analyzer category CSV or all.")] string? analyzerCategories = null,
+        bool elevateToWarning = false,
+        bool includeDegraded = false,
+        string? targetFramework = null,
+        string? backend = null,
         CancellationToken cancellationToken = default) =>
         ExecuteSafeAsync(path, async () =>
         {
@@ -153,6 +171,7 @@ public sealed class ArchLensTools(
             var (baseRules, source, yamlRootNamespace, ruleFingerprint) = LoadRulesOrDefaults(path, rulesPath, preset, rootNamespace);
             var effectiveRootNamespace = !string.IsNullOrWhiteSpace(rootNamespace) ? rootNamespace : yamlRootNamespace;
             var needsMethods = includeMethods || RulesRequireMethodGraph(baseRules);
+            var scanTestReferences = !includeTests && baseRules.OfType<NoDeadCodeRule>().Any();
             var categories = ParseCategories(analyzerCategories);
             var opts = new ExtractionOptions(
                 IncludeTestProjects: includeTests,
@@ -161,7 +180,8 @@ public sealed class ArchLensTools(
                 IncludeAnalyzerDiagnostics: includeAnalyzers,
                 AnalyzerCategories: categories,
                 ElevateAnalyzerSeverity: elevateToWarning,
-                Backend: backend);
+                Backend: backend,
+                ScanTestReferences: scanTestReferences);
             var snapshot = await sessions.GetOrLoadAsync(path, refresh, opts, cancellationToken);
             using var plugins = LoadRepoPlugins(snapshot.Graph.RootPath, out var pluginNote);
             var allRules = CombineAndValidateRules(baseRules, plugins.Rules);
@@ -187,22 +207,23 @@ public sealed class ArchLensTools(
                 snapshot.SnapshotId, snapshot.CapturedAt, combinedNote));
         }, cancellationToken);
 
-    [McpServerTool(Name = "dead_code", Title = "Dead Code Analysis", ReadOnly = false, Destructive = false, Idempotent = true, OpenWorld = false)]
-    [Description("Detect potentially dead / unreferenced types or methods using reachability analysis from built-in (including Blazor/Razor, WPF/XAML/UI, ASP.NET, EF Core, DI, messaging, tests) and enabled plugin entry-point detectors. Defaults to scope='type' (recommended highest-signal starting point) and profile='auto' ('app' for solutions with executables, 'lib' for pure libraries). scope='method' skips implicit/parameterless/DTO-record serializer constructors on reachable types but is inherently noisier than type scope due to reflection and test-only callers.")]
+    [McpServerTool(Name = "dead_code", Title = "Dead Code", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
+    [Description("Find unreferenced types or methods via reachability. Scans test references automatically and splits test-only symbols out of candidates.")]
     public Task<CallToolResult> AnalyzeDeadCodeAsync(
-        [Description("Path to .slnx, .sln, .csproj, .dll, .exe, or repository/subdirectory/binary directory.")] string path,
-        [Description("Granularity: 'type' (default, recommended first — highest signal) or 'method' (finer-grained; first method-scope load takes ~10-60s on large solutions; skips default/DTO serializer constructors on reachable types, may still report reflection-invoked or test-only methods).")] string scope = "type",
-        [Description("Entry-point profile: 'auto' (default — 'app' when solution has an executable, 'lib' for pure libraries), 'app' (public library types are NOT automatic entry points), 'lib' (public library types ARE entry points), or 'strict' (neither public library APIs nor DI registrations are automatic entry points).")] string? profile = null,
-        [Description("Explicit override for treating public symbols in library (DLL) projects as entry points. Omit to let 'profile' decide.")] bool? treatPublicApiAsEntryPoint = null,
-        [Description("Optional glob filter (e.g. 'MyApp.*').")] string? filter = null,
-        [Description("Maximum candidates to return (default: 50, max: 200).")] int maxItems = 50,
-        [Description("Zero-based pagination offset (default: 0).")] int offset = 0,
-        [Description("Return only summary counts without candidate list (default: false).")] bool summaryOnly = false,
-        [Description("Optional path to a .archlens.yaml rule file for dead-code acknowledge:/exclude: entries. Auto-discovered if omitted.")] string? rulesPath = null,
-        [Description("Include test projects in the graph (default: false; triggers separate cold extraction when enabled). Set true to count references from test projects.")] bool includeTests = false,
-        [Description("Set true to force a full reload from disk.")] bool refresh = false,
-        [Description("Optional target framework moniker for multi-targeted projects.")] string? targetFramework = null,
-        [Description("Optional extraction backend: 'auto' (default), 'roslyn', or 'il'.")] string? backend = null,
+        [Description("Target .slnx/.sln/.csproj/.dll/.exe or dir.")] string path,
+        string scope = "type",
+        string? profile = null,
+        [Description("Override public library API entry points.")] bool? treatPublicApiAsEntryPoint = null,
+        [Description("Glob filter.")] string? filter = null,
+        [Description("Max candidates (1-200).")] int maxItems = 50,
+        int offset = 0,
+        bool summaryOnly = false,
+        [Description("Path to .archlens.yaml.")] string? rulesPath = null,
+        bool includeTests = false,
+        bool refresh = false,
+        string? targetFramework = null,
+        string? backend = null,
+        [Description("Include test-only symbols in candidates.")] bool includeTestOnly = false,
         CancellationToken cancellationToken = default) =>
         ExecuteSafeAsync(path, async () =>
         {
@@ -229,7 +250,8 @@ public sealed class ArchLensTools(
                 IncludeTestProjects: includeTests,
                 IncludeMethods: nodeScope == NodeKind.Method,
                 TargetFramework: NormalizeTfm(targetFramework),
-                Backend: backend);
+                Backend: backend,
+                ScanTestReferences: !includeTests);
             var snapshot = await sessions.GetOrLoadAsync(path, refresh, opts, cancellationToken);
             using var plugins = LoadRepoPlugins(snapshot.Graph.RootPath, out _);
             var clampedMax = Math.Clamp(maxItems, 1, 200);
@@ -261,23 +283,25 @@ public sealed class ArchLensTools(
                 profile: effectiveProfile,
                 acknowledged: acknowledged,
                 treatPublicApiOverride: treatPublicApiAsEntryPoint,
-                excludePatterns: excludePatterns);
-            return McpResponseFormatter.Ok(McpResponseFormatter.FormatDeadCode(report, snapshot.Graph.LoadStatus, offset, clampedMax, summaryOnly));
+                excludePatterns: excludePatterns,
+                includeTestOnly: includeTestOnly);
+            return McpResponseFormatter.Ok(McpResponseFormatter.FormatDeadCode(
+                report, snapshot.Graph.LoadStatus, offset, clampedMax, summaryOnly, includeTestOnly));
         }, cancellationToken);
 
-    [McpServerTool(Name = "query", Title = "SQL Graph Query", ReadOnly = false, Destructive = false, Idempotent = true, OpenWorld = false)]
-    [Description("Run a read-only SQL query against the codebase's in-memory SQLite projection (tables: nodes, edges, metrics, projects, di_registrations, analyzer_diagnostics, custom_metrics, schema_info). Pass includeSchema: true (or query SELECT * FROM schema_info) to inspect columns without PRAGMA.")]
+    [McpServerTool(Name = "query", Title = "SQL Query", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
+    [Description("Run read-only SQL (SELECT/WITH) on graph SQLite tables: nodes, edges, metrics, projects, di_registrations, analyzer_diagnostics, custom_metrics, schema_info.")]
     public Task<CallToolResult> QueryGraphSqlAsync(
-        [Description("Path to .slnx, .sln, .csproj, .dll, .exe, or repository/subdirectory/binary directory (optional when includeSchema is true with sql omitted, or when sql queries only 'schema_info').")] string? path = null,
-        [Description("Read-only SQL SELECT / WITH query (e.g. \"SELECT name, lcom4, efferent_coupling FROM metrics WHERE kind = 'Type' ORDER BY lcom4 DESC LIMIT 10\"). Omit with includeSchema: true to return only the table/column schema.")] string? sql = null,
-        [Description("Return the compact table/column schema map (and skip loading the solution when sql is omitted). Default: false.")] bool includeSchema = false,
-        [Description("Maximum rows to return (default: 100, max: 500).")] int maxRows = 100,
-        [Description("Include method-level nodes and call graph edges (default: false; first method-scope load takes ~10-60s on large solutions).")] bool includeMethods = false,
-        [Description("Include test projects (default: false; triggers separate cold extraction when enabled).")] bool includeTests = false,
-        [Description("Include Roslyn analyzer diagnostics table (default: false; cold analyzer run adds ~15-60s).")] bool includeAnalyzers = false,
-        [Description("Set true to force a full reload from disk.")] bool refresh = false,
-        [Description("Optional target framework moniker for multi-targeted projects.")] string? targetFramework = null,
-        [Description("Optional extraction backend: 'auto' (default), 'roslyn', or 'il'.")] string? backend = null,
+        [Description("Target path (optional for schema_info).")] string? path = null,
+        [Description("Read-only SQL SELECT/WITH.")] string? sql = null,
+        bool includeSchema = false,
+        [Description("Max rows (1-500).")] int maxRows = 100,
+        bool includeMethods = false,
+        bool includeTests = false,
+        bool includeAnalyzers = false,
+        bool refresh = false,
+        string? targetFramework = null,
+        string? backend = null,
         CancellationToken cancellationToken = default) =>
         ExecuteSafeAsync(path, async () =>
         {
@@ -372,18 +396,18 @@ public sealed class ArchLensTools(
             });
         }, cancellationToken);
 
-    [McpServerTool(Name = "export_diagram", Title = "Export Dependency Diagram", ReadOnly = false, Destructive = false, Idempotent = true, OpenWorld = false)]
-    [Description("Export the dependency graph in human-readable diagram formats: 'mermaid', 'dot' (Graphviz), or 'structurizr' DSL, highlighting dependency cycles. Returns raw diagram text (not JSON).")]
+    [McpServerTool(Name = "export_diagram", Title = "Export Diagram", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
+    [Description("Export dependency graph as raw Mermaid, DOT, or Structurizr DSL text, highlighting cycles.")]
     public Task<CallToolResult> ExportDiagramAsync(
-        [Description("Path to .slnx, .sln, .csproj, .dll, .exe, or repository/subdirectory/binary directory.")] string path,
-        [Description("Output format: 'mermaid' (default), 'dot', or 'structurizr'.")] string format = "mermaid",
-        [Description("Granularity: 'project', 'namespace' (default), 'type', or 'method' (first method-scope load takes ~10-60s on large solutions).")] string scope = "namespace",
-        [Description("Optional glob filter (e.g. 'MyApp.*').")] string? filter = null,
-        [Description("Maximum nodes to include (default: 40, max: 150).")] int maxNodes = 40,
-        [Description("Include test projects in the graph (default: false; triggers separate cold extraction when enabled).")] bool includeTests = false,
-        [Description("Set true to force a full reload from disk.")] bool refresh = false,
-        [Description("Optional target framework moniker for multi-targeted projects.")] string? targetFramework = null,
-        [Description("Optional extraction backend: 'auto' (default), 'roslyn', or 'il'.")] string? backend = null,
+        [Description("Target .slnx/.sln/.csproj/.dll/.exe or dir.")] string path,
+        string format = "mermaid",
+        string scope = "namespace",
+        [Description("Glob filter.")] string? filter = null,
+        [Description("Max nodes (1-150).")] int maxNodes = 40,
+        bool includeTests = false,
+        bool refresh = false,
+        string? targetFramework = null,
+        string? backend = null,
         CancellationToken cancellationToken = default) =>
         ExecuteSafeAsync(path, async () =>
         {
@@ -395,22 +419,23 @@ public sealed class ArchLensTools(
             return McpResponseFormatter.OkRaw(GraphVisualizer.Export(snapshot.Graph, format, nodeScope, filter, Math.Clamp(maxNodes, 1, 150)));
         }, cancellationToken);
 
-    [McpServerTool(Name = "di_analysis", Title = "DI Container Analysis", ReadOnly = false, Destructive = false, Idempotent = true, OpenWorld = false)]
-    [Description("Analyze IServiceCollection dependency injection registrations, detect captive dependencies (Scoped captured by Singleton directly or via Transient), and list single-implementation interfaces. Returns lifetime/project counts, captive dependencies, and up to `limit` (default: 25) single-implementation interfaces by default (`includeRegistrations` defaults to false; use `summaryOnly: true` for counts only without arrays).")]
+    [McpServerTool(Name = "di_analysis", Title = "DI Analysis", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
+    [Description("Analyze DI registrations, captive dependencies (Singleton -> Scoped), and single-implementation interfaces.")]
     public Task<CallToolResult> AnalyzeDiAsync(
-        [Description("Path to .slnx, .sln, .csproj, or repository/subdirectory directory.")] string path,
-        [Description("Include the raw registrations array (default: false — returns lifetimeCounts, topProjects, captiveDependencies, and singleImplementationInterfaces).")] bool includeRegistrations = false,
-        [Description("Return only summary counts without arrays (default: false).")] bool summaryOnly = false,
-        [Description("Optional lifetime filter for registrations: 'singleton', 'scoped', or 'transient'.")] string? lifetime = null,
-        [Description("Optional project name or glob filter for registrations.")] string? project = null,
-        [Description("Optional service/implementation type substring or glob filter.")] string? serviceType = null,
-        [Description("Return only captive dependencies and summary counts (default: false).")] bool onlyCaptive = false,
-        [Description("Filter singleImplementationInterfaces to those NOT registered in DI (default: false).")] bool onlyUnregistered = false,
-        [Description("Zero-based pagination offset for singleImplementationInterfaces / registrations (default: 0).")] int offset = 0,
-        [Description("Maximum items to return per paginated list (default: 25, max: 200).")] int limit = 25,
-        [Description("Include test projects in the graph (default: false).")] bool includeTests = false,
-        [Description("Set true to force a full reload from disk.")] bool refresh = false,
-        [Description("Optional target framework moniker for multi-targeted projects.")] string? targetFramework = null,
+        [Description("Target .slnx/.sln/.csproj or source dir.")] string path,
+        bool includeRegistrations = false,
+        bool summaryOnly = false,
+        string? lifetime = null,
+        [Description("Project filter.")] string? project = null,
+        [Description("Service/impl filter.")] string? serviceType = null,
+        bool onlyCaptive = false,
+        bool onlyUnregistered = false,
+        int offset = 0,
+        [Description("Max items (1-200).")] int limit = 25,
+        bool includeTests = false,
+        bool refresh = false,
+        string? targetFramework = null,
+        [Description("Same-project single-impls only.")] bool sameProjectOnly = false,
         CancellationToken cancellationToken = default) =>
         ExecuteSafeAsync(path, async () =>
         {
@@ -430,35 +455,44 @@ public sealed class ArchLensTools(
             EnsureSourceTargetForRoslynOnlyTool(path, "DI analysis", "IServiceCollection registrations are not preserved in compiled .dll/.exe binaries");
             var opts = new ExtractionOptions(IncludeTestProjects: includeTests, TargetFramework: NormalizeTfm(targetFramework), Backend: "roslyn");
             var snapshot = await sessions.GetOrLoadAsync(path, refresh, opts, cancellationToken);
-            var report = analyzer.AnalyzeDi(snapshot.Graph);
+            var report = analyzer.AnalyzeDi(snapshot.Graph, sameProjectOnly);
             return McpResponseFormatter.Ok(McpResponseFormatter.FormatDiAnalysis(
                 report, snapshot.Graph.LoadStatus, includeRegistrations, summaryOnly, offset, limit,
                 lifetime, project, serviceType, onlyCaptive, onlyUnregistered, snapshot.Graph));
         }, cancellationToken);
 
-    [McpServerTool(Name = "analyzers", Title = "Roslyn Analyzers", ReadOnly = false, Destructive = false, Idempotent = true, OpenWorld = false)]
-    [Description("Run Roslyn DiagnosticAnalyzers (Microsoft.CodeAnalysis.NetAnalyzers, Roslynator, etc.) on the solution and aggregate architectural diagnostics filtered by category and severity. Defaults to minSeverity='warning' and skips generated files and EF Core migrations. Note: cold analyzer runs on healthy solutions take ~15-45s (unrestored/degraded repos can take longer; cached per categories+elevateToWarning combination).")]
+    [McpServerTool(Name = "analyzers", Title = "Roslyn Analyzers", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
+    [Description("Run Roslyn analyzers and return ruleSummary, byCategory, byProject, and diagnostics. Defaults to profile=architectural and maxPerRule=5.")]
     public Task<CallToolResult> GetAnalyzerDiagnosticsAsync(
-        [Description("Path to .slnx, .sln, .csproj, or repository/subdirectory directory.")] string path,
-        [Description("Comma-separated categories (default: 'Design,Maintainability,Performance'; use 'all' for everything).")] string? categories = null,
-        [Description("Minimum severity to return: 'warning' (default), 'info', or 'error'.")] string? minSeverity = "warning",
-        [Description("Elevate Info/suppressed analyzer rules in the requested categories to Warning severity (default: false).")] bool elevateToWarning = false,
-        [Description("Optional glob filter on rule ID, file path, project name, or type/namespace.")] string? filter = null,
-        [Description("Maximum diagnostics to return (default: 60, max: 200).")] int maxItems = 60,
-        [Description("Zero-based pagination offset (default: 0).")] int offset = 0,
-        [Description("Return only counts and categories without diagnostics list (default: false).")] bool summaryOnly = false,
-        [Description("Include diagnostics from degraded projects that had MSBuild load failures (default: false).")] bool includeDegraded = false,
-        [Description("Include test projects in the graph (default: false).")] bool includeTests = false,
-        [Description("Set true to force a full reload from disk.")] bool refresh = false,
-        [Description("Optional target framework moniker for multi-targeted projects.")] string? targetFramework = null,
+        [Description("Target .slnx/.sln/.csproj or source dir.")] string path,
+        [Description("Category CSV or all.")] string? categories = null,
+        string? minSeverity = null,
+        bool elevateToWarning = false,
+        [Description("Glob filter on rule/file/project/type.")] string? filter = null,
+        [Description("Max items (1-200).")] int maxItems = 60,
+        int offset = 0,
+        bool summaryOnly = false,
+        bool includeDegraded = false,
+        bool includeTests = false,
+        bool refresh = false,
+        string? targetFramework = null,
+        string? profile = null,
+        [Description("Max per rule (default 5; 0 unlimited).")] int? maxPerRule = null,
+        [Description("Rule ID CSV to exclude.")] string? excludeRules = null,
         CancellationToken cancellationToken = default) =>
         ExecuteSafeAsync(path, async () =>
         {
             RequirePositive(maxItems, "maxItems");
             RequireNonNegative(offset, "offset");
+            if (maxPerRule.HasValue) RequireNonNegative(maxPerRule.Value, "maxPerRule");
             ValidateFilterGlob(filter);
             var catList = ParseCategories(categories);
             var parsedMinSeverity = ParseSeverityFilter(minSeverity);
+            var effectiveProfile = ResolveAnalyzerProfile(profile, catList, minSeverity, elevateToWarning);
+            var effectiveMaxPerRule = maxPerRule.HasValue
+                ? (maxPerRule.Value == 0 ? (int?)null : maxPerRule.Value)
+                : (string.IsNullOrWhiteSpace(filter) ? 5 : (int?)null);
+            var excludeRuleSet = ParseRuleIdSet(excludeRules);
             EnsureSourceTargetForRoslynOnlyTool(path, "Roslyn analyzers", "Roslyn DiagnosticAnalyzers cannot run on compiled .dll/.exe binaries");
             var opts = new ExtractionOptions(
                 IncludeTestProjects: includeTests,
@@ -466,7 +500,8 @@ public sealed class ArchLensTools(
                 IncludeAnalyzerDiagnostics: true,
                 AnalyzerCategories: catList,
                 ElevateAnalyzerSeverity: elevateToWarning,
-                Backend: "roslyn");
+                Backend: "roslyn",
+                AnalyzerProfile: effectiveProfile == "architectural" ? "architectural" : null);
             var snapshot = await sessions.GetOrLoadAsync(path, refresh, opts, cancellationToken);
             if (snapshot.Graph.LoadStatus is { Degraded: true } degAz && !includeDegraded)
             {
@@ -481,26 +516,35 @@ public sealed class ArchLensTools(
             }
             var clampedMax = Math.Clamp(maxItems, 1, 200);
             var report = analyzer.GetAnalyzerDiagnostics(
-                snapshot.Graph, catList, int.MaxValue, parsedMinSeverity, filter, excludeDegradedProjects: !includeDegraded, elevated: elevateToWarning);
+                snapshot.Graph,
+                catList,
+                int.MaxValue,
+                parsedMinSeverity,
+                filter,
+                excludeDegradedProjects: !includeDegraded,
+                elevated: elevateToWarning,
+                maxPerRule: effectiveMaxPerRule,
+                excludeRules: excludeRuleSet,
+                profile: effectiveProfile);
             return McpResponseFormatter.Ok(McpResponseFormatter.FormatAnalyzerDiagnostics(
                 report, snapshot.Graph.LoadStatus, offset, clampedMax, summaryOnly,
                 snapshot.SnapshotId, snapshot.CapturedAt));
         }, cancellationToken);
 
-    [McpServerTool(Name = "inspect_symbol", Title = "Inspect Symbol", ReadOnly = false, Destructive = false, Idempotent = true, OpenWorld = false)]
-    [Description("Inspect a single type or method in detail: deduplicated node info, metrics (CC, cognitive complexity, LCOM4, coupling, custom metrics), location, outgoing dependencies, and incoming dependents.")]
+    [McpServerTool(Name = "inspect_symbol", Title = "Inspect Symbol", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
+    [Description("Inspect a type or method: metrics, top methods & LCOM4 clusters (for types), outgoing dependencies, and incoming dependents.")]
     public Task<CallToolResult> InspectSymbolAsync(
-        [Description("Path to .slnx, .sln, .csproj, .dll, .exe, or repository/subdirectory/binary directory.")] string path,
-        [Description("Full type/method name (e.g. 'ArchLens.Analysis.CycleDetector') or short class name.")] string symbol,
-        [Description("Optional comma-separated top-level fields to return (e.g. 'metrics,outgoingDependencies,incomingDependents' or 'all').")] string? fields = null,
-        [Description("Maximum outgoing/incoming dependencies to return per direction (default: 50, max: 200).")] int maxEdges = 50,
-        [Description("Zero-based pagination offset for outgoingDependencies (default: 0).")] int offset = 0,
-        [Description("Zero-based pagination offset for incomingDependents (default: 0, independent of 'offset').")] int? incomingOffset = null,
-        [Description("Set true to force a full reload from disk.")] bool refresh = false,
-        [Description("Include test projects in the graph (default: false; triggers separate cold extraction when enabled).")] bool includeTests = false,
-        [Description("Include method-level call graph nodes (default: false; first method-scope load takes ~10-60s on large solutions).")] bool includeMethods = false,
-        [Description("Optional target framework moniker for multi-targeted projects.")] string? targetFramework = null,
-        [Description("Optional extraction backend: 'auto' (default), 'roslyn', or 'il'.")] string? backend = null,
+        [Description("Target .slnx/.sln/.csproj/.dll/.exe or dir.")] string path,
+        [Description("Type/method full or short name.")] string symbol,
+        [Description("CSV fields or all.")] string? fields = null,
+        [Description("Max edges/direction (1-200).")] int maxEdges = 50,
+        int offset = 0,
+        int? incomingOffset = null,
+        bool refresh = false,
+        bool includeTests = false,
+        bool includeMethods = false,
+        string? targetFramework = null,
+        string? backend = null,
         CancellationToken cancellationToken = default) =>
         ExecuteSafeAsync(path, async () =>
         {
@@ -541,26 +585,27 @@ public sealed class ArchLensTools(
 
             using var plugins = LoadRepoPlugins(snapshot.Graph.RootPath, out _);
             var report = analyzer.InspectSymbol(snapshot.Graph, resolvedNode.Id, plugins.MetricCalculators)!;
-            return McpResponseFormatter.Ok(McpResponseFormatter.FormatSymbolInspection(report, snapshot.Graph.LoadStatus, fields, maxEdges, offset, incomingOffset));
+            return McpResponseFormatter.Ok(McpResponseFormatter.FormatSymbolInspection(
+                report, snapshot.Graph.LoadStatus, fields, maxEdges, offset, incomingOffset, snapshot.Graph));
         }, cancellationToken);
 
-    [McpServerTool(Name = "impact", Title = "Blast Radius Impact", ReadOnly = false, Destructive = false, Idempotent = true, OpenWorld = false)]
-    [Description("Analyze the transitive blast radius of modifying a type or method: direct and transitive consumers and affected projects. Auto-summarizes when totalTransitiveDependentsCount > 20 unless summaryOnly: false or maxItems is specified.")]
+    [McpServerTool(Name = "impact", Title = "Impact Analysis", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
+    [Description("Compute transitive blast radius of a type or method. Auto-summarizes with topDirectDependents when fan-in > 20.")]
     public Task<CallToolResult> AnalyzeImpactAsync(
-        [Description("Path to .slnx, .sln, .csproj, .dll, .exe, or repository/subdirectory/binary directory.")] string path,
-        [Description("Full type/method name or short class name.")] string symbol,
-        [Description("Maximum traversal depth (default: 4, max: 10).")] int maxDepth = 4,
-        [Description("Maximum impacted items to list (default: 40, max: 200; setting an explicit value disables auto-summary).")] int? maxItems = null,
-        [Description("Zero-based pagination offset (default: 0).")] int offset = 0,
-        [Description("Return only summary counts and affectedProjects without impactedNodes. Omit to auto-summarize when fan-in > 20; pass false for the full list.")] bool? summaryOnly = null,
-        [Description("Exclude DI registration / composition-root edges from dependents (default: true). Set false to include them categorized as 'registration'.")] bool excludeRegistrations = true,
-        [Description("Include test and test-support projects in dependents (default: false).")] bool includeTests = false,
-        [Description("Follow only strong structural edges (MethodCall, FieldOrProperty, Inherits, Implements, ObjectCreation) (default: false).")] bool strict = false,
-        [Description("Optional comma-separated fields for impactedNodes (e.g. 'project,distance,category,location').")] string? fields = null,
-        [Description("Set true to force a full reload from disk.")] bool refresh = false,
-        [Description("Include method-level call graph nodes (default: false; first method-scope load takes ~10-60s on large solutions).")] bool includeMethods = false,
-        [Description("Optional target framework moniker for multi-targeted projects.")] string? targetFramework = null,
-        [Description("Optional extraction backend: 'auto' (default), 'roslyn', or 'il'.")] string? backend = null,
+        [Description("Target .slnx/.sln/.csproj/.dll/.exe or dir.")] string path,
+        [Description("Type/method full or short name.")] string symbol,
+        [Description("Max depth (1-10).")] int maxDepth = 4,
+        [Description("Max items (1-200).")] int? maxItems = null,
+        int offset = 0,
+        bool? summaryOnly = null,
+        bool excludeRegistrations = true,
+        bool includeTests = false,
+        [Description("Strong structural edges only.")] bool strict = false,
+        [Description("CSV fields for impactedNodes.")] string? fields = null,
+        bool refresh = false,
+        bool includeMethods = false,
+        string? targetFramework = null,
+        string? backend = null,
         CancellationToken cancellationToken = default) =>
         ExecuteSafeAsync(path, async () =>
         {
@@ -611,36 +656,47 @@ public sealed class ArchLensTools(
             return McpResponseFormatter.Ok(McpResponseFormatter.FormatImpact(result, snapshot.Graph.LoadStatus, offset, clampedMax, effectiveSummaryOnly, fields, autoSummarized));
         }, cancellationToken);
 
-    [McpServerTool(Name = "diff", Title = "Diff Architecture Baseline", ReadOnly = false, Destructive = true, Idempotent = false, OpenWorld = false)]
-    [Description("Compare architectural health against a session or saved baseline. Both graphs are evaluated with the active rules. Cycle deltas follow the configured no_cycles scopes, or use actionable namespace cycles when no cycle rule is configured. Can also persist a new baseline.")]
+    [McpServerTool(Name = "diff", Title = "Diff Baseline", ReadOnly = false, Destructive = true, Idempotent = false, OpenWorld = false)]
+    [Description("Compare cycles, violations, complexity, and dead-code deltas against a git ref, baseline file, session, or local SQLite baseline. Can save or reset baselines.")]
     public Task<CallToolResult> DiffAgainstBaselineAsync(
-        [Description("Path to .slnx, .sln, .csproj, .dll, .exe, or repository/subdirectory/binary directory.")] string path,
-        [Description("Optional path to .archlens.yaml rule file.")] string? rulesPath = null,
-        [Description("Optional built-in architectural preset: 'clean-architecture', 'vertical-slice', 'modular-monolith', or 'ddd'.")] string? preset = null,
-        [Description("Optional root namespace prefix for presets (e.g. 'MyApp').")] string? rootNamespace = null,
-        [Description("Set true to reset the baseline to the newly loaded snapshot instead of comparing.")] bool resetBaseline = false,
-        [Description("Optional path to a saved .archlens-baseline.json file (auto-discovered if no in-memory baseline exists).")] string? baselineFile = null,
-        [Description("Set true to persist the current snapshot as .archlens-baseline.json on disk.")] bool saveBaseline = false,
-        [Description("Maximum new/resolved violations to return per list (default: 50, max: 200).")] int maxViolations = 50,
-        [Description("Zero-based pagination offset for newViolations / resolvedViolations (default: 0).")] int offset = 0,
-        [Description("Return only counts and deltas without cycle/violation arrays (default: false).")] bool summaryOnly = false,
-        [Description("Include test projects in the graph (default: false).")] bool includeTests = false,
-        [Description("Include method-level call graph nodes (auto-enabled if rules require method graph; first method-scope load takes ~10-60s on large solutions).")] bool includeMethods = false,
-        [Description("Allow saving or diffing against a degraded Roslyn workspace (default: false).")] bool includeDegraded = false,
-        [Description("Optional target framework moniker for multi-targeted projects.")] string? targetFramework = null,
-        [Description("Optional extraction backend: 'auto' (default), 'roslyn', or 'il'.")] string? backend = null,
+        [Description("Target .slnx/.sln/.csproj/.dll/.exe or dir.")] string path,
+        [Description("Path to .archlens.yaml.")] string? rulesPath = null,
+        [Description("Preset CSV.")] string? preset = null,
+        [Description("Root namespace for presets.")] string? rootNamespace = null,
+        [Description("Reset session/local baseline.")] bool resetBaseline = false,
+        [Description("Baseline .json file path.")] string? baselineFile = null,
+        [Description("Save baseline to disk and local cache.")] bool saveBaseline = false,
+        [Description("Max violations/list (1-200).")] int maxViolations = 50,
+        int offset = 0,
+        bool summaryOnly = false,
+        bool includeTests = false,
+        bool includeMethods = false,
+        bool includeDegraded = false,
+        string? targetFramework = null,
+        string? backend = null,
+        [Description("Git ref (e.g. HEAD, main, HEAD~1) for baseline.")] string? gitRef = null,
         CancellationToken cancellationToken = default) =>
         ExecuteSafeAsync(path, async () =>
         {
             RequirePositive(maxViolations, "maxViolations");
             RequireNonNegative(offset, "offset");
+            var hasGitRef = !string.IsNullOrWhiteSpace(gitRef);
             if (saveBaseline && resetBaseline)
             {
                 throw new ArgumentException("Cannot combine saveBaseline: true and resetBaseline: true in the same call. Pass only one.");
             }
             if (resetBaseline && !string.IsNullOrWhiteSpace(baselineFile))
             {
-                throw new ArgumentException("Cannot combine resetBaseline: true with baselineFile. Omit baselineFile to reset the in-memory session baseline, or use saveBaseline: true to overwrite a baseline file.");
+                throw new ArgumentException("Cannot combine resetBaseline: true with baselineFile. Omit baselineFile to reset the session/local baseline, or use saveBaseline: true to overwrite a baseline file.");
+            }
+            if (hasGitRef && (saveBaseline || resetBaseline || !string.IsNullOrWhiteSpace(baselineFile)))
+            {
+                throw new ArgumentException("Cannot combine 'gitRef' with saveBaseline, resetBaseline, or baselineFile.");
+            }
+            if (hasGitRef)
+            {
+                GitWorktreeBaselineExtractor.ValidateGitRef(gitRef!);
+                EnsureRoslynBackendForGitRef(path, backend);
             }
 
             // Validate explicit baselineFile (and saveBaseline target path) BEFORE loading the workspace so a failed diff never triggers extraction or establishes an implicit baseline.
@@ -697,19 +753,29 @@ public sealed class ArchLensTools(
                 RulesRequireMethodGraph(baseRules) ||
                 explicitBaseline?.Graph.MethodsIncluded == true;
             var baseOpts = new ExtractionOptions(IncludeTestProjects: includeTests, IncludeMethods: baseNeedsMethods, TargetFramework: NormalizeTfm(targetFramework), Backend: backend);
-            var hasExplicitSessionBaseline = !saveBaseline && !resetBaseline && explicitBaseline is null &&
+            var hasExplicitSessionBaseline = !hasGitRef && !saveBaseline && !resetBaseline && explicitBaseline is null &&
                 sessions.HasExplicitBaseline(path, baseOpts);
 
             ArchitectureSnapshot? discoveredBaseline = null;
             string? discoveredBaselinePath = null;
-            if (explicitBaseline is null && !saveBaseline && !resetBaseline && !hasExplicitSessionBaseline &&
+            if (!hasGitRef && explicitBaseline is null && !saveBaseline && !resetBaseline && !hasExplicitSessionBaseline &&
                 (BaselineStore.DiscoverBaselineFile(workspaceRoot) ?? BaselineStore.DiscoverBaselineFile(path)) is { } discPath)
             {
                 discoveredBaseline = BaselineStore.Load(discPath);
                 discoveredBaselinePath = discPath;
             }
 
-            var needsMethods = baseNeedsMethods || discoveredBaseline?.Graph.MethodsIncluded == true;
+            ArchitectureSnapshot? persistedBaseline = null;
+            string? persistedSavedAt = null;
+            string? persistedGitHead = null;
+            if (!hasGitRef && explicitBaseline is null && !saveBaseline && !resetBaseline && !hasExplicitSessionBaseline && discoveredBaseline is null)
+            {
+                sessions.TryGetPersistentBaseline(path, baseOpts, out persistedBaseline, out persistedSavedAt, out persistedGitHead);
+            }
+
+            var needsMethods = baseNeedsMethods ||
+                discoveredBaseline?.Graph.MethodsIncluded == true ||
+                persistedBaseline?.Graph.MethodsIncluded == true;
             var opts = baseNeedsMethods == needsMethods
                 ? baseOpts
                 : baseOpts with { IncludeMethods = needsMethods };
@@ -743,11 +809,12 @@ public sealed class ArchLensTools(
                     !string.IsNullOrWhiteSpace(baselineFile) ? baselineFile : BaselineStore.DefaultFileName,
                     current.Graph.RootPath);
                 BaselineStore.Save(savePath, current);
-                sessions.SetBaseline(path, current, opts);
+                sessions.SavePersistentBaseline(path, current, opts, GitWorktreeBaselineExtractor.TryGetGitHeadSha(path));
                 return McpResponseFormatter.Ok(new
                 {
                     status = "baseline_saved",
                     baselineFile = savePath,
+                    baselineSource = savePath,
                     snapshotId = current.SnapshotId,
                     capturedAt = current.CapturedAt,
                     loadStatus = McpResponseFormatter.FormatCompactLoadStatus(current.Graph.LoadStatus)
@@ -756,19 +823,37 @@ public sealed class ArchLensTools(
 
             if (resetBaseline)
             {
-                sessions.SetBaseline(path, current, opts);
+                sessions.SavePersistentBaseline(path, current, opts, GitWorktreeBaselineExtractor.TryGetGitHeadSha(path));
+                var existingDiskBaseline = BaselineStore.DiscoverBaselineFile(workspaceRoot) ?? BaselineStore.DiscoverBaselineFile(path);
+                var resetNote = existingDiskBaseline is not null
+                    ? $"Session and local-cache baseline reset. Note: '{existingDiskBaseline}' still exists on disk and will be preferred after restart unless overwritten with saveBaseline: true."
+                    : null;
                 return McpResponseFormatter.Ok(new
                 {
                     status = "baseline_set",
+                    baselineSource = "local-cache",
                     snapshotId = current.SnapshotId,
                     capturedAt = current.CapturedAt,
+                    note = resetNote,
                     loadStatus = McpResponseFormatter.FormatCompactLoadStatus(current.Graph.LoadStatus)
                 });
             }
 
             ArchitectureSnapshot? baseline = null;
             string baselineSource = "session";
-            if (explicitBaseline is not null)
+            if (hasGitRef)
+            {
+                var (gitBaseline, resolvedSha) = await GitWorktreeBaselineExtractor.ExtractAsync(
+                    path,
+                    gitRef!,
+                    opts,
+                    persistentCache,
+                    cancellationToken: cancellationToken);
+                baseline = gitBaseline;
+                var shortSha = resolvedSha.Length >= 8 ? resolvedSha[..8] : resolvedSha;
+                baselineSource = $"git:{gitRef!.Trim()} ({shortSha})";
+            }
+            else if (explicitBaseline is not null)
             {
                 baseline = explicitBaseline;
                 baselineSource = explicitBaselinePath!;
@@ -782,6 +867,15 @@ public sealed class ArchLensTools(
                 baseline = discoveredBaseline;
                 baselineSource = discoveredBaselinePath!;
             }
+            else if (persistedBaseline is not null)
+            {
+                baseline = persistedBaseline;
+                baselineSource = persistedGitHead is { Length: >= 8 }
+                    ? $"local-cache ({persistedGitHead[..8]})"
+                    : persistedSavedAt is not null
+                        ? $"local-cache (saved {persistedSavedAt})"
+                        : "local-cache";
+            }
             else if (existingSessionBaseline is not null &&
                      (existingSessionBaseline.RuleConfigurationFingerprint is not null ||
                       !string.Equals(existingSessionBaseline.SnapshotId, current.SnapshotId, StringComparison.Ordinal)))
@@ -791,10 +885,11 @@ public sealed class ArchLensTools(
 
             if (baseline is null)
             {
-                sessions.SetBaseline(path, current, opts);
+                sessions.SavePersistentBaseline(path, current, opts, GitWorktreeBaselineExtractor.TryGetGitHeadSha(path));
                 return McpResponseFormatter.Ok(new
                 {
                     status = "baseline_set",
+                    baselineSource = "local-cache",
                     snapshotId = current.SnapshotId,
                     capturedAt = current.CapturedAt,
                     loadStatus = McpResponseFormatter.FormatCompactLoadStatus(current.Graph.LoadStatus)
@@ -823,12 +918,64 @@ public sealed class ArchLensTools(
                 plugins.MetricCalculators,
                 plugins.EntryPointDetectors.Count > 0 ? plugins.EntryPointDetectors : null,
                 excludeDegradedProjects: !includeDegraded,
-                rootNamespace: effectiveRootNamespace);
+                rootNamespace: effectiveRootNamespace,
+                baselineSource: baselineSource);
             var identicalSnapshot = string.Equals(baseline.SnapshotId, current.SnapshotId, StringComparison.Ordinal);
             var scopeWarning = BaselineStore.GetScopeMismatchWarning(baseline, current);
             return McpResponseFormatter.Ok(McpResponseFormatter.FormatDiff(
                 source, baselineSource, identicalSnapshot, allDiags, diff, current.Graph.LoadStatus, scopeWarning, offset, maxViolations, summaryOnly));
         }, cancellationToken);
+
+    private static void EnsureRoslynBackendForGitRef(string path, string? backend)
+    {
+        if (!string.IsNullOrWhiteSpace(backend) &&
+            (backend.Trim().Equals("il", StringComparison.OrdinalIgnoreCase) ||
+             backend.Trim().Equals("metadata", StringComparison.OrdinalIgnoreCase)))
+        {
+            throw new NotSupportedException(
+                "diff with gitRef requires Roslyn source extraction (backend 'roslyn' or 'auto'): IL backend cannot extract baselines from git refs.");
+        }
+
+        EnsureSourceTargetForRoslynOnlyTool(path, "diff with gitRef", "git-ref baselines require a C# source target (.slnx, .sln, .csproj, or source directory)");
+    }
+
+    private static string ResolveAnalyzerProfile(
+        string? explicitProfile,
+        IReadOnlyList<string>? categories,
+        string? minSeverity,
+        bool elevateToWarning)
+    {
+        if (!string.IsNullOrWhiteSpace(explicitProfile))
+        {
+            return explicitProfile.Trim().ToLowerInvariant() switch
+            {
+                "architectural" or "arch" => "architectural",
+                "project" => "project",
+                "all" or "default" => "all",
+                _ => throw new ArgumentException(
+                    $"Unknown analyzer profile '{explicitProfile}'. Supported profiles: 'architectural', 'project', 'all'.",
+                    nameof(explicitProfile))
+            };
+        }
+
+        if (categories is null && minSeverity is null && !elevateToWarning)
+        {
+            return "architectural";
+        }
+
+        return "project";
+    }
+
+    private static HashSet<string>? ParseRuleIdSet(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return null;
+        }
+
+        var items = raw.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        return items.Length == 0 ? null : new HashSet<string>(items, StringComparer.OrdinalIgnoreCase);
+    }
 
     private static void EnsureRoslynBackendForAnalyzers(string path, string? backend, string featureName)
     {
@@ -918,9 +1065,10 @@ public sealed class ArchLensTools(
 
     private static string ResolveWorkspaceBaselineSavePath(string baselineFile, string workspaceRoot)
     {
-        var fullSavePath = Path.IsPathRooted(baselineFile)
-            ? Path.GetFullPath(baselineFile)
-            : Path.GetFullPath(Path.Combine(workspaceRoot, baselineFile));
+        var isRelative = !Path.IsPathRooted(baselineFile);
+        var fullSavePath = isRelative
+            ? Path.GetFullPath(Path.Combine(workspaceRoot, baselineFile))
+            : Path.GetFullPath(baselineFile);
 
         if (!fullSavePath.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
         {
@@ -933,18 +1081,51 @@ public sealed class ArchLensTools(
             throw new ArgumentException($"Parameter 'baselineFile' must resolve to a '.json' file when saving a baseline (resolved '{canonicalSavePath}').");
         }
 
-        if (!string.IsNullOrWhiteSpace(workspaceRoot))
+        var comparison = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+
+        static bool IsInsideRoot(string path, string root, StringComparison cmp)
         {
-            var canonicalRoot = ResolveCanonicalPath(workspaceRoot);
+            if (string.IsNullOrWhiteSpace(root)) return false;
+            var canonicalRoot = ResolveCanonicalPath(root);
             var rootWithSep = canonicalRoot.EndsWith(Path.DirectorySeparatorChar)
                 ? canonicalRoot
                 : canonicalRoot + Path.DirectorySeparatorChar;
-            var comparison = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
-                ? StringComparison.OrdinalIgnoreCase
-                : StringComparison.Ordinal;
-            if (!canonicalSavePath.StartsWith(rootWithSep, comparison))
+            return path.StartsWith(rootWithSep, cmp);
+        }
+
+        if (!string.IsNullOrWhiteSpace(workspaceRoot))
+        {
+            // Relative paths and paths starting inside the workspace must stay inside the workspace (blocks symlink/traversal escapes).
+            if (isRelative || IsInsideRoot(fullSavePath, workspaceRoot, comparison))
             {
-                throw new ArgumentException($"Parameter 'baselineFile' must resolve inside the target workspace '{canonicalRoot}' when saving a baseline via MCP.");
+                if (!IsInsideRoot(canonicalSavePath, workspaceRoot, comparison))
+                {
+                    var canonicalRoot = ResolveCanonicalPath(workspaceRoot);
+                    throw new ArgumentException($"Parameter 'baselineFile' must resolve inside the target workspace '{canonicalRoot}' when saving a baseline via MCP.");
+                }
+                return canonicalSavePath;
+            }
+
+            // Explicit absolute paths outside the workspace are allowed only inside ArchLens's dedicated local-cache or temp directories.
+            var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            var archLensCacheDir = !string.IsNullOrWhiteSpace(localAppData)
+                ? Path.Combine(localAppData, "ArchLens")
+                : null;
+            var archLensTempDir = Path.Combine(Path.GetTempPath(), "ArchLens");
+
+            var inAllowedExternal =
+                (archLensCacheDir is not null &&
+                 IsInsideRoot(fullSavePath, archLensCacheDir, comparison) &&
+                 IsInsideRoot(canonicalSavePath, archLensCacheDir, comparison)) ||
+                (IsInsideRoot(fullSavePath, archLensTempDir, comparison) &&
+                 IsInsideRoot(canonicalSavePath, archLensTempDir, comparison));
+
+            if (!inAllowedExternal)
+            {
+                var canonicalRoot = ResolveCanonicalPath(workspaceRoot);
+                throw new ArgumentException($"Parameter 'baselineFile' must resolve inside the target workspace '{canonicalRoot}' or ArchLens's local cache/temp directory when saving a baseline via MCP.");
             }
         }
 
@@ -1108,7 +1289,7 @@ public sealed class ArchLensTools(
             var presetTokens = preset.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
             if (presetTokens.Length == 0)
             {
-                throw new ArgumentException("Parameter 'preset' cannot be empty. Supported presets: clean-architecture, vertical-slice, modular-monolith, ddd.");
+                throw new ArgumentException("Parameter 'preset' cannot be empty. Supported presets: clean-architecture, vertical-slice, modular-monolith, ddd, library, minimal.");
             }
             presetTokensList = presetTokens.ToList();
             var seenPresets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
