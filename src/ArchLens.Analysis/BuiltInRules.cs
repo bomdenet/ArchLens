@@ -8,6 +8,7 @@ public sealed class ForbidDependencyRule : IArchitectureRule
     private readonly IReadOnlyList<string> _fromPatterns;
     private readonly IReadOnlyList<string> _forbiddenTargets;
     private readonly IReadOnlyList<string>? _excludeFromPatterns;
+    private readonly IReadOnlyList<string>? _excludeToPatterns;
     private readonly IReadOnlyList<string>? _fromProjectPatterns;
     private readonly IReadOnlyList<string>? _toProjectPatterns;
     private readonly IReadOnlyList<string>? _excludeFromProjectPatterns;
@@ -22,9 +23,10 @@ public sealed class ForbidDependencyRule : IArchitectureRule
         IReadOnlyList<string>? excludeFromPatterns = null,
         IReadOnlyList<string>? fromProjectPatterns = null,
         IReadOnlyList<string>? toProjectPatterns = null,
-        IReadOnlyList<string>? excludeFromProjectPatterns = null)
+        IReadOnlyList<string>? excludeFromProjectPatterns = null,
+        IReadOnlyList<string>? excludeToPatterns = null)
         : this(id, name, description, severity, [fromPattern], forbiddenTargets, excludeFromPatterns,
-            fromProjectPatterns, toProjectPatterns, excludeFromProjectPatterns)
+            fromProjectPatterns, toProjectPatterns, excludeFromProjectPatterns, excludeToPatterns)
     {
     }
 
@@ -38,7 +40,8 @@ public sealed class ForbidDependencyRule : IArchitectureRule
         IReadOnlyList<string>? excludeFromPatterns = null,
         IReadOnlyList<string>? fromProjectPatterns = null,
         IReadOnlyList<string>? toProjectPatterns = null,
-        IReadOnlyList<string>? excludeFromProjectPatterns = null)
+        IReadOnlyList<string>? excludeFromProjectPatterns = null,
+        IReadOnlyList<string>? excludeToPatterns = null)
     {
         Id = id;
         Name = name;
@@ -47,6 +50,7 @@ public sealed class ForbidDependencyRule : IArchitectureRule
         _fromPatterns = fromPatterns;
         _forbiddenTargets = forbiddenTargets;
         _excludeFromPatterns = excludeFromPatterns;
+        _excludeToPatterns = excludeToPatterns;
         _fromProjectPatterns = fromProjectPatterns;
         _toProjectPatterns = toProjectPatterns;
         _excludeFromProjectPatterns = excludeFromProjectPatterns;
@@ -85,6 +89,7 @@ public sealed class ForbidDependencyRule : IArchitectureRule
         {
             if (hasTargetNamespaces && !GlobMatcher.MatchesAny(node.FullName, _forbiddenTargets)) continue;
             if (hasTargetProjects && !GlobMatcher.MatchesAny(node.ProjectName, _toProjectPatterns!)) continue;
+            if (_excludeToPatterns is { Count: > 0 } && GlobMatcher.MatchesAny(node.FullName, _excludeToPatterns)) continue;
             count++;
         }
         return count;
@@ -154,6 +159,11 @@ public sealed class ForbidDependencyRule : IArchitectureRule
             }
 
             if (_excludeFromProjectPatterns is { Count: > 0 } && GlobMatcher.MatchesAny(from.ProjectName, _excludeFromProjectPatterns))
+            {
+                continue;
+            }
+
+            if (_excludeToPatterns is { Count: > 0 } && GlobMatcher.MatchesAny(to.FullName, _excludeToPatterns))
             {
                 continue;
             }
@@ -433,6 +443,18 @@ public sealed class NoCyclesRule(
             if (cycle.Nodes.Count > pathDistinctCount)
             {
                 details["allNodes"] = string.Join(", ", cycle.Nodes);
+            }
+            if (cycle.SampleEdges is { Count: > 0 })
+            {
+                var encodedEdges = cycle.SampleEdges
+                    .Where(e => e.Location is not null && !string.IsNullOrWhiteSpace(e.Location.FilePath))
+                    .Take(8)
+                    .Select(e => $"{e.FromType}->{e.ToType}@{e.Location!.FilePath}|{e.Location.Line}|{e.Location.Column}")
+                    .ToList();
+                if (encodedEdges.Count > 0)
+                {
+                    details["sampleEdges"] = string.Join("\n", encodedEdges);
+                }
             }
 
             yield return new RuleViolation(

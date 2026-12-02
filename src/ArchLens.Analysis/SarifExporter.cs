@@ -1,4 +1,7 @@
+using System.Globalization;
 using System.Reflection;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using ArchLens.Model;
@@ -40,18 +43,17 @@ public static class SarifExporter
         var violationList = violations?.ToList() ?? [];
         var diagList = analyzerDiagnostics?.ToList() ?? [];
         var hasRootBase = !string.IsNullOrWhiteSpace(rootPath);
-        Dictionary<string, SarifArtifactLocation>? originalUriBaseIds = null;
-        if (hasRootBase)
-        {
-            var baseUri = ToDirectoryUri(rootPath!);
-            if (baseUri is not null)
+
+        // Per SARIF 2.1.0 §3.14.14, describe SRCROOT without leaking local absolute user-home paths.
+        Dictionary<string, SarifArtifactLocation>? originalUriBaseIds = hasRootBase
+            ? new Dictionary<string, SarifArtifactLocation>(StringComparer.Ordinal)
             {
-                originalUriBaseIds = new Dictionary<string, SarifArtifactLocation>(StringComparer.Ordinal)
-                {
-                    ["SRCROOT"] = new SarifArtifactLocation(baseUri)
-                };
+                ["SRCROOT"] = new SarifArtifactLocation(
+                    Uri: null,
+                    UriBaseId: null,
+                    Description: new SarifMessage("Workspace root directory"))
             }
-        }
+            : null;
 
         var rulesById = new Dictionary<string, SarifReportingDescriptor>(StringComparer.Ordinal);
 
@@ -90,22 +92,38 @@ public static class SarifExporter
             ruleIndexById[orderedRules[i].Id] = i;
         }
 
+        var uriBaseId = originalUriBaseIds is not null ? "SRCROOT" : null;
         var results = new List<SarifResult>(violationList.Count + diagList.Count);
         var seenResultKeys = new HashSet<(string RuleId, string Level, string Message, string? Uri, int Line, int Col, string? Project)>();
 
-        void TryAddResult(string ruleId, string level, string message, SourceLocation? loc, string? projectName = null)
+        void TryAddResult(
+            string ruleId,
+            string level,
+            string message,
+            SourceLocation? loc,
+            string? nodeId,
+            string? targetNodeId,
+            string? projectName = null,
+            List<SarifLocation>? relatedLocations = null)
         {
-            var locations = BuildLocations(loc, originalUriBaseIds is not null ? "SRCROOT" : null, rootPath);
+            var locations = BuildLocations(loc, uriBaseId, rootPath);
             var firstLoc = locations?[0].PhysicalLocation;
+            var locationFile = firstLoc?.ArtifactLocation.Uri ?? string.Empty;
             var key = (ruleId, level, message, firstLoc?.ArtifactLocation.Uri, firstLoc?.Region.StartLine ?? 0, firstLoc?.Region.StartColumn ?? 0, projectName);
             if (seenResultKeys.Add(key))
             {
+                var fingerprint = ComputePartialFingerprint(ruleId, nodeId, targetNodeId, locationFile);
                 results.Add(new SarifResult(
                     RuleId: ruleId,
                     RuleIndex: ruleIndexById[ruleId],
                     Level: level,
                     Message: new SarifMessage(message),
                     Locations: locations,
+                    PartialFingerprints: new Dictionary<string, string>(StringComparer.Ordinal)
+                    {
+                        ["archlens/v1"] = fingerprint
+                    },
+                    RelatedLocations: relatedLocations is { Count: > 0 } ? relatedLocations : null,
                     Properties: string.IsNullOrWhiteSpace(projectName)
                         ? null
                         : new Dictionary<string, string> { ["project"] = projectName }));
@@ -114,13 +132,29 @@ public static class SarifExporter
 
         foreach (var v in violationList)
         {
-            TryAddResult(v.RuleId, MapLevel(v.Severity), v.Message, v.Location);
+            var relatedLocations = BuildCycleRelatedLocations(v, uriBaseId, rootPath);
+            TryAddResult(
+                v.RuleId,
+                MapLevel(v.Severity),
+                v.Message,
+                v.Location,
+                v.NodeId,
+                v.TargetNodeId,
+                projectName: null,
+                relatedLocations: relatedLocations);
         }
 
         foreach (var d in diagList)
         {
             var effectiveRuleId = violationRuleIds.Contains(d.Id) ? $"analyzer:{d.Id}" : d.Id;
-            TryAddResult(effectiveRuleId, MapLevel(d.Severity), d.Message, d.Location, d.ProjectName);
+            TryAddResult(
+                effectiveRuleId,
+                MapLevel(d.Severity),
+                d.Message,
+                d.Location,
+                nodeId: d.ProjectName,
+                targetNodeId: null,
+                projectName: d.ProjectName);
         }
 
         var notifications = new List<SarifNotification>();
@@ -139,11 +173,12 @@ public static class SarifExporter
             }
         }
 
-        List<SarifInvocation>? invocations = (!executionSuccessful || notifications.Count > 0)
-            ? [new SarifInvocation(
+        List<SarifInvocation> invocations =
+        [
+            new SarifInvocation(
                 ExecutionSuccessful: executionSuccessful,
-                ToolExecutionNotifications: notifications.Count > 0 ? notifications : null)]
-            : null;
+                ToolExecutionNotifications: notifications.Count > 0 ? notifications : null)
+        ];
 
         var log = new SarifLog(
             Schema: SarifSchema,
@@ -165,6 +200,97 @@ public static class SarifExporter
         return JsonSerializer.Serialize(log, JsonOptions);
     }
 
+    private static string ComputePartialFingerprint(
+        string ruleId,
+        string? nodeId,
+        string? targetNodeId,
+        string? locationFile)
+    {
+        var input = $"{ruleId}|{nodeId ?? string.Empty}|{targetNodeId ?? string.Empty}|{locationFile ?? string.Empty}";
+        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(input));
+        return Convert.ToHexString(hash.AsSpan(0, 8)).ToLowerInvariant();
+    }
+
+    private static List<SarifLocation>? BuildCycleRelatedLocations(
+        RuleViolation violation,
+        string? uriBaseId,
+        string? rootPath)
+    {
+        var entries = new List<(string Label, SourceLocation Location)>();
+
+        if (violation.Details is not null &&
+            violation.Details.TryGetValue("sampleEdges", out var rawSampleEdges) &&
+            !string.IsNullOrWhiteSpace(rawSampleEdges))
+        {
+            foreach (var line in rawSampleEdges.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+            {
+                var atIdx = line.LastIndexOf('@');
+                if (atIdx <= 0 || atIdx >= line.Length - 1) continue;
+                var label = line[..atIdx].Trim();
+                var locSpec = line[(atIdx + 1)..];
+                var parts = locSpec.Split('|');
+                if (parts.Length >= 2 &&
+                    !string.IsNullOrWhiteSpace(parts[0]) &&
+                    int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out var lineNum))
+                {
+                    var col = parts.Length >= 3 && int.TryParse(parts[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedCol)
+                        ? parsedCol
+                        : 1;
+                    entries.Add((label, new SourceLocation(parts[0], lineNum, col)));
+                }
+            }
+        }
+        else if (violation.Details is not null &&
+                 (violation.Details.ContainsKey("cycleKey") || violation.Details.ContainsKey("cyclePath")) &&
+                 !string.IsNullOrWhiteSpace(violation.Message))
+        {
+            var edgesIdx = violation.Message.IndexOf("| Edges:", StringComparison.Ordinal);
+            if (edgesIdx >= 0)
+            {
+                var edgesPart = violation.Message[(edgesIdx + "| Edges:".Length)..];
+                foreach (var seg in edgesPart.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                {
+                    var openParen = seg.LastIndexOf('(');
+                    var closeParen = seg.EndsWith(')') ? seg.Length - 1 : -1;
+                    if (openParen <= 0 || closeParen <= openParen) continue;
+
+                    var label = seg[..openParen].Trim();
+                    var locText = seg[(openParen + 1)..closeParen].Trim();
+                    var lastColon = locText.LastIndexOf(':');
+                    if (lastColon <= 0 || lastColon >= locText.Length - 1) continue;
+                    var filePath = locText[..lastColon].Trim();
+                    if (int.TryParse(locText[(lastColon + 1)..], NumberStyles.Integer, CultureInfo.InvariantCulture, out var lineNum))
+                    {
+                        entries.Add((label, new SourceLocation(filePath, lineNum, 1)));
+                    }
+                }
+            }
+        }
+
+        if (entries.Count == 0)
+        {
+            return null;
+        }
+
+        var related = new List<SarifLocation>(entries.Count);
+        var seen = new HashSet<(string Uri, int Line, int Col, string Label)>(EqualityComparer<(string, int, int, string)>.Default);
+        var nextId = 1;
+        foreach (var (label, loc) in entries)
+        {
+            var physical = BuildPhysicalLocation(loc, uriBaseId, rootPath);
+            if (physical is null) continue;
+            var key = (physical.ArtifactLocation.Uri ?? string.Empty, physical.Region.StartLine, physical.Region.StartColumn, label);
+            if (!seen.Add(key)) continue;
+
+            related.Add(new SarifLocation(
+                PhysicalLocation: physical,
+                Id: nextId++,
+                Message: new SarifMessage($"Cycle edge: {label}")));
+        }
+
+        return related.Count > 0 ? related : null;
+    }
+
     private static string MapLevel(RuleSeverity severity) => severity switch
     {
         RuleSeverity.Error => "error",
@@ -173,6 +299,12 @@ public static class SarifExporter
     };
 
     private static List<SarifLocation>? BuildLocations(SourceLocation? loc, string? uriBaseId, string? rootPath)
+    {
+        var physical = BuildPhysicalLocation(loc, uriBaseId, rootPath);
+        return physical is null ? null : [new SarifLocation(physical)];
+    }
+
+    private static SarifPhysicalLocation? BuildPhysicalLocation(SourceLocation? loc, string? uriBaseId, string? rootPath)
     {
         if (loc is null || string.IsNullOrWhiteSpace(loc.FilePath))
         {
@@ -229,30 +361,9 @@ public static class SarifExporter
         }
 
         var uri = EncodeArtifactUri(effectivePath);
-        return
-        [
-            new SarifLocation(
-                new SarifPhysicalLocation(
-                    new SarifArtifactLocation(uri, Path.IsPathRooted(effectivePath) ? null : effectiveBaseId),
-                    new SarifRegion(Math.Max(1, loc.Line), Math.Max(1, loc.Column))))
-        ];
-    }
-
-    private static string? ToDirectoryUri(string rootPath)
-    {
-        try
-        {
-            var full = Path.GetFullPath(rootPath);
-            if (!full.EndsWith(Path.DirectorySeparatorChar) && !full.EndsWith(Path.AltDirectorySeparatorChar))
-            {
-                full += Path.DirectorySeparatorChar;
-            }
-            return new Uri(full).AbsoluteUri;
-        }
-        catch
-        {
-            return null;
-        }
+        return new SarifPhysicalLocation(
+            new SarifArtifactLocation(uri, Path.IsPathRooted(effectivePath) ? null : effectiveBaseId),
+            new SarifRegion(Math.Max(1, loc.Line), Math.Max(1, loc.Column)));
     }
 
     /// <summary>
@@ -319,15 +430,23 @@ public static class SarifExporter
         string Level,
         SarifMessage Message,
         List<SarifLocation>? Locations,
+        Dictionary<string, string>? PartialFingerprints = null,
+        List<SarifLocation>? RelatedLocations = null,
         Dictionary<string, string>? Properties = null);
 
     private sealed record SarifMessage(string Text);
 
-    private sealed record SarifLocation(SarifPhysicalLocation PhysicalLocation);
+    private sealed record SarifLocation(
+        SarifPhysicalLocation PhysicalLocation,
+        int? Id = null,
+        SarifMessage? Message = null);
 
     private sealed record SarifPhysicalLocation(SarifArtifactLocation ArtifactLocation, SarifRegion Region);
 
-    private sealed record SarifArtifactLocation(string Uri, string? UriBaseId = null);
+    private sealed record SarifArtifactLocation(
+        string? Uri = null,
+        string? UriBaseId = null,
+        SarifMessage? Description = null);
 
     private sealed record SarifRegion(int StartLine, int StartColumn);
 }

@@ -8,10 +8,10 @@ namespace ArchLens.Analysis;
 /// <summary>
 /// Generates a self-contained static HTML architecture report featuring:
 /// - KPI summary cards
-/// - Dependency Structure Matrix (DSM) with cycle highlighting
-/// - Top hotspots table (Cyclomatic, Cognitive, LCOM4, Coupling, LOC)
+/// - Dependency Structure Matrix (DSM) with sticky headers, hover cross-hair, and cycle highlighting
+/// - Sortable top hotspots table (Cyclomatic, Cognitive, Peak Method, LCOM4, Coupling, LOC)
 /// - Inline SVG metrics trend comparison (when a baseline snapshot is provided)
-/// - Rule violations, DI captive dependencies, and dead code candidates.
+/// - Rule violations, Roslyn analyzers summary, DI analysis, dead code candidates, and suppressed/acknowledged findings.
 /// </summary>
 public static class HtmlReportGenerator
 {
@@ -25,7 +25,8 @@ public static class HtmlReportGenerator
         NodeKind matrixScope = NodeKind.Namespace,
         int maxMatrixNodes = 35,
         IEnumerable<ICustomMetricCalculator>? extraMetricCalculators = null,
-        IEnumerable<IEntryPointDetector>? extraEntryPointDetectors = null)
+        IEnumerable<IEntryPointDetector>? extraEntryPointDetectors = null,
+        AnalyzerDiagnosticsReport? analyzerReport = null)
     {
         var extraCalcs = extraMetricCalculators?.ToList();
         var extraDetectors = extraEntryPointDetectors?.ToList();
@@ -33,6 +34,11 @@ public static class HtmlReportGenerator
         var overview = analyzer.GetOverview(snapshot);
         var hotspotSortBy = snapshot.Graph.LoadStatus?.Approximate == true ? "complexity" : "cognitive";
         var hotspots = analyzer.GetHotspots(snapshot.Graph, sortBy: hotspotSortBy, scope: NodeKind.Type, topN: 25, extraMetricCalculators: extraCalcs);
+        var effectiveAnalyzerReport = analyzerReport ??
+            (snapshot.Graph.AnalyzerDiagnostics.Count > 0
+                ? analyzer.GetAnalyzerDiagnostics(snapshot.Graph)
+                : null);
+
         var dsmScope = matrixScope is NodeKind.Project or NodeKind.Namespace or NodeKind.Type ? matrixScope : NodeKind.Namespace;
         var adj = snapshot.Graph.BuildAdjacency(dsmScope);
         var rawCycles = CycleDetector.FindCycles(snapshot.Graph, dsmScope);
@@ -64,11 +70,7 @@ public static class HtmlReportGenerator
             ? analyzer.DiffSnapshots(baselineSnapshot, snapshot, rulesForDiff, extraCalcs, extraDetectors)
             : null;
 
-        var titleTarget = Path.GetFileName(snapshot.TargetPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
-        if (string.IsNullOrWhiteSpace(titleTarget))
-        {
-            titleTarget = snapshot.TargetPath;
-        }
+        var titleTarget = ExtractTargetBasename(snapshot.TargetPath);
 
         var sb = new StringBuilder(16384);
         sb.AppendLine("<!DOCTYPE html>");
@@ -85,8 +87,8 @@ public static class HtmlReportGenerator
 
         var isDegraded = snapshot.Graph.LoadStatus is { Degraded: true };
         sb.AppendLine("  <header>");
-        sb.AppendLine($"    <h1>ArchLens Architecture Report</h1>");
-        sb.AppendLine($"    <p class=\"meta\">Target: <code>{Esc(snapshot.TargetPath)}</code> &bull; Snapshot: <code>{Esc(snapshot.SnapshotId)}</code> &bull; Captured: {Esc(snapshot.CapturedAt.ToUniversalTime().ToString("yyyy-MM-dd HH:mm:ss 'UTC'", CultureInfo.InvariantCulture))}</p>");
+        sb.AppendLine("    <h1>ArchLens Architecture Report</h1>");
+        sb.AppendLine($"    <p class=\"meta\">Target: <code>{Esc(titleTarget)}</code> &bull; Snapshot: <code>{Esc(snapshot.SnapshotId)}</code> &bull; Captured: {Esc(snapshot.CapturedAt.ToUniversalTime().ToString("yyyy-MM-dd HH:mm:ss 'UTC'", CultureInfo.InvariantCulture))}</p>");
         sb.AppendLine("  </header>");
 
         if (snapshot.Graph.LoadStatus is { Degraded: true } loadStatus)
@@ -103,14 +105,14 @@ public static class HtmlReportGenerator
             sb.AppendLine("  </section>");
         }
 
-        AppendKpiGrid(sb, overview, rulesReport, diReport, deadCodeReport);
+        AppendKpiGrid(sb, overview, rulesReport, diReport, deadCodeReport, effectiveAnalyzerReport);
 
         if (diff is not null && baselineSnapshot is not null)
         {
             AppendTrendSvgSection(sb, baselineSnapshot, snapshot, diff);
         }
 
-        AppendDependencyMatrix(sb, dsmScope, matrixNodes, adj, cycleEdgeSet);
+        AppendDependencyMatrix(sb, dsmScope, matrixNodes, adj, cycleEdgeSet, adj.Count);
         AppendHotspotsTable(sb, hotspots);
 
         if (rulesReport is not null)
@@ -118,15 +120,26 @@ public static class HtmlReportGenerator
             AppendViolationsSection(sb, rulesReport, isDegraded);
         }
 
-        if (diReport is { CaptiveDependencyCount: > 0 })
+        if (effectiveAnalyzerReport is { TotalDiagnostics: > 0 })
         {
-            AppendCaptiveDiSection(sb, diReport);
+            AppendAnalyzersSection(sb, effectiveAnalyzerReport);
         }
 
-        if (deadCodeReport is { UnreferencedCount: > 0 })
+        if (diReport is not null &&
+            (diReport.CaptiveDependencyCount > 0 || diReport.SingleImplementationCount > 0 || diReport.RegistrationCount > 0))
+        {
+            AppendDiSection(sb, diReport);
+        }
+
+        if (deadCodeReport is not null &&
+            (deadCodeReport.UnreferencedCount > 0 ||
+             (deadCodeReport.TestOnlyCount ?? 0) > 0 ||
+             !string.IsNullOrWhiteSpace(deadCodeReport.Note)))
         {
             AppendDeadCodeSection(sb, deadCodeReport);
         }
+
+        AppendSuppressedAndAcknowledgedSection(sb, overview, rulesReport, deadCodeReport);
 
         sb.AppendLine("</main>");
         AppendClientScript(sb);
@@ -135,36 +148,62 @@ public static class HtmlReportGenerator
         return sb.ToString();
     }
 
+    private static string ExtractTargetBasename(string targetPath)
+    {
+        if (string.IsNullOrWhiteSpace(targetPath))
+        {
+            return "(unknown)";
+        }
+
+        var trimmed = targetPath.Trim().TrimEnd('/', '\\');
+        if (string.IsNullOrWhiteSpace(trimmed))
+        {
+            return targetPath;
+        }
+
+        var lastSep = trimmed.LastIndexOfAny(['/', '\\']);
+        var basename = lastSep >= 0 && lastSep < trimmed.Length - 1
+            ? trimmed[(lastSep + 1)..]
+            : trimmed;
+        return string.IsNullOrWhiteSpace(basename) ? targetPath : basename;
+    }
+
     private static void AppendKpiGrid(
         StringBuilder sb,
         SolutionOverviewReport overview,
         RuleCheckReport? rules,
         DiAnalysisReport? di,
-        DeadCodeReport? dead)
+        DeadCodeReport? dead,
+        AnalyzerDiagnosticsReport? analyzers)
     {
         sb.AppendLine("  <section class=\"kpi-grid\">");
-        AppendKpiCard(sb, "Projects", overview.ProjectCount.ToString(), "neutral");
-        AppendKpiCard(sb, "Namespaces", overview.NamespaceCount.ToString(), "neutral");
-        AppendKpiCard(sb, "Types", overview.TypeCount.ToString(), "neutral");
-        AppendKpiCard(sb, "Edges", overview.DependencyEdgeCount.ToString(), "neutral");
+        AppendKpiCard(sb, "Projects", overview.ProjectCount.ToString(CultureInfo.InvariantCulture), "neutral");
+        AppendKpiCard(sb, "Namespaces", overview.NamespaceCount.ToString(CultureInfo.InvariantCulture), "neutral");
+        AppendKpiCard(sb, "Types", overview.TypeCount.ToString(CultureInfo.InvariantCulture), "neutral");
+        AppendKpiCard(sb, "Edges", overview.DependencyEdgeCount.ToString(CultureInfo.InvariantCulture), "neutral");
         var totalCycles = overview.ProjectCycleCount + overview.NamespaceCycleCount;
-        AppendKpiCard(sb, "Cycles", totalCycles.ToString(), totalCycles > 0 ? "danger" : "ok");
+        AppendKpiCard(sb, "Cycles", totalCycles.ToString(CultureInfo.InvariantCulture), totalCycles > 0 ? "danger" : "ok");
         if (rules is not null)
         {
-            AppendKpiCard(sb, "Rule Errors", rules.ErrorCount.ToString(), rules.ErrorCount > 0 ? "danger" : "ok");
-            AppendKpiCard(sb, "Rule Warnings", rules.WarningCount.ToString(), rules.WarningCount > 0 ? "warn" : "ok");
+            AppendKpiCard(sb, "Rule Errors", rules.ErrorCount.ToString(CultureInfo.InvariantCulture), rules.ErrorCount > 0 ? "danger" : "ok");
+            AppendKpiCard(sb, "Rule Warnings", rules.WarningCount.ToString(CultureInfo.InvariantCulture), rules.WarningCount > 0 ? "warn" : "ok");
             if (rules.InfoCount > 0)
             {
-                AppendKpiCard(sb, "Rule Info", rules.InfoCount.ToString(), "ok");
+                AppendKpiCard(sb, "Rule Info", rules.InfoCount.ToString(CultureInfo.InvariantCulture), "ok");
             }
+        }
+        if (analyzers is not null)
+        {
+            var tone = analyzers.ErrorCount > 0 ? "danger" : analyzers.WarningCount > 0 ? "warn" : "ok";
+            AppendKpiCard(sb, "Analyzers", analyzers.TotalDiagnostics.ToString(CultureInfo.InvariantCulture), tone);
         }
         if (di is not null)
         {
-            AppendKpiCard(sb, "Captive DI", di.CaptiveDependencyCount.ToString(), di.CaptiveDependencyCount > 0 ? "danger" : "ok");
+            AppendKpiCard(sb, "Captive DI", di.CaptiveDependencyCount.ToString(CultureInfo.InvariantCulture), di.CaptiveDependencyCount > 0 ? "danger" : "ok");
         }
         if (dead is not null)
         {
-            AppendKpiCard(sb, "Dead Code", dead.UnreferencedCount.ToString(), dead.UnreferencedCount > 0 ? "warn" : "ok");
+            AppendKpiCard(sb, "Dead Code", dead.UnreferencedCount.ToString(CultureInfo.InvariantCulture), dead.UnreferencedCount > 0 ? "warn" : "ok");
         }
         sb.AppendLine("  </section>");
     }
@@ -228,16 +267,21 @@ public static class HtmlReportGenerator
         NodeKind scope,
         List<string> matrixNodes,
         Dictionary<string, HashSet<string>> adj,
-        HashSet<(string, string)> cycleEdges)
+        HashSet<(string, string)> cycleEdges,
+        int totalNodesInScope)
     {
         sb.AppendLine("  <section class=\"card\">");
         sb.AppendLine($"    <h2>Dependency Structure Matrix ({Esc(scope.ToString())} — {matrixNodes.Count} nodes)</h2>");
-        sb.AppendLine("    <p class=\"meta\">Rows depend on Columns. Red cells indicate cyclic dependencies.</p>");
-        sb.AppendLine("    <div class=\"table-scroll\"><table class=\"dsm\">");
-        sb.Append("      <thead><tr><th>From \\ To</th>");
+        sb.AppendLine("    <p class=\"meta\">Rows depend on Columns. Red cells indicate cyclic dependencies. Hover any cell to cross-highlight row and column.</p>");
+        if (totalNodesInScope > matrixNodes.Count)
+        {
+            sb.AppendLine($"    <p class=\"note-banner\">Matrix truncated: showing top {matrixNodes.Count} of {totalNodesInScope} {Esc(scope.ToString().ToLowerInvariant())} nodes ranked by efferent dependency degree.</p>");
+        }
+        sb.AppendLine("    <div class=\"table-scroll dsm-scroll\"><table id=\"dsmTable\" class=\"dsm\">");
+        sb.Append("      <thead><tr><th class=\"corner\">From \\ To</th>");
         for (var col = 0; col < matrixNodes.Count; col++)
         {
-            sb.Append($"<th title=\"{Esc(matrixNodes[col])}\">{col + 1}</th>");
+            sb.Append($"<th data-col=\"{col}\" title=\"{Esc(matrixNodes[col])}\">{col + 1}</th>");
         }
         sb.AppendLine("</tr></thead>");
         sb.AppendLine("      <tbody>");
@@ -246,23 +290,23 @@ public static class HtmlReportGenerator
         {
             var from = matrixNodes[row];
             var targets = adj.GetValueOrDefault(from);
-            sb.Append($"        <tr><th class=\"row-hdr\" title=\"{Esc(from)}\">{row + 1}. {Esc(from)}</th>");
+            sb.Append($"        <tr data-row=\"{row}\"><th class=\"row-hdr\" title=\"{Esc(from)}\">{row + 1}. {Esc(from)}</th>");
             for (var col = 0; col < matrixNodes.Count; col++)
             {
                 var to = matrixNodes[col];
                 if (row == col)
                 {
-                    sb.Append("<td class=\"diag\">&middot;</td>");
+                    sb.Append($"<td class=\"diag\" data-col=\"{col}\" title=\"{Esc(from)}\">&middot;</td>");
                 }
                 else if (targets is not null && targets.Contains(to))
                 {
                     var isCycle = cycleEdges.Contains((from, to));
                     var cls = isCycle ? "dep cycle" : "dep";
-                    sb.Append($"<td class=\"{cls}\" title=\"{Esc(from)} -> {Esc(to)}{(isCycle ? " (CYCLE)" : "")}\">&#9679;</td>");
+                    sb.Append($"<td class=\"{cls}\" data-col=\"{col}\" title=\"{Esc(from)} -> {Esc(to)}{(isCycle ? " (CYCLE)" : "")}\">&#9679;</td>");
                 }
                 else
                 {
-                    sb.Append("<td></td>");
+                    sb.Append($"<td data-col=\"{col}\" title=\"{Esc(from)} -> {Esc(to)}\"></td>");
                 }
             }
             sb.AppendLine("</tr>");
@@ -276,14 +320,15 @@ public static class HtmlReportGenerator
     {
         sb.AppendLine("  <section class=\"card\">");
         sb.AppendLine("    <h2>Top Architectural Hotspots</h2>");
-        sb.AppendLine("    <input id=\"hotspotFilter\" type=\"search\" placeholder=\"Filter types...\" class=\"search\" />");
-        sb.AppendLine("    <div class=\"table-scroll\"><table id=\"hotspotsTable\" class=\"data\">");
-        sb.AppendLine("      <thead><tr><th>Type</th><th>Max CC</th><th>Max Cognitive</th><th>LCOM4</th><th>Ce</th><th>Ca</th><th>Instability</th><th>LOC</th><th>Location</th></tr></thead>");
+        sb.AppendLine("    <input id=\"hotspotFilter\" type=\"search\" placeholder=\"Filter types or peak methods...\" class=\"search\" />");
+        sb.AppendLine("    <div class=\"table-scroll\"><table id=\"hotspotsTable\" class=\"data sortable\">");
+        sb.AppendLine("      <thead><tr><th data-sort=\"text\">Type</th><th data-sort=\"num\">Max CC</th><th data-sort=\"num\">Max Cognitive</th><th data-sort=\"text\">Peak Method</th><th data-sort=\"num\">LCOM4</th><th data-sort=\"num\">Ce</th><th data-sort=\"num\">Ca</th><th data-sort=\"num\">Instability</th><th data-sort=\"num\">LOC</th><th data-sort=\"text\">Location</th></tr></thead>");
         sb.AppendLine("      <tbody>");
         foreach (var item in hotspots.Items)
         {
             var inst = item.Instability.ToString("0.00", CultureInfo.InvariantCulture);
-            sb.AppendLine($"        <tr><td><code>{Esc(item.Name)}</code></td><td>{item.MaxMethodComplexity}</td><td>{item.MaxMethodCognitiveComplexity}</td><td>{item.Lcom4}</td><td>{item.EfferentCoupling}</td><td>{item.AfferentCoupling}</td><td>{inst}</td><td>{item.LineCount}</td><td><code>{Esc(item.Location?.ToShortString() ?? "")}</code></td></tr>");
+            var peakMethod = item.PeakCognitiveMethodName ?? item.PeakComplexityMethodName ?? string.Empty;
+            sb.AppendLine($"        <tr><td><code>{Esc(item.Name)}</code></td><td>{item.MaxMethodComplexity}</td><td>{item.MaxMethodCognitiveComplexity}</td><td><code>{Esc(peakMethod)}</code></td><td>{item.Lcom4}</td><td>{item.EfferentCoupling}</td><td>{item.AfferentCoupling}</td><td>{inst}</td><td>{item.LineCount}</td><td><code>{Esc(item.Location?.ToShortString() ?? "")}</code></td></tr>");
         }
         sb.AppendLine("      </tbody></table></div>");
         sb.AppendLine("  </section>");
@@ -294,6 +339,10 @@ public static class HtmlReportGenerator
         sb.AppendLine("  <section class=\"card\">");
         var infoPart = report.InfoCount > 0 ? $", {report.InfoCount} info" : "";
         sb.AppendLine($"    <h2>Architecture Rule Check ({report.RulesEvaluated} rules: {report.ErrorCount} errors, {report.WarningCount} warnings{infoPart})</h2>");
+        if (!string.IsNullOrWhiteSpace(report.Note))
+        {
+            sb.AppendLine($"    <p class=\"note-banner\">{Esc(report.Note)}</p>");
+        }
         if (report.Violations.Count == 0)
         {
             if (isDegraded)
@@ -322,16 +371,89 @@ public static class HtmlReportGenerator
         sb.AppendLine("  </section>");
     }
 
-    private static void AppendCaptiveDiSection(StringBuilder sb, DiAnalysisReport di)
+    private static void AppendAnalyzersSection(StringBuilder sb, AnalyzerDiagnosticsReport report)
     {
         sb.AppendLine("  <section class=\"card\">");
-        sb.AppendLine($"    <h2>DI Captive Dependencies ({di.CaptiveDependencyCount})</h2>");
-        sb.AppendLine("    <ul>");
-        foreach (var issue in di.CaptiveDependencies)
+        var profilePart = !string.IsNullOrWhiteSpace(report.Profile) ? $" &bull; profile: {Esc(report.Profile)}" : string.Empty;
+        sb.AppendLine($"    <h2>Roslyn Analyzers ({report.TotalDiagnostics} diagnostics: {report.ErrorCount} errors, {report.WarningCount} warnings, {report.InfoCount} info{profilePart})</h2>");
+        if (!string.IsNullOrWhiteSpace(report.Note))
         {
-            sb.AppendLine($"      <li><code>{Esc(issue.DependencyPath)}</code> <span class=\"meta\">{Esc(issue.Location?.ToShortString() ?? "")}</span></li>");
+            sb.AppendLine($"    <p class=\"note-banner\">{Esc(report.Note)}</p>");
         }
-        sb.AppendLine("    </ul>");
+
+        if (report.RuleSummary is { Count: > 0 })
+        {
+            sb.AppendLine("    <h3>Rule Summary</h3>");
+            sb.AppendLine("    <div class=\"table-scroll\"><table class=\"data\"><thead><tr><th>Rule</th><th>Title</th><th>Category</th><th>Severity</th><th>Count</th><th>Projects</th><th>Sample Locations</th></tr></thead><tbody>");
+            foreach (var rs in report.RuleSummary.Take(50))
+            {
+                var badge = rs.Severity.ToString().ToLowerInvariant();
+                var samples = string.Join(", ", rs.SampleLocations.Select(l => l.ToShortString()));
+                sb.AppendLine($"      <tr><td><code>{Esc(rs.Id)}</code></td><td>{Esc(rs.Title)}</td><td>{Esc(rs.Category)}</td><td><span class=\"badge {badge}\">{Esc(rs.Severity.ToString())}</span></td><td>{rs.Count}</td><td>{rs.ProjectCount}</td><td><code>{Esc(samples)}</code></td></tr>");
+            }
+            sb.AppendLine("    </tbody></table></div>");
+        }
+
+        if (report.Diagnostics.Count > 0)
+        {
+            sb.AppendLine("    <h3>Top Diagnostics</h3>");
+            sb.AppendLine("    <div class=\"table-scroll\"><table class=\"data\"><thead><tr><th>Severity</th><th>Rule</th><th>Category</th><th>Project</th><th>Message</th><th>Location</th></tr></thead><tbody>");
+            foreach (var d in report.Diagnostics.Take(100))
+            {
+                var badge = d.Severity.ToString().ToLowerInvariant();
+                sb.AppendLine($"      <tr><td><span class=\"badge {badge}\">{Esc(d.Severity.ToString())}</span></td><td><code>{Esc(d.Id)}</code></td><td>{Esc(d.Category)}</td><td><code>{Esc(d.ProjectName ?? "")}</code></td><td>{Esc(d.Message)}</td><td><code>{Esc(d.Location?.ToShortString() ?? "")}</code></td></tr>");
+            }
+            sb.AppendLine("    </tbody></table></div>");
+            if (report.Truncated || report.Diagnostics.Count > 100)
+            {
+                var shown = Math.Min(report.Diagnostics.Count, 100);
+                sb.AppendLine($"    <p class=\"meta\">Showing {shown} of {report.TotalDiagnostics} analyzer diagnostics.</p>");
+            }
+        }
+        sb.AppendLine("  </section>");
+    }
+
+    private static void AppendDiSection(StringBuilder sb, DiAnalysisReport di)
+    {
+        sb.AppendLine("  <section class=\"card\">");
+        if (di.CaptiveDependencyCount > 0)
+        {
+            sb.AppendLine($"    <h2>DI Captive Dependencies ({di.CaptiveDependencyCount}) &amp; DI Analysis</h2>");
+        }
+        else
+        {
+            sb.AppendLine($"    <h2>DI Analysis ({di.RegistrationCount} registrations)</h2>");
+        }
+
+        sb.AppendLine($"    <p class=\"meta\">Registrations: <strong>{di.RegistrationCount}</strong> &bull; Captive dependencies: <strong>{di.CaptiveDependencyCount}</strong> &bull; Single-implementation interfaces: <strong>{di.SingleImplementationCount}</strong></p>");
+
+        if (di.CaptiveDependencyCount > 0)
+        {
+            sb.AppendLine("    <h3>Captive Dependencies</h3>");
+            sb.AppendLine("    <ul>");
+            foreach (var issue in di.CaptiveDependencies)
+            {
+                sb.AppendLine($"      <li><code>{Esc(issue.DependencyPath)}</code> <span class=\"meta\">{Esc(issue.Location?.ToShortString() ?? "")}</span></li>");
+            }
+            sb.AppendLine("    </ul>");
+        }
+
+        if (di.SingleImplementationInterfaces.Count > 0)
+        {
+            sb.AppendLine($"    <h3>Single-Implementation Interfaces ({di.SingleImplementationCount})</h3>");
+            sb.AppendLine("    <div class=\"table-scroll\"><table class=\"data\"><thead><tr><th>Interface</th><th>Implementation</th><th>DI Registered</th><th>Consumers</th><th>Cross-Project</th></tr></thead><tbody>");
+            foreach (var s in di.SingleImplementationInterfaces.Take(50))
+            {
+                var crossLabel = s.IsCrossProject ? "Yes" : "No";
+                sb.AppendLine($"      <tr><td><code>{Esc(s.InterfaceTypeId)}</code></td><td><code>{Esc(s.ImplementationTypeId)}</code></td><td>{(s.IsDiRegistered ? "Yes" : "No")}</td><td>{s.ConsumerCount}</td><td>{crossLabel}</td></tr>");
+            }
+            sb.AppendLine("    </tbody></table></div>");
+            if (di.SingleImplementationInterfaces.Count > 50)
+            {
+                sb.AppendLine($"    <p class=\"meta\">Showing 50 of {di.SingleImplementationCount} single-implementation interfaces.</p>");
+            }
+        }
+
         sb.AppendLine("  </section>");
     }
 
@@ -339,17 +461,115 @@ public static class HtmlReportGenerator
     {
         sb.AppendLine("  <section class=\"card\">");
         sb.AppendLine($"    <h2>Dead Code Candidates ({dead.UnreferencedCount})</h2>");
-        sb.AppendLine("    <div class=\"table-scroll\"><table class=\"data\"><thead><tr><th>Symbol</th><th>Accessibility</th><th>Reason</th><th>Location</th></tr></thead><tbody>");
-        foreach (var c in dead.Candidates.Take(100))
+        if (!string.IsNullOrWhiteSpace(dead.Note))
         {
-            sb.AppendLine($"      <tr><td><code>{Esc(c.FullName)}</code></td><td>{Esc(c.Accessibility.ToString())}</td><td>{Esc(c.Reason)}</td><td><code>{Esc(c.Location?.ToShortString() ?? "")}</code></td></tr>");
+            sb.AppendLine($"    <p class=\"note-banner\">{Esc(dead.Note)}</p>");
         }
-        sb.AppendLine("    </tbody></table></div>");
-        if (dead.Candidates.Count > 100 || dead.Truncated)
+        if (dead.TestOnlyCount is > 0)
         {
-            var shown = Math.Min(dead.Candidates.Count, 100);
-            sb.AppendLine($"    <p class=\"meta\">Showing {shown} of {dead.UnreferencedCount} dead code candidates.</p>");
+            sb.AppendLine($"    <p class=\"note-banner\">Test-only references: <strong>{dead.TestOnlyCount.Value}</strong> symbol(s) are referenced exclusively by test projects and excluded from unreferenced dead code candidates.</p>");
         }
+        if (dead.Candidates.Count > 0)
+        {
+            sb.AppendLine("    <div class=\"table-scroll\"><table class=\"data\"><thead><tr><th>Symbol</th><th>Accessibility</th><th>Reason</th><th>Location</th></tr></thead><tbody>");
+            foreach (var c in dead.Candidates.Take(100))
+            {
+                sb.AppendLine($"      <tr><td><code>{Esc(c.FullName)}</code></td><td>{Esc(c.Accessibility.ToString())}</td><td>{Esc(c.Reason)}</td><td><code>{Esc(c.Location?.ToShortString() ?? "")}</code></td></tr>");
+            }
+            sb.AppendLine("    </tbody></table></div>");
+            if (dead.Candidates.Count > 100 || dead.Truncated)
+            {
+                var shown = Math.Min(dead.Candidates.Count, 100);
+                sb.AppendLine($"    <p class=\"meta\">Showing {shown} of {dead.UnreferencedCount} dead code candidates.</p>");
+            }
+        }
+        else if (dead.UnreferencedCount == 0)
+        {
+            sb.AppendLine("    <p class=\"ok-text\">0 unreferenced dead code candidates detected.</p>");
+        }
+
+        if (dead.TestOnlyCandidates is { Count: > 0 })
+        {
+            sb.AppendLine($"    <details><summary>Test-Only Referenced Symbols ({dead.TestOnlyCount ?? dead.TestOnlyCandidates.Count})</summary>");
+            sb.AppendLine("    <div class=\"table-scroll\"><table class=\"data\"><thead><tr><th>Symbol</th><th>Project</th><th>Location</th></tr></thead><tbody>");
+            foreach (var tc in dead.TestOnlyCandidates.Take(50))
+            {
+                sb.AppendLine($"      <tr><td><code>{Esc(tc.FullName)}</code></td><td><code>{Esc(tc.ProjectName)}</code></td><td><code>{Esc(tc.Location?.ToShortString() ?? "")}</code></td></tr>");
+            }
+            sb.AppendLine("    </tbody></table></div></details>");
+        }
+        sb.AppendLine("  </section>");
+    }
+
+    private static void AppendSuppressedAndAcknowledgedSection(
+        StringBuilder sb,
+        SolutionOverviewReport overview,
+        RuleCheckReport? rulesReport,
+        DeadCodeReport? deadCodeReport)
+    {
+        var suppressedCycles = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        if (rulesReport?.SuppressedCycles is { Count: > 0 } ruleSuppressed)
+        {
+            foreach (var (reason, count) in ruleSuppressed) suppressedCycles[reason] = count;
+        }
+        else if (overview.SuppressedNamespaceCycles is { Count: > 0 } overviewSuppressed)
+        {
+            foreach (var (reason, count) in overviewSuppressed) suppressedCycles[reason] = count;
+        }
+
+        var ackViolations = rulesReport?.AcknowledgedViolations ?? [];
+        var ackDeadCode = new List<DeadCodeAcknowledgement>();
+        if (rulesReport?.AcknowledgedDeadCode is { Count: > 0 } rAck) ackDeadCode.AddRange(rAck);
+        if (deadCodeReport?.Acknowledged is { Count: > 0 } dAck)
+        {
+            var seenSymbols = ackDeadCode.Select(a => a.Symbol).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            foreach (var a in dAck)
+            {
+                if (seenSymbols.Add(a.Symbol)) ackDeadCode.Add(a);
+            }
+        }
+
+        if (suppressedCycles.Count == 0 && ackViolations.Count == 0 && ackDeadCode.Count == 0)
+        {
+            return;
+        }
+
+        sb.AppendLine("  <section class=\"card\">");
+        sb.AppendLine("    <h2>Suppressed Cycles &amp; Acknowledged Findings</h2>");
+
+        if (suppressedCycles.Count > 0)
+        {
+            sb.AppendLine("    <h3>Suppressed Cycles</h3>");
+            sb.AppendLine("    <ul>");
+            foreach (var (reason, count) in suppressedCycles.OrderByDescending(kv => kv.Value).ThenBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase))
+            {
+                sb.AppendLine($"      <li><code>{Esc(reason)}</code>: <strong>{count}</strong></li>");
+            }
+            sb.AppendLine("    </ul>");
+        }
+
+        if (ackViolations.Count > 0)
+        {
+            sb.AppendLine($"    <h3>Acknowledged Rule Violations ({ackViolations.Count})</h3>");
+            sb.AppendLine("    <div class=\"table-scroll\"><table class=\"data\"><thead><tr><th>Rule</th><th>Symbol</th><th>Reason</th></tr></thead><tbody>");
+            foreach (var a in ackViolations)
+            {
+                sb.AppendLine($"      <tr><td><code>{Esc(a.Violation.RuleId)}</code></td><td><code>{Esc(a.Symbol)}</code></td><td>{Esc(a.Reason)}</td></tr>");
+            }
+            sb.AppendLine("    </tbody></table></div>");
+        }
+
+        if (ackDeadCode.Count > 0)
+        {
+            sb.AppendLine($"    <h3>Acknowledged Dead Code ({ackDeadCode.Count})</h3>");
+            sb.AppendLine("    <div class=\"table-scroll\"><table class=\"data\"><thead><tr><th>Symbol</th><th>Reason</th></tr></thead><tbody>");
+            foreach (var a in ackDeadCode)
+            {
+                sb.AppendLine($"      <tr><td><code>{Esc(a.Symbol)}</code></td><td>{Esc(a.Reason)}</td></tr>");
+            }
+            sb.AppendLine("    </tbody></table></div>");
+        }
+
         sb.AppendLine("  </section>");
     }
 
@@ -360,6 +580,7 @@ public static class HtmlReportGenerator
             .container { max-width: 1280px; margin: 0 auto; }
             h1 { margin: 0 0 6px; font-size: 1.75rem; }
             h2 { margin: 0 0 12px; font-size: 1.2rem; }
+            h3 { margin: 14px 0 8px; font-size: 1rem; color: #334155; }
             .meta { color: var(--muted); font-size: 0.9rem; margin: 0 0 16px; }
             .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 12px; margin-bottom: 20px; }
             .kpi-card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px; text-align: center; }
@@ -370,14 +591,25 @@ public static class HtmlReportGenerator
             .kpi-label { font-size: 0.8rem; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
             .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 18px; margin-bottom: 20px; }
             .table-scroll { overflow-x: auto; }
-            table { border-collapse: collapse; width: 100%; font-size: 0.88rem; }
-            th, td { border: 1px solid var(--border); padding: 6px 8px; text-align: left; }
+            .dsm-scroll { max-height: 70vh; overflow: auto; }
+            table { border-collapse: separate; border-spacing: 0; width: 100%; font-size: 0.88rem; }
+            th, td { border-right: 1px solid var(--border); border-bottom: 1px solid var(--border); padding: 6px 8px; text-align: left; }
+            tr th:first-child, tr td:first-child { border-left: 1px solid var(--border); }
+            thead tr:first-child th { border-top: 1px solid var(--border); }
             th { background: #f1f5f9; }
-            .dsm th, .dsm td { text-align: center; min-width: 24px; padding: 4px; }
-            .dsm th.row-hdr { text-align: left; white-space: nowrap; max-width: 300px; overflow: hidden; text-overflow: ellipsis; }
+            .dsm thead th { position: sticky; top: 0; z-index: 2; }
+            .dsm thead th.corner { left: 0; z-index: 3; }
+            .dsm th, .dsm td { text-align: center; min-width: 26px; padding: 4px; }
+            .dsm th.row-hdr { position: sticky; left: 0; z-index: 1; background: #f8fafc; text-align: left; white-space: nowrap; max-width: 300px; overflow: hidden; text-overflow: ellipsis; }
             .dsm td.diag { background: #f1f5f9; color: #94a3b8; }
             .dsm td.dep { color: #2563eb; font-weight: bold; }
             .dsm td.dep.cycle { background: #fee2e2; color: #dc2626; }
+            .dsm tbody tr:hover td:not(.cycle), .dsm tbody tr:hover th.row-hdr, .dsm .dsm-hl:not(.cycle) { background: #eff6ff; }
+            .dsm thead th.dsm-hl { background: #dbeafe; }
+            .sortable thead th { cursor: pointer; user-select: none; white-space: nowrap; }
+            .sortable thead th:hover { background: #e2e8f0; }
+            .sortable thead th[data-dir="asc"]::after { content: " \25B2"; font-size: 0.7rem; }
+            .sortable thead th[data-dir="desc"]::after { content: " \25BC"; font-size: 0.7rem; }
             .search { padding: 6px 10px; border: 1px solid var(--border); border-radius: 6px; margin-bottom: 10px; width: 280px; }
             .badge { padding: 2px 8px; border-radius: 999px; font-size: 0.78rem; font-weight: 600; }
             .badge.error { background: #fee2e2; color: #b91c1c; }
@@ -385,8 +617,11 @@ public static class HtmlReportGenerator
             .badge.info { background: #e0f2fe; color: #0369a1; }
             .ok-text { color: #15803d; font-weight: 600; }
             .warn-text { color: #b45309; font-weight: 600; }
+            .note-banner { background: #f0f9ff; border: 1px solid #bae6fd; border-left: 4px solid #0284c7; border-radius: 6px; padding: 8px 12px; margin: 0 0 12px; color: #0c4a6e; font-size: 0.88rem; }
             .degraded-banner { background: #fef2f2; border: 1px solid #ef4444; border-left: 4px solid #dc2626; border-radius: 8px; padding: 12px 16px; margin-bottom: 18px; color: #991b1b; }
             .degraded-banner p { margin: 6px 0 0; font-size: 0.9rem; color: #7f1d1d; }
+            details { margin-top: 10px; }
+            summary { cursor: pointer; font-weight: 600; color: #334155; margin-bottom: 8px; }
             code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 0.85em; }
           </style>
         """);
@@ -401,6 +636,49 @@ public static class HtmlReportGenerator
                 row.style.display = row.textContent.toLowerCase().includes(q) ? '' : 'none';
               }
             });
+          }
+
+          const hotspotsTable = document.getElementById('hotspotsTable');
+          if (hotspotsTable) {
+            const headers = hotspotsTable.querySelectorAll('thead th');
+            headers.forEach((th, colIdx) => {
+              th.addEventListener('click', () => {
+                const tbody = hotspotsTable.querySelector('tbody');
+                const rows = Array.from(tbody.querySelectorAll('tr'));
+                const isNum = th.dataset.sort === 'num';
+                const nextDir = th.dataset.dir === 'desc' ? 'asc' : 'desc';
+                headers.forEach(h => h.removeAttribute('data-dir'));
+                th.dataset.dir = nextDir;
+                rows.sort((a, b) => {
+                  const av = (a.children[colIdx]?.textContent || '').trim();
+                  const bv = (b.children[colIdx]?.textContent || '').trim();
+                  const cmp = isNum ? (parseFloat(av) || 0) - (parseFloat(bv) || 0) : av.localeCompare(bv);
+                  return nextDir === 'asc' ? cmp : -cmp;
+                });
+                rows.forEach(r => tbody.appendChild(r));
+              });
+            });
+          }
+
+          const dsm = document.getElementById('dsmTable');
+          if (dsm) {
+            let activeCol = null;
+            const clearCol = () => {
+              if (activeCol === null) return;
+              dsm.querySelectorAll('[data-col="' + activeCol + '"]').forEach(el => el.classList.remove('dsm-hl'));
+              activeCol = null;
+            };
+            dsm.addEventListener('mouseover', e => {
+              const cell = e.target.closest('td[data-col], th[data-col]');
+              const col = cell ? cell.dataset.col : null;
+              if (col === activeCol) return;
+              clearCol();
+              if (col !== null) {
+                activeCol = col;
+                dsm.querySelectorAll('[data-col="' + col + '"]').forEach(el => el.classList.add('dsm-hl'));
+              }
+            });
+            dsm.addEventListener('mouseleave', clearCol);
           }
         </script>
         """);
