@@ -102,6 +102,12 @@ internal static partial class RazorMetadataScanner
     [GeneratedRegex(@"@\s*\(?\s*([A-Z][A-Za-z0-9_]*)\s*\.", RegexOptions.CultureInvariant)]
     private static partial Regex RazorStaticReceiverRegex();
 
+    [GeneratedRegex(@"(?<![A-Za-z0-9_\.])([A-Z][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)(\s*(?:<[^>\r\n]+>)?\s*\()?", RegexOptions.CultureInvariant)]
+    private static partial Regex MarkupStaticMemberRegex();
+
+    [GeneratedRegex(@"<\s*([a-z][a-z0-9-]*)(?=[\s/>])", RegexOptions.CultureInvariant)]
+    private static partial Regex HtmlTagNameRegex();
+
     [GeneratedRegex(@"@(?:code|functions)\s*\{", RegexOptions.CultureInvariant)]
     private static partial Regex CodeBlockStartRegex();
 
@@ -163,7 +169,8 @@ internal static partial class RazorMetadataScanner
         string projectName,
         string? rootNamespace,
         string outputKind,
-        string rootDir)
+        string rootDir,
+        IReadOnlyList<string>? extraGlobalUsings = null)
     {
         var components = new List<RazorComponentInfo>();
         if (string.IsNullOrWhiteSpace(projectFilePath))
@@ -237,7 +244,7 @@ internal static partial class RazorMetadataScanner
             var relPath = SymbolDependencyExtractor.MakeRelativePath(rootDir, file);
             var lineCount = CountLines(content);
 
-            var usings = CollectEffectiveUsings(file, projectDir, importsByDir, content);
+            var usings = CollectEffectiveUsings(file, projectDir, importsByDir, content, extraGlobalUsings);
             var isEntryPoint = PageDirectiveRegex().IsMatch(content) ||
                                EntryPointFileNames.Contains(simpleName) ||
                                content.Contains("LayoutComponentBase", StringComparison.Ordinal) ||
@@ -286,17 +293,19 @@ internal static partial class RazorMetadataScanner
         if (blocks.Count == 0)
         {
             return new RazorCodeAnalysisResult(
-                markupCc, markupCc, markupCog, markupCog, 0, 0, [], [],
+                markupCc, 0, markupCog, 0, 0, 0, [], [],
                 new HashSet<string>(StringComparer.Ordinal),
                 [],
                 new HashSet<string>(StringComparer.Ordinal),
                 memberTypes);
         }
 
+        // Keep totalCc/totalCog inclusive of markup, but do not let synthetic BuildRenderTree markup
+        // branching inflate MaxMethodCyclomatic / MaxMethodCognitive (score @code methods only for peaks).
         var totalCc = markupCc;
-        var maxCc = markupCc;
+        var maxCc = 0;
         var totalCog = markupCog;
-        var maxCog = markupCog;
+        var maxCog = 0;
         var memberCount = 0;
         var refTypes = new List<(string TypeName, int Line)>();
         var methods = new List<RazorCodeMethodInfo>();
@@ -485,6 +494,90 @@ internal static partial class RazorMetadataScanner
         var localTypes = initialLocalTypes is not null
             ? new Dictionary<string, string>(initialLocalTypes, StringComparer.Ordinal)
             : new Dictionary<string, string>(StringComparer.Ordinal);
+        // Tracks `var lobby = RequiredSession.Lobby;` or `if (Session.Lobby is { } lobby)` back to the root owner type.
+        var chainedLocalRoots = new Dictionary<string, string>(StringComparer.Ordinal);
+
+        static ExpressionSyntax UnwrapExpression(ExpressionSyntax expr)
+        {
+            while (true)
+            {
+                switch (expr)
+                {
+                    case ParenthesizedExpressionSyntax paren:
+                        expr = paren.Expression;
+                        break;
+                    case AwaitExpressionSyntax awaitExpr:
+                        expr = awaitExpr.Expression;
+                        break;
+                    case PostfixUnaryExpressionSyntax postfix when postfix.IsKind(SyntaxKind.SuppressNullableWarningExpression):
+                        expr = postfix.Operand;
+                        break;
+                    default:
+                        return expr;
+                }
+            }
+        }
+
+        (string? RootType, bool IsChained, bool IsObjectCreation) ResolveReceiverChain(ExpressionSyntax expr)
+        {
+            expr = UnwrapExpression(expr);
+            if (expr is ObjectCreationExpressionSyntax objCreate)
+            {
+                var createdType = objCreate.Type.ToString().Trim().TrimEnd('?');
+                return string.IsNullOrWhiteSpace(createdType) ? (null, false, false) : (createdType, false, true);
+            }
+
+            if (expr is IdentifierNameSyntax recvId)
+            {
+                var recv = recvId.Identifier.ValueText;
+                if (localTypes.TryGetValue(recv, out var lt)) return (lt, false, false);
+                if (memberTypes.TryGetValue(recv, out var mt)) return (mt, false, false);
+                if (chainedLocalRoots.TryGetValue(recv, out var cr)) return (cr, true, false);
+                return (recv, false, false);
+            }
+
+            if (expr is MemberAccessExpressionSyntax or ConditionalAccessExpressionSyntax)
+            {
+                ExpressionSyntax cur = expr;
+                while (cur is MemberAccessExpressionSyntax maInner || cur is ConditionalAccessExpressionSyntax caInner)
+                {
+                    cur = cur is MemberAccessExpressionSyntax ma2 ? ma2.Expression : ((ConditionalAccessExpressionSyntax)cur).Expression;
+                    cur = UnwrapExpression(cur);
+                }
+
+                if (cur is InvocationExpressionSyntax rootInv && rootInv.Expression is MemberAccessExpressionSyntax rootInvMa)
+                {
+                    cur = UnwrapExpression(rootInvMa.Expression);
+                }
+
+                if (cur is ObjectCreationExpressionSyntax rootCreate)
+                {
+                    var createdType = rootCreate.Type.ToString().Trim().TrimEnd('?');
+                    return string.IsNullOrWhiteSpace(createdType) ? (null, true, false) : (createdType, true, true);
+                }
+
+                if (cur is IdentifierNameSyntax rootId)
+                {
+                    var recv = rootId.Identifier.ValueText;
+                    var resolved = localTypes.GetValueOrDefault(recv)
+                        ?? memberTypes.GetValueOrDefault(recv)
+                        ?? chainedLocalRoots.GetValueOrDefault(recv)
+                        ?? recv;
+                    return (resolved, true, false);
+                }
+            }
+
+            if (expr is InvocationExpressionSyntax invExpr && invExpr.Expression is MemberAccessExpressionSyntax invMa)
+            {
+                var (innerRoot, _, innerCreate) = ResolveReceiverChain(invMa.Expression);
+                if (innerRoot is not null)
+                {
+                    return (innerRoot, true, innerCreate);
+                }
+            }
+
+            return (null, false, false);
+        }
 
         foreach (var param in bodyRoot.DescendantNodes().OfType<ParameterSyntax>())
         {
@@ -492,6 +585,18 @@ internal static partial class RazorMetadataScanner
             if (!string.IsNullOrWhiteSpace(pt))
             {
                 localTypes.TryAdd(param.Identifier.ValueText, pt);
+            }
+        }
+
+        foreach (var declPat in bodyRoot.DescendantNodes().OfType<DeclarationPatternSyntax>())
+        {
+            if (declPat.Designation is SingleVariableDesignationSyntax desig)
+            {
+                var pt = declPat.Type.ToString().Trim().TrimEnd('?');
+                if (!string.IsNullOrWhiteSpace(pt) && pt != "var")
+                {
+                    localTypes.TryAdd(desig.Identifier.ValueText, pt);
+                }
             }
         }
 
@@ -504,16 +609,77 @@ internal static partial class RazorMetadataScanner
                 {
                     localTypes[v.Identifier.ValueText] = declaredType;
                 }
-                else if (v.Initializer?.Value is ObjectCreationExpressionSyntax objCreate)
+                else if (v.Initializer?.Value is { } initExpr)
                 {
-                    localTypes[v.Identifier.ValueText] = objCreate.Type.ToString().Trim().TrimEnd('?');
+                    var unwrapped = UnwrapExpression(initExpr);
+                    if (unwrapped is BinaryExpressionSyntax { RawKind: (int)SyntaxKind.CoalesceExpression } coal)
+                    {
+                        unwrapped = UnwrapExpression(coal.Left);
+                    }
+
+                    if (unwrapped is ObjectCreationExpressionSyntax objCreate)
+                    {
+                        localTypes[v.Identifier.ValueText] = objCreate.Type.ToString().Trim().TrimEnd('?');
+                    }
+                    else
+                    {
+                        var (rootType, isChained, _) = ResolveReceiverChain(unwrapped);
+                        if (!string.IsNullOrWhiteSpace(rootType))
+                        {
+                            if (isChained)
+                            {
+                                chainedLocalRoots[v.Identifier.ValueText] = rootType;
+                            }
+                            else if (unwrapped is IdentifierNameSyntax idInit &&
+                                     (localTypes.ContainsKey(idInit.Identifier.ValueText) || memberTypes.ContainsKey(idInit.Identifier.ValueText)))
+                            {
+                                localTypes[v.Identifier.ValueText] = rootType;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        foreach (var isPattern in bodyRoot.DescendantNodes().OfType<IsPatternExpressionSyntax>())
+        {
+            if (isPattern.Pattern is RecursivePatternSyntax recPat &&
+                recPat.Designation is SingleVariableDesignationSyntax desig)
+            {
+                var varName = desig.Identifier.ValueText;
+                if (recPat.Type is not null)
+                {
+                    var pt = recPat.Type.ToString().Trim().TrimEnd('?');
+                    if (!string.IsNullOrWhiteSpace(pt) && pt != "var")
+                    {
+                        localTypes.TryAdd(varName, pt);
+                    }
+                }
+                else
+                {
+                    var (rootType, isChained, _) = ResolveReceiverChain(isPattern.Expression);
+                    if (!string.IsNullOrWhiteSpace(rootType))
+                    {
+                        if (isChained) chainedLocalRoots.TryAdd(varName, rootType);
+                        else localTypes.TryAdd(varName, rootType);
+                    }
                 }
             }
         }
 
         foreach (var n in bodyRoot.DescendantNodes())
         {
-            if (n is InvocationExpressionSyntax inv)
+            if (n is ConditionalAccessExpressionSyntax condAccess &&
+                condAccess.WhenNotNull is InvocationExpressionSyntax { Expression: MemberBindingExpressionSyntax { Name: SimpleNameSyntax condCallee } } condInv)
+            {
+                var invLine = startLine + Math.Max(0, condInv.GetLocation().GetLineSpan().StartLinePosition.Line - 1);
+                var (rootType, isChained, isCreate) = ResolveReceiverChain(condAccess.Expression);
+                if (!string.IsNullOrWhiteSpace(rootType))
+                {
+                    qualifiedCalls.Add(new RazorQualifiedCall(rootType, condCallee.Identifier.ValueText, invLine, isChained, isCreate));
+                }
+            }
+            else if (n is InvocationExpressionSyntax inv)
             {
                 var callee = inv.Expression switch
                 {
@@ -530,46 +696,10 @@ internal static partial class RazorMetadataScanner
                          ma.Expression is not ThisExpressionSyntax)
                 {
                     var invLine = startLine + Math.Max(0, inv.GetLocation().GetLineSpan().StartLinePosition.Line - 1);
-                    var recvExpr = ma.Expression is ParenthesizedExpressionSyntax paren ? paren.Expression : ma.Expression;
-                    if (recvExpr is ObjectCreationExpressionSyntax objCreate)
+                    var (rootType, isChained, isCreate) = ResolveReceiverChain(ma.Expression);
+                    if (!string.IsNullOrWhiteSpace(rootType))
                     {
-                        var createdType = objCreate.Type.ToString().Trim().TrimEnd('?');
-                        if (!string.IsNullOrWhiteSpace(createdType))
-                        {
-                            qualifiedCalls.Add(new RazorQualifiedCall(createdType, qualCallee.Identifier.ValueText, invLine, IsChained: false, IsObjectCreation: true));
-                        }
-                    }
-                    else if (recvExpr is IdentifierNameSyntax recvId)
-                    {
-                        var recv = recvId.Identifier.ValueText;
-                        var resolvedType = localTypes.GetValueOrDefault(recv)
-                            ?? memberTypes.GetValueOrDefault(recv)
-                            ?? recv;
-                        qualifiedCalls.Add(new RazorQualifiedCall(resolvedType, qualCallee.Identifier.ValueText, invLine, IsChained: false));
-                    }
-                    else if (recvExpr is MemberAccessExpressionSyntax innerMa)
-                    {
-                        var rootExpr = innerMa.Expression;
-                        while (rootExpr is MemberAccessExpressionSyntax deeper)
-                        {
-                            rootExpr = deeper.Expression;
-                        }
-                        if (rootExpr is ObjectCreationExpressionSyntax rootCreate)
-                        {
-                            var createdType = rootCreate.Type.ToString().Trim().TrimEnd('?');
-                            if (!string.IsNullOrWhiteSpace(createdType))
-                            {
-                                qualifiedCalls.Add(new RazorQualifiedCall(createdType, qualCallee.Identifier.ValueText, invLine, IsChained: true, IsObjectCreation: true));
-                            }
-                        }
-                        else if (rootExpr is IdentifierNameSyntax rootId)
-                        {
-                            var recv = rootId.Identifier.ValueText;
-                            var resolvedType = localTypes.GetValueOrDefault(recv)
-                                ?? memberTypes.GetValueOrDefault(recv)
-                                ?? recv;
-                            qualifiedCalls.Add(new RazorQualifiedCall(resolvedType, qualCallee.Identifier.ValueText, invLine, IsChained: true));
-                        }
+                        qualifiedCalls.Add(new RazorQualifiedCall(rootType, qualCallee.Identifier.ValueText, invLine, isChained, isCreate));
                     }
                 }
             }
@@ -1150,41 +1280,31 @@ internal static partial class RazorMetadataScanner
             }
         }
 
-        // Verbatim string: @"...", $@"...", @$"..."
-        if ((c == '@' && i + 1 < text.Length && text[i + 1] == '"') ||
-            (c == '$' && i + 2 < text.Length && text[i + 1] == '@' && text[i + 2] == '"') ||
-            (c == '@' && i + 2 < text.Length && text[i + 1] == '$' && text[i + 2] == '"'))
+        // Verbatim, interpolated, and regular string literals (tracking { ... } holes for C# 11+ interpolated strings)
+        var isVerbatim = false;
+        var isInterpolated = false;
+        if (c == '@' && i + 1 < text.Length && text[i + 1] == '"')
         {
-            i = text.IndexOf('"', i) + 1;
-            while (i < text.Length)
-            {
-                if (text[i] == '"')
-                {
-                    if (i + 1 < text.Length && text[i + 1] == '"') { i += 2; continue; }
-                    i++;
-                    return true;
-                }
-                i++;
-            }
-            return true;
+            isVerbatim = true;
+            i += 2;
         }
-
-        // Regular / interpolated string: "..." or $"..."
-        if (c == '"' || (c == '$' && i + 1 < text.Length && text[i + 1] == '"'))
+        else if ((c == '$' && i + 2 < text.Length && text[i + 1] == '@' && text[i + 2] == '"') ||
+                 (c == '@' && i + 2 < text.Length && text[i + 1] == '$' && text[i + 2] == '"'))
         {
-            i = c == '$' ? i + 2 : i + 1;
-            while (i < text.Length)
-            {
-                if (text[i] == '\\') { i += 2; continue; }
-                if (text[i] == '"') { i++; return true; }
-                if (text[i] == '\n') { return true; }
-                i++;
-            }
-            return true;
+            isVerbatim = true;
+            isInterpolated = true;
+            i += 3;
         }
-
-        // Char literal: '...'
-        if (c == '\'')
+        else if (c == '$' && i + 1 < text.Length && text[i + 1] == '"')
+        {
+            isInterpolated = true;
+            i += 2;
+        }
+        else if (c == '"')
+        {
+            i += 1;
+        }
+        else if (c == '\'')
         {
             i++;
             while (i < text.Length)
@@ -1196,8 +1316,55 @@ internal static partial class RazorMetadataScanner
             }
             return true;
         }
+        else
+        {
+            return false;
+        }
 
-        return false;
+        while (i < text.Length)
+        {
+            if (isInterpolated && text[i] == '{')
+            {
+                if (i + 1 < text.Length && text[i + 1] == '{')
+                {
+                    i += 2;
+                    continue;
+                }
+                i++;
+                var holeDepth = 1;
+                while (i < text.Length && holeDepth > 0)
+                {
+                    if (TrySkipCSharpStringOrChar(text, ref i))
+                    {
+                        continue;
+                    }
+                    if (text[i] == '{') holeDepth++;
+                    else if (text[i] == '}') holeDepth--;
+                    i++;
+                }
+                continue;
+            }
+
+            if (isVerbatim)
+            {
+                if (text[i] == '"')
+                {
+                    if (i + 1 < text.Length && text[i + 1] == '"') { i += 2; continue; }
+                    i++;
+                    return true;
+                }
+                i++;
+            }
+            else
+            {
+                if (text[i] == '\\') { i += 2; continue; }
+                if (text[i] == '"') { i++; return true; }
+                if (text[i] == '\n') { return true; }
+                i++;
+            }
+        }
+
+        return true;
     }
 
     public static void ResolveAndRecordReferences(
@@ -1251,7 +1418,9 @@ internal static partial class RazorMetadataScanner
 
             var stripped = StripComments(comp.Content);
             var markupOnly = BlankCodeBlocksPreservingLines(stripped);
-            var markupNoStrings = StripStringLiteralsPreservingLines(markupOnly);
+            // Preserve quoted HTML attribute values containing `@` (e.g. title="@L10n[GameVisuals.FigureLabelKey(x)]")
+            // while still stripping plain non-Razor string literals like href="https://...".
+            var markupNoStrings = StripNonRazorStringLiteralsPreservingLines(markupOnly);
             var seenTargets = new HashSet<(string Target, DependencyKind Kind)>();
 
             void TryRecordCandidate(string rawName, DependencyKind kind, int line, bool allowUniqueFallback = false)
@@ -1330,13 +1499,27 @@ internal static partial class RazorMetadataScanner
                 TryRecordCandidate(m.Groups[1].Value, DependencyKind.ObjectCreation, line, allowUniqueFallback: true);
             }
 
-            // 8. Explicit static-type receiver in Razor markup expressions: @TypeName.Member or @(TypeName.Member)
+            // 8. Static-type receivers and static calls in Razor markup expressions, including nested inside
+            // attribute expressions like `title="@L10n[GameVisuals.FigureLabelKey(player.Symbol)]"`.
             foreach (Match m in RazorStaticReceiverRegex().Matches(markupNoStrings))
             {
                 var ident = m.Groups[1].Value;
                 if (ident.Length < 2 || CommonSystemOrHtmlIdentifiers.Contains(ident)) continue;
                 var line = ComputeLineNumber(markupNoStrings, m.Index);
                 TryRecordCandidate(ident, DependencyKind.TypeReference, line, allowUniqueFallback: false);
+            }
+
+            foreach (Match m in MarkupStaticMemberRegex().Matches(markupNoStrings))
+            {
+                var ident = m.Groups[1].Value;
+                if (ident.Length < 2 || CommonSystemOrHtmlIdentifiers.Contains(ident)) continue;
+                var isCall = m.Groups[3].Success;
+                var line = ComputeLineNumber(markupNoStrings, m.Index);
+                TryRecordCandidate(
+                    ident,
+                    isCall ? DependencyKind.MethodCall : DependencyKind.TypeReference,
+                    line,
+                    allowUniqueFallback: isCall);
             }
 
             // 9. Exact C# AST type references inside @code / @functions blocks (never HTML text, strings, or attribute/member names)
@@ -1349,10 +1532,15 @@ internal static partial class RazorMetadataScanner
         }
     }
 
-    private static string StripStringLiteralsPreservingLines(string text)
+    private static string StripNonRazorStringLiteralsPreservingLines(string text)
     {
         return CSharpStringLiteralRegex().Replace(text, m =>
         {
+            // Keep HTML attribute values that contain Razor `@` expressions (e.g. title="@L10n[GameVisuals.Key()]")
+            if (m.Value.Contains('@', StringComparison.Ordinal))
+            {
+                return m.Value;
+            }
             var nlCount = 0;
             foreach (var ch in m.Value) if (ch == '\n') nlCount++;
             return nlCount == 0 ? "\"\"" : "\"" + new string('\n', nlCount) + "\"";
@@ -1595,9 +1783,26 @@ internal static partial class RazorMetadataScanner
                 }
             }
 
-            // Scan markup-only (outside @code blocks) for event handlers & inline markup calls
+            // Scan markup-only (outside @code blocks) for event handlers, direct static calls, & inline markup calls
             var memberCalls = new HashSet<string>(StringComparer.Ordinal);
             var selfCalls = new HashSet<string>(StringComparer.Ordinal);
+
+            foreach (Match m in MarkupStaticMemberRegex().Matches(markupOnly))
+            {
+                if (!m.Groups[3].Success) continue;
+                var receiverName = m.Groups[1].Value;
+                var methodName = m.Groups[2].Value;
+                if (receiverName.Length < 2 || CommonSystemOrHtmlIdentifiers.Contains(receiverName)) continue;
+                var resolvedStaticType = ResolveReceiverType(comp, receiverName);
+                if (resolvedStaticType is not null &&
+                    methodsByOwnerAndName.TryGetValue((resolvedStaticType, methodName), out var staticIndices))
+                {
+                    foreach (var idx in staticIndices)
+                    {
+                        AddCaller(callersByMethodIndex, idx, comp.TypeId);
+                    }
+                }
+            }
 
             foreach (Match m in MemberCallRegex().Matches(markupOnly))
             {
@@ -1869,10 +2074,22 @@ internal static partial class RazorMetadataScanner
         string filePath,
         string projectDir,
         Dictionary<string, List<string>> importsByDir,
-        string content)
+        string content,
+        IReadOnlyList<string>? extraGlobalUsings = null)
     {
         var usings = new List<string>();
         var seen = new HashSet<string>(StringComparer.Ordinal);
+
+        if (extraGlobalUsings is { Count: > 0 })
+        {
+            foreach (var gu in extraGlobalUsings)
+            {
+                if (!string.IsNullOrWhiteSpace(gu) && seen.Add(gu))
+                {
+                    usings.Add(gu);
+                }
+            }
+        }
 
         // Walk from projectDir down to file's directory collecting _Imports.razor
         var dirs = new List<string>();
@@ -2096,7 +2313,12 @@ internal static partial class RazorMetadataScanner
     public static void MarkCshtmlViewReferences(
         IReadOnlyList<(string ProjectName, string? ProjectFilePath)> projects,
         List<CodeNode> nodes,
-        HashSet<string> knownTypeIds)
+        HashSet<string> knownTypeIds,
+        string? rootDir = null,
+        Dictionary<(string From, string To, DependencyKind Kind), (int Weight, SourceLocation? Location)>? edgeAggregator = null,
+        IReadOnlyDictionary<string, List<(string TypeId, string? Namespace)>>? staticExtensionOwnersByMethodName = null,
+        IReadOnlyDictionary<string, List<string>>? tagHelpersByTagName = null,
+        IReadOnlyDictionary<string, List<string>>? tagHelpersByAttrName = null)
     {
         if (projects.Count == 0 || nodes.Count == 0)
         {
@@ -2106,6 +2328,7 @@ internal static partial class RazorMetadataScanner
         var typeIndexById = new Dictionary<string, int>(StringComparer.Ordinal);
         var typeIdsBySimpleName = new Dictionary<string, List<string>>(StringComparer.Ordinal);
         var methodIndicesByOwnerAndName = new Dictionary<(string OwnerId, string Name), List<int>>();
+        var methodIndicesByOwner = new Dictionary<string, List<int>>(StringComparer.Ordinal);
         var methodIndicesByName = new Dictionary<string, List<int>>(StringComparer.Ordinal);
 
         for (var i = 0; i < nodes.Count; i++)
@@ -2133,6 +2356,12 @@ internal static partial class RazorMetadataScanner
                     methodIndicesByOwnerAndName[key] = list;
                 }
                 list.Add(i);
+                if (!methodIndicesByOwner.TryGetValue(n.ContainingTypeId, out var ownerMethods))
+                {
+                    ownerMethods = [];
+                    methodIndicesByOwner[n.ContainingTypeId] = ownerMethods;
+                }
+                ownerMethods.Add(i);
                 if (!methodIndicesByName.TryGetValue(n.Name, out var byName))
                 {
                     byName = [];
@@ -2178,6 +2407,9 @@ internal static partial class RazorMetadataScanner
                 try { content = File.ReadAllText(file); }
                 catch { continue; }
 
+                var relCshtmlPath = rootDir is not null
+                    ? SymbolDependencyExtractor.MakeRelativePath(rootDir, file)
+                    : Path.GetFileName(file);
                 var usings = CollectEffectiveUsings(file, projectDir, viewImportsByDir, content);
 
                 string? ResolveCshtmlType(string rawType)
@@ -2210,22 +2442,37 @@ internal static partial class RazorMetadataScanner
                     }
                 }
 
+                void RecordModelToTargetEdge(string targetTypeId, DependencyKind kind, int line)
+                {
+                    if (edgeAggregator is null || modelTypes.Count == 0) return;
+                    var loc = new SourceLocation(relCshtmlPath, line, 1);
+                    foreach (var mt in modelTypes)
+                    {
+                        if (!string.Equals(mt, targetTypeId, StringComparison.Ordinal))
+                        {
+                            SymbolDependencyExtractor.AddEdge(edgeAggregator, mt, targetTypeId, kind, loc);
+                        }
+                    }
+                }
+
                 foreach (Match m in InjectDirectiveRegex().Matches(content))
                 {
                     var resolved = ResolveCshtmlType(m.Groups[1].Value);
                     if (resolved is not null && typeIndexById.TryGetValue(resolved, out var tidx))
                     {
                         markedNodeIndices.Add(tidx);
+                        RecordModelToTargetEdge(resolved, DependencyKind.FieldOrProperty, ComputeLineNumber(content, m.Index));
                     }
                 }
 
                 // Static or type-qualified accesses and extension method calls in .cshtml
-                // (e.g. ManageNavPages.IndexNavClass(ViewContext), ViewData.AddActivePage(...))
-                foreach (Match m in System.Text.RegularExpressions.Regex.Matches(content, @"\b([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\s*(\()?", RegexOptions.CultureInvariant))
+                // (e.g. @Html.FormBlock(...), ManageNavPages.IndexNavClass(ViewContext), ViewData.AddActivePage(...))
+                foreach (Match m in System.Text.RegularExpressions.Regex.Matches(content, @"\b([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>\r\n]+>)?\s*(\()?", RegexOptions.CultureInvariant))
                 {
                     var receiver = m.Groups[1].Value;
                     var member = m.Groups[2].Value;
                     var isCall = m.Groups[3].Success;
+                    var line = ComputeLineNumber(content, m.Index);
                     if (receiver == "Model")
                     {
                         if (isCall)
@@ -2245,38 +2492,120 @@ internal static partial class RazorMetadataScanner
                     if (resolved is not null && typeIndexById.TryGetValue(resolved, out var tidx))
                     {
                         markedNodeIndices.Add(tidx);
+                        RecordModelToTargetEdge(resolved, isCall ? DependencyKind.MethodCall : DependencyKind.TypeReference, line);
                         if (isCall && methodIndicesByOwnerAndName.TryGetValue((resolved, member), out var mIndices))
                         {
                             foreach (var mi in mIndices) markedNodeIndices.Add(mi);
                         }
                     }
-                    else if (isCall && methodIndicesByName.TryGetValue(member, out var extCandidates))
+                    else if (isCall)
                     {
-                        var staticMatches = new List<int>();
-                        foreach (var mi in extCandidates)
-                        {
-                            var mn = nodes[mi];
-                            if (!mn.IsStatic) continue;
-                            if (mn.Namespace is not null && usings.Contains(mn.Namespace))
-                            {
-                                staticMatches.Add(mi);
-                            }
-                        }
+                        var matchedOwnerIds = new HashSet<string>(StringComparer.Ordinal);
 
-                        if (staticMatches.Count == 0 && extCandidates.Count <= 3)
+                        if (methodIndicesByName.TryGetValue(member, out var extCandidates))
                         {
+                            var staticMatches = new List<int>();
                             foreach (var mi in extCandidates)
                             {
-                                if (nodes[mi].IsStatic) staticMatches.Add(mi);
+                                var mn = nodes[mi];
+                                if (!mn.IsStatic) continue;
+                                if (mn.Namespace is not null && usings.Contains(mn.Namespace))
+                                {
+                                    staticMatches.Add(mi);
+                                }
+                            }
+
+                            if (staticMatches.Count == 0 && extCandidates.Count <= 3)
+                            {
+                                foreach (var mi in extCandidates)
+                                {
+                                    if (nodes[mi].IsStatic) staticMatches.Add(mi);
+                                }
+                            }
+
+                            foreach (var mi in staticMatches)
+                            {
+                                markedNodeIndices.Add(mi);
+                                if (nodes[mi].ContainingTypeId is { } ownerId)
+                                {
+                                    matchedOwnerIds.Add(ownerId);
+                                }
                             }
                         }
 
-                        foreach (var mi in staticMatches)
+                        // Type-scope fallback when IncludeMethods == false: resolve static/extension methods from Roslyn symbols
+                        if (matchedOwnerIds.Count == 0 &&
+                            staticExtensionOwnersByMethodName is not null &&
+                            staticExtensionOwnersByMethodName.TryGetValue(member, out var extOwners))
                         {
-                            markedNodeIndices.Add(mi);
-                            if (nodes[mi].ContainingTypeId is { } ownerId && typeIndexById.TryGetValue(ownerId, out var ownerIdx))
+                            var inUsingOwners = extOwners
+                                .Where(o => o.Namespace is not null && usings.Contains(o.Namespace))
+                                .Select(o => o.TypeId)
+                                .ToList();
+                            var chosenOwners = inUsingOwners.Count > 0
+                                ? inUsingOwners
+                                : (extOwners.Count <= 3 ? extOwners.Select(o => o.TypeId).ToList() : []);
+                            foreach (var ownerId in chosenOwners)
+                            {
+                                matchedOwnerIds.Add(ownerId);
+                            }
+                        }
+
+                        foreach (var ownerId in matchedOwnerIds)
+                        {
+                            if (typeIndexById.TryGetValue(ownerId, out var ownerIdx))
                             {
                                 markedNodeIndices.Add(ownerIdx);
+                            }
+                            RecordModelToTargetEdge(ownerId, DependencyKind.MethodCall, line);
+                        }
+                    }
+                }
+
+                // Custom TagHelper elements (<display-label-tag ...>) and attributes
+                if (tagHelpersByTagName is { Count: > 0 })
+                {
+                    foreach (Match m in HtmlTagNameRegex().Matches(content))
+                    {
+                        var tagName = m.Groups[1].Value;
+                        if (tagHelpersByTagName.TryGetValue(tagName, out var helperIds))
+                        {
+                            var line = ComputeLineNumber(content, m.Index);
+                            foreach (var helperId in helperIds)
+                            {
+                                if (typeIndexById.TryGetValue(helperId, out var hIdx))
+                                {
+                                    markedNodeIndices.Add(hIdx);
+                                }
+                                if (methodIndicesByOwner.TryGetValue(helperId, out var hMethods))
+                                {
+                                    foreach (var mi in hMethods) markedNodeIndices.Add(mi);
+                                }
+                                RecordModelToTargetEdge(helperId, DependencyKind.TypeReference, line);
+                            }
+                        }
+                    }
+                }
+
+                if (tagHelpersByAttrName is { Count: > 0 })
+                {
+                    foreach (var (attrName, helperIds) in tagHelpersByAttrName)
+                    {
+                        var attrIdx = content.IndexOf(attrName, StringComparison.OrdinalIgnoreCase);
+                        if (attrIdx >= 0)
+                        {
+                            var line = ComputeLineNumber(content, attrIdx);
+                            foreach (var helperId in helperIds)
+                            {
+                                if (typeIndexById.TryGetValue(helperId, out var hIdx))
+                                {
+                                    markedNodeIndices.Add(hIdx);
+                                }
+                                if (methodIndicesByOwner.TryGetValue(helperId, out var hMethods))
+                                {
+                                    foreach (var mi in hMethods) markedNodeIndices.Add(mi);
+                                }
+                                RecordModelToTargetEdge(helperId, DependencyKind.TypeReference, line);
                             }
                         }
                     }
@@ -2302,6 +2631,7 @@ internal static partial class RazorMetadataScanner
                     if (resolved is not null && typeIndexById.TryGetValue(resolved, out var tidx))
                     {
                         markedNodeIndices.Add(tidx);
+                        RecordModelToTargetEdge(resolved, DependencyKind.ObjectCreation, ComputeLineNumber(content, m.Index));
                     }
                 }
             }

@@ -55,7 +55,7 @@ internal static partial class XamlMetadataScanner
         "Hyperlink", "NavigationService", "CommandManager", "Validation", "ScrollViewer", "GridViewColumnHeader"
     };
 
-    public static XamlProjectScanResult ScanProjectDirectory(string? projectFilePath, string rootDir)
+    public static XamlProjectScanResult ScanProjectDirectory(string? projectFilePath, string rootDir, string? projectName = null)
     {
         var entryPoints = new HashSet<string>(StringComparer.Ordinal);
         var xamlClasses = new HashSet<string>(StringComparer.Ordinal);
@@ -80,6 +80,7 @@ internal static partial class XamlMetadataScanner
         }
 
         var classByRelPath = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var relPathsSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var parsedDocs = new List<(string FullPath, string RelToProj, XDocument Doc, string? XClass)>();
 
         foreach (var file in xamlFiles)
@@ -96,6 +97,7 @@ internal static partial class XamlMetadataScanner
                 var xClass = root.Attribute(Xaml2006Ns + "Class")?.Value?.Trim();
                 var relToProj = Path.GetRelativePath(projectDir, file).Replace('\\', '/');
                 parsedDocs.Add((file, relToProj, doc, xClass));
+                relPathsSet.Add(relToProj);
 
                 if (!string.IsNullOrWhiteSpace(xClass))
                 {
@@ -108,6 +110,58 @@ internal static partial class XamlMetadataScanner
                 // Ignore malformed or non-standard XAML files
             }
         }
+
+        // Build transitive merged-dictionary ownership map so code-behindless ResourceDictionaries
+        // (e.g. Resources/Templates.xaml merged from App.xaml) link back to their merging x:Class owner(s).
+        var directMergedParents = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (_, relToProj, doc, _) in parsedDocs)
+        {
+            foreach (var el in doc.Descendants())
+            {
+                if (!el.Name.LocalName.Equals("ResourceDictionary", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                var srcUri = el.Attribute("Source")?.Value?.Trim();
+                if (string.IsNullOrWhiteSpace(srcUri)) continue;
+                var targetRel = ResolveRelativeXamlPath(srcUri, relToProj, relPathsSet);
+                if (targetRel is null || string.Equals(targetRel, relToProj, StringComparison.OrdinalIgnoreCase)) continue;
+                if (!directMergedParents.TryGetValue(targetRel, out var parents))
+                {
+                    parents = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    directMergedParents[targetRel] = parents;
+                }
+                parents.Add(relToProj);
+            }
+        }
+
+        HashSet<string> ResolveMergingOwners(string relToProj)
+        {
+            var owners = new HashSet<string>(StringComparer.Ordinal);
+            var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { relToProj };
+            var queue = new Queue<string>();
+            queue.Enqueue(relToProj);
+            while (queue.Count > 0)
+            {
+                var cur = queue.Dequeue();
+                if (!directMergedParents.TryGetValue(cur, out var parents)) continue;
+                foreach (var parentRel in parents)
+                {
+                    if (!visited.Add(parentRel)) continue;
+                    if (classByRelPath.TryGetValue(parentRel, out var parentClass))
+                    {
+                        owners.Add(parentClass);
+                    }
+                    else
+                    {
+                        queue.Enqueue(parentRel);
+                    }
+                }
+            }
+            return owners;
+        }
+
+        var fallbackProjectNodeId = !string.IsNullOrWhiteSpace(projectName) ? $"project:{projectName}" : null;
 
         foreach (var (fullPath, relToProj, doc, xClass) in parsedDocs)
         {
@@ -237,17 +291,34 @@ internal static partial class XamlMetadataScanner
                 continue;
             }
 
-            var seenTargets = new HashSet<string>(StringComparer.Ordinal);
+            var mergingOwners = string.IsNullOrWhiteSpace(xClass)
+                ? ResolveMergingOwners(relToProj)
+                : null;
+            var seenTargets = new HashSet<(string From, string To)>();
             void RecordTarget(string targetId, int line)
             {
                 if (string.IsNullOrWhiteSpace(xClass))
                 {
                     // ResourceDictionary / code-behindless XAML templates and styles instantiate/use these types at runtime
                     entryPoints.Add(targetId);
+                    if (mergingOwners is { Count: > 0 })
+                    {
+                        foreach (var owner in mergingOwners)
+                        {
+                            if (!string.Equals(owner, targetId, StringComparison.Ordinal) && seenTargets.Add((owner, targetId)))
+                            {
+                                typeRefs.Add((owner, targetId, new SourceLocation(relFromRoot, line, 1)));
+                            }
+                        }
+                    }
+                    else if (fallbackProjectNodeId is not null && seenTargets.Add((fallbackProjectNodeId, targetId)))
+                    {
+                        typeRefs.Add((fallbackProjectNodeId, targetId, new SourceLocation(relFromRoot, line, 1)));
+                    }
                     return;
                 }
 
-                if (!string.Equals(xClass, targetId, StringComparison.Ordinal) && seenTargets.Add(targetId))
+                if (!string.Equals(xClass, targetId, StringComparison.Ordinal) && seenTargets.Add((xClass, targetId)))
                 {
                     typeRefs.Add((xClass, targetId, new SourceLocation(relFromRoot, line, 1)));
                 }
@@ -354,10 +425,89 @@ internal static partial class XamlMetadataScanner
                         }
                     }
                 }
+
+                // Inside <DataTemplate DataType="{x:Type vm:FooViewModel}"> ... <views:FooView /> ... </DataTemplate>,
+                // link View -> ViewModel (MVVM-safe direction) so template bindings appear in the dependency graph.
+                if (el.Name.LocalName is "DataTemplate" or "HierarchicalDataTemplate")
+                {
+                    var dtAttr = el.Attributes().FirstOrDefault(a => a.Name.LocalName == "DataType");
+                    if (dtAttr is not null)
+                    {
+                        string? dataTypeId = null;
+                        var dtVal = dtAttr.Value.Trim();
+                        var dtMatch = XTypeMarkupRegex().Match(dtVal);
+                        if (dtMatch.Success && prefixToClrNamespace.TryGetValue(dtMatch.Groups[1].Value, out var dtNs))
+                        {
+                            dataTypeId = $"{dtNs}.{dtMatch.Groups[2].Value}";
+                        }
+                        else
+                        {
+                            var bareDt = BarePrefixedTypeRegex().Match(dtVal);
+                            if (bareDt.Success && prefixToClrNamespace.TryGetValue(bareDt.Groups[1].Value, out var bareNs))
+                            {
+                                dataTypeId = $"{bareNs}.{bareDt.Groups[2].Value}";
+                            }
+                        }
+
+                        if (!string.IsNullOrWhiteSpace(dataTypeId))
+                        {
+                            foreach (var child in el.Descendants())
+                            {
+                                if (!string.IsNullOrEmpty(child.Name.NamespaceName) &&
+                                    xmlNsToClrNs.TryGetValue(child.Name.NamespaceName, out var viewNs))
+                                {
+                                    var childLocal = child.Name.LocalName;
+                                    var dotIdx = childLocal.IndexOf('.');
+                                    var viewTypeName = dotIdx > 0 ? childLocal[..dotIdx] : childLocal;
+                                    var viewTypeId = $"{viewNs}.{viewTypeName}";
+                                    if (!string.Equals(viewTypeId, dataTypeId, StringComparison.Ordinal) &&
+                                        seenTargets.Add((viewTypeId, dataTypeId)))
+                                    {
+                                        var childLine = child is System.Xml.IXmlLineInfo cli && cli.HasLineInfo() ? cli.LineNumber : line;
+                                        typeRefs.Add((viewTypeId, dataTypeId, new SourceLocation(relFromRoot, childLine, 1)));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
         return new XamlProjectScanResult(entryPoints, xamlClasses, typeRefs, eventHandlersByType);
+    }
+
+    private static string? ResolveRelativeXamlPath(
+        string sourceUri,
+        string ownerRelPath,
+        HashSet<string> knownRelPaths)
+    {
+        var normalized = sourceUri.Replace('\\', '/');
+        var componentIdx = normalized.IndexOf(";component/", StringComparison.OrdinalIgnoreCase);
+        if (componentIdx >= 0)
+        {
+            normalized = normalized[(componentIdx + ";component/".Length)..];
+        }
+        normalized = normalized.TrimStart('/');
+
+        if (knownRelPaths.Contains(normalized))
+        {
+            return normalized;
+        }
+
+        var ownerDir = Path.GetDirectoryName(ownerRelPath)?.Replace('\\', '/');
+        if (!string.IsNullOrEmpty(ownerDir))
+        {
+            var combined = $"{ownerDir}/{normalized}";
+            if (knownRelPaths.Contains(combined))
+            {
+                return combined;
+            }
+        }
+
+        return knownRelPaths.FirstOrDefault(p =>
+            p.EndsWith("/" + normalized, StringComparison.OrdinalIgnoreCase) ||
+            p.Equals(normalized, StringComparison.OrdinalIgnoreCase));
     }
 
     private static string? ResolveStartupUriClass(
