@@ -8,6 +8,19 @@ namespace ArchLens.Analysis;
 /// </summary>
 public sealed class ArchitectureAnalyzerService
 {
+    private static readonly HashSet<string> ArchitecturalCuratedRules = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "CA1001", "CA1063", "CA1502", "CA1506", "CA1806", "CA1816",
+        "CA2000", "CA2012", "CA2016", "CA2213", "CA2215", "CA2216", "CA2245",
+        "CA2300", "CA2301", "CA2310", "CA2311", "CA2326",
+        "CA5350", "CA5351", "CA5359", "CA5394"
+    };
+
+    private static readonly HashSet<string> ArchitecturalNoisyRules = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "CA1068", "CA1848", "CA1822", "CA1859", "CA1873", "CA1062", "CA1707", "CA2007"
+    };
+
     private readonly MetricsEngine _metricsEngine;
     private readonly IReadOnlyList<IEntryPointDetector> _customEntryPointDetectors;
     private readonly DeadCodeAnalyzer _deadCodeAnalyzer;
@@ -20,6 +33,9 @@ public sealed class ArchitectureAnalyzerService
         _customEntryPointDetectors = customEntryPointDetectors?.ToList() ?? [];
         _deadCodeAnalyzer = new DeadCodeAnalyzer(_customEntryPointDetectors);
     }
+
+    public SuggestedConfigResult SuggestConfig(CodeGraph graph) =>
+        ArchitectureTopologyInferrer.Infer(graph, _metricsEngine.CalculateTypeMetrics(graph));
 
     public SolutionOverviewReport GetOverview(ArchitectureSnapshot snapshot, int topNamespacesLimit = 25)
     {
@@ -445,7 +461,9 @@ public sealed class ArchitectureAnalyzerService
                 id.StartsWith("CLEAN-", StringComparison.OrdinalIgnoreCase) ||
                 id.StartsWith("VSA-", StringComparison.OrdinalIgnoreCase) ||
                 id.StartsWith("MOD-", StringComparison.OrdinalIgnoreCase) ||
-                id.StartsWith("DDD-", StringComparison.OrdinalIgnoreCase);
+                id.StartsWith("DDD-", StringComparison.OrdinalIgnoreCase) ||
+                id.StartsWith("LIB-", StringComparison.OrdinalIgnoreCase) ||
+                id.StartsWith("MIN-", StringComparison.OrdinalIgnoreCase);
 
             var depSelectorRules = ruleList
                 .Where(r => r is ForbidDependencyRule or AllowOnlyDependenciesRule)
@@ -466,7 +484,14 @@ public sealed class ArchitectureAnalyzerService
             else if (presetBoundaryRules.Count > 0 && presetBoundaryRules.All(r => IsUnmatchedSelector(r, graph)))
             {
                 var ruleIds = string.Join(", ", presetBoundaryRules.Select(r => r.Id));
-                configNote = $"Advisory: all architectural boundary rule(s) ({ruleIds}) matched 0 symbols in the graph. Customize layer/slice globs in .archlens.yaml ('layers:' / 'segment:') or pass --root-namespace / rootNamespace to match this codebase's naming.";
+                var inferred = ArchitectureTopologyInferrer.Infer(graph, typeMetrics);
+                var rootHint = string.IsNullOrWhiteSpace(inferred.RootNamespace)
+                    ? string.Empty
+                    : $" (root_namespace: '{inferred.RootNamespace}')";
+                var layersHint = inferred.Layers.Count > 0
+                    ? "; suggested layers: " + string.Join(", ", inferred.Layers.Select(kv => $"{kv.Key}=[{string.Join(", ", kv.Value)}]"))
+                    : string.Empty;
+                configNote = $"Advisory: all architectural boundary rule(s) ({ruleIds}) matched 0 symbols in the graph. Suggested preset: '{inferred.RecommendedPreset}'{rootHint}{layersHint}. Customize .archlens.yaml ('layers:' / 'preset:') or pass --root-namespace / rootNamespace to match this codebase.";
             }
             else if (allSelectorRules.Count > 0)
             {
@@ -698,8 +723,27 @@ public sealed class ArchitectureAnalyzerService
         RuleSeverity? minSeverity = null,
         string? filterPattern = null,
         bool excludeDegradedProjects = true,
-        bool elevated = false)
+        bool elevated = false,
+        int? maxPerRule = null,
+        IReadOnlySet<string>? excludeRules = null,
+        string? profile = null)
     {
+        string? normalizedProfile = null;
+        if (!string.IsNullOrWhiteSpace(profile))
+        {
+            normalizedProfile = profile.Trim().ToLowerInvariant() switch
+            {
+                "architectural" or "arch" => "architectural",
+                "all" or "default" => "all",
+                _ => throw new ArgumentException(
+                    $"Unknown analyzer profile '{profile}'. Supported profiles: 'architectural', 'all'.",
+                    nameof(profile))
+            };
+        }
+
+        var excludeRuleSet = excludeRules is { Count: > 0 }
+            ? new HashSet<string>(excludeRules.Where(r => !string.IsNullOrWhiteSpace(r)).Select(r => r.Trim()), StringComparer.OrdinalIgnoreCase)
+            : null;
         var filter = categories is { Count: > 0 } &&
                      !categories.Any(c => c.Equals("all", StringComparison.OrdinalIgnoreCase) || c == "*")
             ? categories.ToHashSet(StringComparer.OrdinalIgnoreCase)
@@ -837,14 +881,66 @@ public sealed class ArchitectureAnalyzerService
                         MatchesTypeOrNamespaceInFile(d))
             .ToList();
 
-        var filtered = matchingScope
+        var afterSeverity = matchingScope
             .Where(d => !minSeverity.HasValue || d.Severity >= minSeverity.Value)
-            .OrderByDescending(d => d.Severity)
-            .ThenBy(d => d.Id, StringComparer.Ordinal)
-            .ThenBy(d => d.Location?.FilePath, StringComparer.Ordinal)
             .ToList();
 
-        var hiddenBySeverity = matchingScope.Count - filtered.Count;
+        var hiddenBySeverity = matchingScope.Count - afterSeverity.Count;
+
+        var afterExcludes = excludeRuleSet is { Count: > 0 }
+            ? afterSeverity.Where(d => !excludeRuleSet.Contains(d.Id)).ToList()
+            : afterSeverity;
+
+        var filteredOutByProfile = 0;
+        List<AnalyzerDiagnostic> afterProfile;
+        if (normalizedProfile == "architectural")
+        {
+            var explicitlyTargetedNoisyRule = !string.IsNullOrWhiteSpace(filterPattern) &&
+                ArchitecturalNoisyRules.Contains(filterPattern.Trim());
+            afterProfile = new List<AnalyzerDiagnostic>(afterExcludes.Count);
+            foreach (var d in afterExcludes)
+            {
+                var isExplicitlyRequested = explicitlyTargetedNoisyRule &&
+                    d.Id.Equals(filterPattern!.Trim(), StringComparison.OrdinalIgnoreCase);
+                if (!isExplicitlyRequested && ArchitecturalNoisyRules.Contains(d.Id))
+                {
+                    filteredOutByProfile++;
+                    continue;
+                }
+
+                var isCurated = ArchitecturalCuratedRules.Contains(d.Id);
+                var isBuiltInMicrosoftRule =
+                    d.Id.StartsWith("CA", StringComparison.OrdinalIgnoreCase) ||
+                    d.Id.StartsWith("IDE", StringComparison.OrdinalIgnoreCase);
+
+                if (isExplicitlyRequested || isCurated || d.Severity == RuleSeverity.Error || !isBuiltInMicrosoftRule)
+                {
+                    afterProfile.Add(d);
+                }
+                else
+                {
+                    filteredOutByProfile++;
+                }
+            }
+        }
+        else
+        {
+            afterProfile = afterExcludes;
+        }
+
+        var filtered = normalizedProfile == "architectural"
+            ? afterProfile
+                .OrderByDescending(d => d.Severity)
+                .ThenByDescending(d => ArchitecturalCuratedRules.Contains(d.Id))
+                .ThenBy(d => d.Id, StringComparer.Ordinal)
+                .ThenBy(d => d.Location?.FilePath, StringComparer.Ordinal)
+                .ToList()
+            : afterProfile
+                .OrderByDescending(d => d.Severity)
+                .ThenBy(d => d.Id, StringComparer.Ordinal)
+                .ThenBy(d => d.Location?.FilePath, StringComparer.Ordinal)
+                .ToList();
+
         var analyzersLoaded = graph.AnalyzersLoadedCount;
 
         string? note = null;
@@ -862,6 +958,10 @@ public sealed class ArchitectureAnalyzerService
         {
             note = $"0 diagnostics matched filter '{filterPattern}' (out of {inScopeBeforeFilter.Count} in scope; filter matches rule ID, project name, file path, or owning type/namespace).";
         }
+        else if (filtered.Count == 0 && filteredOutByProfile > 0)
+        {
+            note = $"0 diagnostics matched profile='architectural' ({filteredOutByProfile} noisy or non-architectural diagnostic(s) filtered out). Pass profile='all' to inspect all diagnostics.";
+        }
         else if (hiddenBySeverity > 0 && minSeverity.HasValue)
         {
             note = elevated
@@ -875,7 +975,77 @@ public sealed class ArchitectureAnalyzerService
                 : "0 enabled diagnostics matched the requested categories/severity. Some loaded analyzer rules are Info/Hidden or suppressed by default; pass --elevate-warnings (MCP: elevateToWarning: true) to evaluate them.";
         }
 
+        var ruleSummary = filtered
+            .GroupBy(d => d.Id, StringComparer.OrdinalIgnoreCase)
+            .Select(g =>
+            {
+                var first = g.First();
+                var maxSev = g.Max(d => d.Severity);
+                var title = g.Select(d => d.Title).FirstOrDefault(t => !string.IsNullOrWhiteSpace(t)) ?? first.Id;
+                var category = g.Select(d => d.Category).FirstOrDefault(c => !string.IsNullOrWhiteSpace(c)) ?? string.Empty;
+                var projectCount = g.Select(d => d.ProjectName)
+                    .Where(p => !string.IsNullOrWhiteSpace(p))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .Count();
+                var samples = g.Select(d => d.Location)
+                    .Where(l => l is not null && !string.IsNullOrWhiteSpace(l.FilePath))
+                    .Distinct()
+                    .Take(3)
+                    .Select(l => l!)
+                    .ToList();
+                return new AnalyzerRuleSummary(
+                    Id: first.Id,
+                    Title: title,
+                    Category: category,
+                    Severity: maxSev,
+                    Count: g.Count(),
+                    ProjectCount: projectCount,
+                    SampleLocations: samples);
+            })
+            .OrderByDescending(s => s.Severity)
+            .ThenByDescending(s => s.Count)
+            .ThenBy(s => s.Id, StringComparer.Ordinal)
+            .ToList();
+
+        var byCategory = filtered
+            .GroupBy(d => string.IsNullOrWhiteSpace(d.Category) ? "(uncategorized)" : d.Category, StringComparer.OrdinalIgnoreCase)
+            .OrderByDescending(g => g.Count())
+            .ThenBy(g => g.Key, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(
+                g => g.First().Category is { Length: > 0 } c ? c : "(uncategorized)",
+                g => g.Count(),
+                StringComparer.OrdinalIgnoreCase);
+
+        var byProject = filtered
+            .GroupBy(d => string.IsNullOrWhiteSpace(d.ProjectName) ? "(unspecified)" : d.ProjectName, StringComparer.OrdinalIgnoreCase)
+            .OrderByDescending(g => g.Count())
+            .ThenBy(g => g.Key, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(
+                g => g.First().ProjectName is { Length: > 0 } p ? p : "(unspecified)",
+                g => g.Count(),
+                StringComparer.OrdinalIgnoreCase);
+
         var clamped = Math.Max(1, maxItems);
+        List<AnalyzerDiagnostic> returnedDiagnostics;
+        if (maxPerRule is > 0)
+        {
+            var cap = maxPerRule.Value;
+            var perRuleCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            returnedDiagnostics = new List<AnalyzerDiagnostic>(Math.Min(filtered.Count, clamped));
+            foreach (var d in filtered)
+            {
+                var seen = perRuleCounts.GetValueOrDefault(d.Id, 0);
+                if (seen >= cap) continue;
+                perRuleCounts[d.Id] = seen + 1;
+                returnedDiagnostics.Add(d);
+                if (returnedDiagnostics.Count >= clamped) break;
+            }
+        }
+        else
+        {
+            returnedDiagnostics = filtered.Take(clamped).ToList();
+        }
+
         var requestedAll = categories is { Count: > 0 } &&
             categories.Any(c => c.Equals("all", StringComparison.OrdinalIgnoreCase) || c == "*");
         List<string> distinctCats;
@@ -906,12 +1076,16 @@ public sealed class ArchitectureAnalyzerService
             ErrorCount: filtered.Count(d => d.Severity == RuleSeverity.Error),
             WarningCount: filtered.Count(d => d.Severity == RuleSeverity.Warning),
             InfoCount: filtered.Count(d => d.Severity == RuleSeverity.Info),
-            Truncated: filtered.Count > clamped,
+            Truncated: filtered.Count > returnedDiagnostics.Count,
             Categories: distinctCats,
-            Diagnostics: filtered.Take(clamped).ToList(),
+            Diagnostics: returnedDiagnostics,
             HiddenBySeverityCount: hiddenBySeverity > 0 ? hiddenBySeverity : null,
             AnalyzersLoaded: analyzersLoaded,
-            Note: note);
+            Note: note,
+            RuleSummary: ruleSummary,
+            ByCategory: byCategory,
+            ByProject: byProject,
+            Profile: normalizedProfile);
     }
 
     public SymbolInspectionReport? InspectSymbol(
@@ -976,10 +1150,19 @@ public sealed class ArchitectureAnalyzerService
         IEnumerable<ICustomMetricCalculator>? extraMetricCalculators = null,
         IEnumerable<IEntryPointDetector>? extraEntryPointDetectors = null,
         bool excludeDegradedProjects = true,
-        string? rootNamespace = null)
+        string? rootNamespace = null,
+        string? baselineSource = null,
+        bool includeDeadCodeDelta = true)
     {
-        var baseTypes = baseline.Graph.GetNodes(NodeKind.Type).Count();
-        var currTypes = current.Graph.GetNodes(NodeKind.Type).Count();
+        var baseTypeNodes = baseline.Graph.GetNodes(NodeKind.Type).ToList();
+        var currTypeNodes = current.Graph.GetNodes(NodeKind.Type).ToList();
+        var baseTypes = baseTypeNodes.Count;
+        var currTypes = currTypeNodes.Count;
+
+        var totalComplexityDelta = currTypeNodes.Sum(t => t.CyclomaticComplexity) - baseTypeNodes.Sum(t => t.CyclomaticComplexity);
+        int? totalCognitiveDelta = (baseline.Graph.LoadStatus?.Approximate == true || current.Graph.LoadStatus?.Approximate == true)
+            ? null
+            : currTypeNodes.Sum(t => t.CognitiveComplexity) - baseTypeNodes.Sum(t => t.CognitiveComplexity);
 
         var ruleList = rules?.ToList() ?? [];
         var cycleScopes = ruleList.OfType<NoCyclesRule>().Select(r => r.Scope).Distinct().Order().ToList();
@@ -1117,6 +1300,14 @@ public sealed class ArchitectureAnalyzerService
             diffNotes.Add($"Configuration/evaluation error: {string.Join(" | ", configErrorMessages)}");
         }
 
+        int? deadCodeCountDelta = null;
+        if (includeDeadCodeDelta && !emptyBaseline)
+        {
+            var baseDead = AnalyzeDeadCode(baseline.Graph, NodeKind.Type, maxItems: 1, extraDetectors: extraDetectors, profile: "auto").UnreferencedCount;
+            var currDead = AnalyzeDeadCode(current.Graph, NodeKind.Type, maxItems: 1, extraDetectors: extraDetectors, profile: "auto").UnreferencedCount;
+            deadCodeCountDelta = currDead - baseDead;
+        }
+
         return new SnapshotDiffResult(
             BaselineSnapshotId: baseline.SnapshotId,
             CurrentSnapshotId: current.SnapshotId,
@@ -1133,7 +1324,11 @@ public sealed class ArchitectureAnalyzerService
             BaselineViolationCount: baseViolations.Count,
             CurrentViolationCount: currViolations.Count,
             ConfigurationError: incompatibleMethodBaseline || (baseReport?.ConfigurationError ?? false) || (currReport?.ConfigurationError ?? false),
-            BaselineRulesDiffer: baselineRulesDiffer);
+            BaselineRulesDiffer: baselineRulesDiffer,
+            TotalComplexityDelta: totalComplexityDelta,
+            TotalCognitiveDelta: totalCognitiveDelta,
+            DeadCodeCountDelta: deadCodeCountDelta,
+            BaselineSource: baselineSource);
     }
 
     private static IReadOnlyList<CycleInfo> FindDiffCycles(

@@ -4,7 +4,7 @@ namespace ArchLens.Analysis;
 
 /// <summary>
 /// Ready-to-use architectural rule presets for Clean Architecture, Vertical Slice Architecture,
-/// Modular Monolith, and Domain-Driven Design (DDD).
+/// Modular Monolith, Domain-Driven Design (DDD), Reusable Libraries, and Minimal utility apps.
 /// </summary>
 public static class ArchitecturePresets
 {
@@ -14,20 +14,43 @@ public static class ArchitecturePresets
         string Description,
         IReadOnlyList<string> Aliases);
 
+    private static readonly IReadOnlyDictionary<string, IReadOnlyList<string>> DefaultLayerAliases =
+        new Dictionary<string, IReadOnlyList<string>>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Domain"] = ["Domain", "Core", "Model", "Models", "Entities"],
+            ["Application"] = ["Application", "UseCases", "AppServices"],
+            ["Infrastructure"] = ["Infrastructure", "Persistence", "Data", "Storage", "Adapters", "Clients", "External"],
+            ["Presentation"] = ["Presentation", "Web", "Api", "App", "Ui", "Shell", "Cli", "Host", "Server", "Bot", "Endpoints", "Pages", "Mcp"],
+            ["Features"] = ["Features", "Pages", "Endpoints"]
+        };
+
+    private static readonly IReadOnlyDictionary<string, IReadOnlyList<string>> LegacyLayerSubKeys =
+        new Dictionary<string, IReadOnlyList<string>>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Infrastructure"] = ["Infrastructure", "Persistence"],
+            ["Presentation"] = ["Presentation", "Web", "Api"]
+        };
+
     public static IReadOnlyList<PresetInfo> All { get; } =
     [
         new("clean-architecture", "Clean Architecture",
-            "Enforces inward dependency flow (Domain <- Application <- Infrastructure/Presentation), acyclic namespaces, zero captive DI dependencies, and complexity/cohesion limits.",
+            "Enforces inward dependency flow (Domain <- Application <- Infrastructure/Presentation), acyclic namespaces, zero captive DI dependencies, and calibrated complexity/cohesion limits.",
             ["clean", "onion"]),
         new("vertical-slice", "Vertical Slice Architecture",
-            "Isolates feature slices under *.Features.<Slice>.* from cross-slice dependencies, keeps Shared/Common independent of features, and guards complexity & DI lifetimes.",
+            "Isolates feature slices under *.Features/Pages/Endpoints.<Slice>.* from cross-slice dependencies, keeps Shared/Common independent of slices, and guards handler complexity & DI lifetimes.",
             ["vsa", "slices"]),
         new("modular-monolith", "Modular Monolith",
             "Enforces strict boundary isolation across *.Modules.<Module>.* so modules communicate only via .Contracts / .Public / .IntegrationEvents namespaces, with zero cycles or captive DI.",
             ["modular", "modules"]),
         new("ddd", "Domain-Driven Design (DDD)",
             "Protects the Domain model from Infrastructure/Presentation/Application leakage, enforces repository/interface naming conventions, acyclic namespaces, and cohesive aggregates (LCOM4).",
-            ["domain-driven-design"])
+            ["domain-driven-design"]),
+        new("library", "Class Library / SDK",
+            "Tailored for reusable NuGet packages, SDKs, and multi-target class libraries: enforces acyclic namespaces, readable methods, god-class/LCOM4 limits, and I* interface naming without vacuous app-layer rules.",
+            ["lib", "sdk", "nuget"]),
+        new("minimal", "Minimal Architecture",
+            "Lightweight baseline for small or flat applications without formal layers: guards against namespace cycles, excessive method complexity, god classes, and captive DI dependencies.",
+            ["min", "basic"])
     ];
 
     public static bool TryResolvePresetId(string name, out string canonicalId)
@@ -92,6 +115,8 @@ public static class ArchitecturePresets
             "vertical-slice" => CreateVerticalSliceRules(normalizedRoot, layerMapping, excludePatterns),
             "modular-monolith" => CreateModularMonolithRules(normalizedRoot, layerMapping, excludePatterns),
             "ddd" => CreateDddRules(normalizedRoot, layerMapping, excludePatterns),
+            "library" => CreateLibraryRules(normalizedRoot, excludePatterns),
+            "minimal" => CreateMinimalRules(normalizedRoot, excludePatterns),
             _ => throw new ArgumentException($"Unsupported preset '{presetName}'.", nameof(presetName))
         };
     }
@@ -115,6 +140,23 @@ public static class ArchitecturePresets
             ? "# root_namespace: MyApp"
             : $"root_namespace: \"{sanitizedRoot}\"";
 
+        if (canonical is "library" or "minimal")
+        {
+            return $"""
+                # ArchLens configuration generated from preset '{canonical}'
+                version: 1
+                preset: {canonical}
+                {nsLine}
+
+                # Optional namespace patterns to exclude (e.g. vendored code or generated helpers):
+                # exclude:
+                #   - "MyLib.Generated.*"
+
+                # You can append project-specific rules below; they are merged with the preset rules.
+                rules: []
+                """;
+        }
+
         return $"""
             # ArchLens configuration generated from preset '{canonical}'
             version: 1
@@ -136,30 +178,51 @@ public static class ArchitecturePresets
     private static IReadOnlyList<IArchitectureRule> CreateCleanArchitectureRules(
         string? root,
         IReadOnlyDictionary<string, IReadOnlyList<string>>? layerMapping,
-        IReadOnlyList<string>? excludePatterns) =>
-    [
-        new ForbidDependencyRule(
-            "CLEAN-001", "Domain must not depend on outer layers",
-            "Domain layer must remain pure with zero references to Application, Infrastructure, Persistence, Web, or Api.",
-            RuleSeverity.Error,
-            LayerPatterns(root, layerMapping, "Domain"),
-            LayerPatterns(root, layerMapping, "Application", "Infrastructure", "Persistence", "Presentation", "Web", "Api"),
-            excludeFromPatterns: excludePatterns),
+        IReadOnlyList<string>? excludePatterns)
+    {
+        var domainPatterns = LayerPatterns(root, layerMapping, "Domain");
+        var appPatterns = LayerPatterns(root, layerMapping, "Application");
+        var outerFromDomain = LayerPatterns(root, layerMapping, "Application", "Infrastructure", "Presentation");
+        var outerFromApp = LayerPatterns(root, layerMapping, "Infrastructure", "Presentation");
 
-        new ForbidDependencyRule(
-            "CLEAN-002", "Application must not depend on Infrastructure or Presentation",
-            "Application use cases should depend only on Domain abstractions, never concrete Infrastructure or Web/UI layers.",
-            RuleSeverity.Error,
-            LayerPatterns(root, layerMapping, "Application"),
-            LayerPatterns(root, layerMapping, "Infrastructure", "Persistence", "Presentation", "Web", "Api"),
-            excludeFromPatterns: excludePatterns),
+        // Avoid misclassifying nested Models/Entities subfolders inside outer layers (e.g. Application.Common.Models) as Domain
+        // unless the user explicitly mapped 'domain' in layers:.
+        var domainHasExplicitOverride = HasExplicitLayerOverride(layerMapping, "Domain");
+        var clean001Excludes = domainHasExplicitOverride
+            ? excludePatterns
+            : MergePatterns(excludePatterns, BuildOuterLayerSubfolderExclusions(root));
 
-        new NoCyclesRule("CLEAN-003", "No project dependency cycles", "Projects must form a DAG.", RuleSeverity.Error, NodeKind.Project),
-        new NoCyclesRule("CLEAN-004", "No cross-project namespace dependency cycles", "Cross-project namespaces must form a DAG (excludes EF migrations and parent-child hierarchies).", RuleSeverity.Warning, NodeKind.Namespace, GlobalTargetPattern(root), excludeMigrations: true, crossProjectOnly: true),
-        new NoCaptiveDependenciesRule("CLEAN-005", "No captive DI dependencies", "Singletons must not capture Scoped dependencies.", RuleSeverity.Error),
-        new MaxMetricRule("CLEAN-006", "Keep cognitive complexity readable", "Methods should keep cognitive complexity <= 15.", RuleSeverity.Warning, "max_method_cognitive_complexity", 15, GlobalTargetPattern(root), excludePatterns: excludePatterns),
-        new MaxMetricRule("CLEAN-007", "Prevent low-cohesion classes", "Classes should keep LCOM4 <= 2 (excludes EF DbContext/Migrations).", RuleSeverity.Warning, "lcom4", 2, GlobalTargetPattern(root), excludePatterns: excludePatterns)
-    ];
+        // Avoid misclassifying root-prefixed Domain namespaces (e.g. App.Domain.*) as Presentation ('App.*') in CLEAN-002.
+        var outerHasExplicitOverride = HasExplicitLayerOverride(layerMapping, "Infrastructure") ||
+                                       HasExplicitLayerOverride(layerMapping, "Presentation");
+        var clean002ExcludeTo = outerHasExplicitOverride ? null : domainPatterns;
+
+        return
+        [
+            new ForbidDependencyRule(
+                "CLEAN-001", "Domain must not depend on outer layers",
+                "Domain layer must remain pure with zero references to Application, Infrastructure, Persistence, Web, or Api.",
+                RuleSeverity.Error,
+                domainPatterns,
+                outerFromDomain,
+                excludeFromPatterns: clean001Excludes),
+
+            new ForbidDependencyRule(
+                "CLEAN-002", "Application must not depend on Infrastructure or Presentation",
+                "Application use cases should depend only on Domain abstractions, never concrete Infrastructure or Web/UI layers.",
+                RuleSeverity.Error,
+                appPatterns,
+                outerFromApp,
+                excludeFromPatterns: excludePatterns,
+                excludeToPatterns: clean002ExcludeTo),
+
+            new NoCyclesRule("CLEAN-003", "No project dependency cycles", "Projects must form a DAG.", RuleSeverity.Error, NodeKind.Project),
+            new NoCyclesRule("CLEAN-004", "No cross-project namespace dependency cycles", "Cross-project namespaces must form a DAG (excludes EF migrations and parent-child hierarchies).", RuleSeverity.Warning, NodeKind.Namespace, GlobalTargetPattern(root), excludeMigrations: true, crossProjectOnly: true, excludeParentChild: true),
+            new NoCaptiveDependenciesRule("CLEAN-005", "No captive DI dependencies", "Singletons must not capture Scoped dependencies.", RuleSeverity.Error),
+            new MaxMetricRule("CLEAN-006", "Keep cognitive complexity readable", "Methods should keep cognitive complexity <= 30.", RuleSeverity.Warning, "max_method_cognitive_complexity", 30, GlobalTargetPattern(root), excludePatterns: excludePatterns),
+            new MaxMetricRule("CLEAN-007", "Prevent low-cohesion classes", "Classes should keep LCOM4 <= 3 (excludes EF DbContext/Migrations).", RuleSeverity.Warning, "lcom4", 3, GlobalTargetPattern(root), excludePatterns: excludePatterns)
+        ];
+    }
 
     private static IReadOnlyList<IArchitectureRule> CreateVerticalSliceRules(
         string? root,
@@ -168,9 +231,9 @@ public static class ArchitecturePresets
     [
         new SliceIsolationRule(
             "VSA-001", "Vertical slices must remain isolated",
-            "Types in *.Features.<SliceA>.* must not directly depend on *.Features.<SliceB>.* internals (only .Contracts/.Shared/.Public).",
+            "Types in *.Features/Pages/Endpoints.<SliceA>.* must not directly depend on peer slice internals (only .Contracts/.Shared/.Public).",
             RuleSeverity.Error,
-            segmentMarker: "Features",
+            segmentMarkers: ["Features", "Pages", "Endpoints"],
             allowedPublicSubNamespaces: ["Contracts", "Public", "Shared", "Events", "Abstractions"],
             rootNamespace: root,
             excludePatterns: excludePatterns),
@@ -191,9 +254,9 @@ public static class ArchitecturePresets
             LayerPatterns(root, layerMapping, "Features"),
             excludeFromPatterns: excludePatterns),
 
-        new NoCyclesRule("VSA-004", "No namespace dependency cycles", "Namespaces must form a DAG.", RuleSeverity.Warning, NodeKind.Namespace, GlobalTargetPattern(root), excludeMigrations: true),
+        new NoCyclesRule("VSA-004", "No namespace dependency cycles", "Namespaces must form a DAG (excludes EF migrations and parent-child hierarchies).", RuleSeverity.Warning, NodeKind.Namespace, GlobalTargetPattern(root), excludeMigrations: true, crossProjectOnly: false, excludeParentChild: true),
         new NoCaptiveDependenciesRule("VSA-005", "No captive DI dependencies", "Singletons must not capture Scoped dependencies.", RuleSeverity.Error),
-        new MaxMetricRule("VSA-006", "Keep feature handlers concise", "Methods should keep cognitive complexity <= 15.", RuleSeverity.Warning, "max_method_cognitive_complexity", 15, GlobalTargetPattern(root), excludePatterns: excludePatterns)
+        new MaxMetricRule("VSA-006", "Keep feature handlers concise", "Feature handlers/endpoints should keep cognitive complexity <= 30.", RuleSeverity.Warning, "max_method_cognitive_complexity", 30, VsaHandlerTargetPatterns(root, layerMapping), excludePatterns: excludePatterns)
     ];
 
     private static IReadOnlyList<IArchitectureRule> CreateModularMonolithRules(
@@ -227,34 +290,64 @@ public static class ArchitecturePresets
             excludeFromPatterns: excludePatterns),
 
         new NoCyclesRule("MOD-004", "No project dependency cycles", "Module projects must form a DAG.", RuleSeverity.Error, NodeKind.Project),
-        new NoCyclesRule("MOD-005", "No namespace dependency cycles", "Namespaces must form a DAG.", RuleSeverity.Warning, NodeKind.Namespace, GlobalTargetPattern(root), excludeMigrations: true),
+        new NoCyclesRule("MOD-005", "No namespace dependency cycles", "Namespaces must form a DAG (excludes EF migrations and parent-child hierarchies).", RuleSeverity.Warning, NodeKind.Namespace, GlobalTargetPattern(root), excludeMigrations: true, crossProjectOnly: false, excludeParentChild: true),
         new NoCaptiveDependenciesRule("MOD-006", "No captive DI dependencies", "Singletons must not capture Scoped dependencies.", RuleSeverity.Error)
     ];
 
     private static IReadOnlyList<IArchitectureRule> CreateDddRules(
         string? root,
         IReadOnlyDictionary<string, IReadOnlyList<string>>? layerMapping,
+        IReadOnlyList<string>? excludePatterns)
+    {
+        var domainPatterns = LayerPatterns(root, layerMapping, "Domain");
+        var domainHasExplicitOverride = HasExplicitLayerOverride(layerMapping, "Domain");
+        var ddd001Excludes = domainHasExplicitOverride
+            ? excludePatterns
+            : MergePatterns(excludePatterns, BuildOuterLayerSubfolderExclusions(root));
+
+        return
+        [
+            new ForbidDependencyRule(
+                "DDD-001", "Domain model must not depend on Infrastructure, Persistence, or Application",
+                "Entities, Value Objects, Aggregates, and Domain Services must remain persistence- and transport-ignorant.",
+                RuleSeverity.Error,
+                domainPatterns,
+                LayerPatterns(root, layerMapping, "Application", "Infrastructure", "Presentation"),
+                excludeFromPatterns: ddd001Excludes),
+
+            new NamingConventionRule(
+                "DDD-002", "Domain repository interfaces must start with I",
+                "Interfaces must follow standard I* naming.",
+                RuleSeverity.Warning,
+                domainPatterns, "I*", TypeKind.Interface,
+                excludePatterns: excludePatterns),
+
+            new NoCyclesRule("DDD-003", "No namespace dependency cycles", "Bounded context namespaces must form a DAG (excludes EF migrations and parent-child hierarchies).", RuleSeverity.Warning, NodeKind.Namespace, GlobalTargetPattern(root), excludeMigrations: true, crossProjectOnly: false, excludeParentChild: true),
+            new NoCaptiveDependenciesRule("DDD-004", "No captive DI dependencies", "Singletons must not capture Scoped dependencies.", RuleSeverity.Error),
+            new MaxMetricRule("DDD-005", "Keep aggregates cohesive (LCOM4)", "Domain types should maintain high cohesion (LCOM4 <= 3).", RuleSeverity.Warning, "lcom4", 3, domainPatterns, excludePatterns: excludePatterns),
+            new MaxMetricRule("DDD-006", "Limit constructor parameter bloat", "Types should keep constructor parameters <= 8.", RuleSeverity.Warning, "constructor_params", 8, GlobalTargetPattern(root), excludePatterns: excludePatterns)
+        ];
+    }
+
+    private static IReadOnlyList<IArchitectureRule> CreateLibraryRules(
+        string? root,
         IReadOnlyList<string>? excludePatterns) =>
     [
-        new ForbidDependencyRule(
-            "DDD-001", "Domain model must not depend on Infrastructure, Persistence, or Application",
-            "Entities, Value Objects, Aggregates, and Domain Services must remain persistence- and transport-ignorant.",
-            RuleSeverity.Error,
-            LayerPatterns(root, layerMapping, "Domain"),
-            LayerPatterns(root, layerMapping, "Application", "Infrastructure", "Persistence", "Web", "Api"),
-            excludeFromPatterns: excludePatterns),
+        new NoCyclesRule("LIB-001", "No namespace dependency cycles", "Namespaces must form a DAG (excludes EF migrations and parent-child hierarchies).", RuleSeverity.Warning, NodeKind.Namespace, GlobalTargetPattern(root), excludeMigrations: true, crossProjectOnly: false, excludeParentChild: true),
+        new MaxMetricRule("LIB-002", "Keep methods readable", "Methods should keep cognitive complexity <= 30.", RuleSeverity.Warning, "max_method_cognitive_complexity", 30, GlobalTargetPattern(root), excludePatterns: excludePatterns),
+        new GodClassRule("LIB-003", "Prevent god classes", "Classes should stay below god-class thresholds (LOC <= 600, total CC <= 80, Ce <= 25).", RuleSeverity.Warning, maxLines: 600, maxComplexity: 80, maxCoupling: 25, minConditions: 3, targetPatterns: root is null ? null : [$"{root}.*"], excludePatterns: excludePatterns),
+        new MaxMetricRule("LIB-004", "Limit LCOM4", "Classes should keep LCOM4 <= 3 (excludes EF DbContext/Migrations).", RuleSeverity.Warning, "lcom4", 3, GlobalTargetPattern(root), excludePatterns: excludePatterns),
+        new NamingConventionRule("LIB-005", "Interfaces must start with I", "Interfaces must follow standard I* naming.", RuleSeverity.Warning, GlobalTargetPattern(root), "I*", TypeKind.Interface, excludePatterns: excludePatterns)
+    ];
 
-        new NamingConventionRule(
-            "DDD-002", "Domain repository interfaces must start with I",
-            "Interfaces must follow standard I* naming.",
-            RuleSeverity.Warning,
-            LayerPatterns(root, layerMapping, "Domain"), "I*", TypeKind.Interface,
-            excludePatterns: excludePatterns),
-
-        new NoCyclesRule("DDD-003", "No namespace dependency cycles", "Bounded context namespaces must form a DAG.", RuleSeverity.Warning, NodeKind.Namespace, GlobalTargetPattern(root), excludeMigrations: true),
-        new NoCaptiveDependenciesRule("DDD-004", "No captive DI dependencies", "Singletons must not capture Scoped dependencies.", RuleSeverity.Error),
-        new MaxMetricRule("DDD-005", "Keep aggregates cohesive (LCOM4)", "Domain types should maintain high cohesion (LCOM4 <= 2).", RuleSeverity.Warning, "lcom4", 2, LayerPatterns(root, layerMapping, "Domain"), excludePatterns: excludePatterns),
-        new MaxMetricRule("DDD-006", "Limit constructor parameter bloat", "Types should keep constructor parameters <= 6.", RuleSeverity.Warning, "constructor_params", 6, GlobalTargetPattern(root), excludePatterns: excludePatterns)
+    private static IReadOnlyList<IArchitectureRule> CreateMinimalRules(
+        string? root,
+        IReadOnlyList<string>? excludePatterns) =>
+    [
+        new NoCyclesRule("MIN-001", "No namespace dependency cycles", "Namespaces must form a DAG (excludes EF migrations and parent-child hierarchies).", RuleSeverity.Warning, NodeKind.Namespace, GlobalTargetPattern(root), excludeMigrations: true, crossProjectOnly: false, excludeParentChild: true),
+        new MaxMetricRule("MIN-002", "Keep methods readable", "Methods should keep cognitive complexity <= 30.", RuleSeverity.Warning, "max_method_cognitive_complexity", 30, GlobalTargetPattern(root), excludePatterns: excludePatterns),
+        new GodClassRule("MIN-003", "Prevent god classes", "Classes should stay below god-class thresholds (LOC <= 600, total CC <= 80, Ce <= 25).", RuleSeverity.Warning, maxLines: 600, maxComplexity: 80, maxCoupling: 25, minConditions: 3, targetPatterns: root is null ? null : [$"{root}.*"], excludePatterns: excludePatterns),
+        new NoCaptiveDependenciesRule("MIN-004", "No captive DI dependencies", "Singletons must not capture Scoped dependencies.", RuleSeverity.Error)
     ];
 
     private static string? NormalizeRootNamespace(string? rootNamespace)
@@ -271,6 +364,94 @@ public static class ArchitecturePresets
     private static string GlobalTargetPattern(string? root) =>
         root is null ? "*" : $"{root}.*";
 
+    private static IReadOnlyList<string> VsaHandlerTargetPatterns(
+        string? root,
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? layerMapping)
+    {
+        var patterns = new List<string>(LayerPatterns(root, layerMapping, "Features"));
+        var seen = new HashSet<string>(patterns, StringComparer.OrdinalIgnoreCase);
+
+        void Add(string pattern)
+        {
+            if (seen.Add(pattern)) patterns.Add(pattern);
+        }
+
+        if (root is null)
+        {
+            Add("Handlers.*");
+            Add("*.Handlers.*");
+            Add("*Handler");
+            Add("*Endpoint");
+            Add("*PageModel");
+        }
+        else
+        {
+            Add($"{root}.*.Features.*");
+            Add($"{root}.*.Pages.*");
+            Add($"{root}.*.Endpoints.*");
+            Add($"{root}.Handlers.*");
+            Add($"{root}.*.Handlers.*");
+            Add($"{root}.*Handler");
+            Add($"{root}.*Endpoint");
+            Add($"{root}.*PageModel");
+        }
+
+        return patterns;
+    }
+
+    private static IReadOnlyList<string> BuildOuterLayerSubfolderExclusions(string? root)
+    {
+        string[] outerTokens = ["Application", "Infrastructure", "Persistence", "Presentation", "Web", "Api"];
+        var patterns = new List<string>(outerTokens.Length * 2);
+        foreach (var token in outerTokens)
+        {
+            if (root is null)
+            {
+                patterns.Add($"{token}.*");
+                patterns.Add($"*.{token}.*");
+            }
+            else
+            {
+                patterns.Add($"{root}.{token}.*");
+            }
+        }
+        return patterns;
+    }
+
+    private static IReadOnlyList<string>? MergePatterns(IReadOnlyList<string>? a, IReadOnlyList<string>? b)
+    {
+        if (a is null || a.Count == 0) return b;
+        if (b is null || b.Count == 0) return a;
+        var merged = new List<string>(a.Count + b.Count);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var p in a) if (seen.Add(p)) merged.Add(p);
+        foreach (var p in b) if (seen.Add(p)) merged.Add(p);
+        return merged;
+    }
+
+    private static bool HasExplicitLayerOverride(
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? layerMapping,
+        string layer)
+    {
+        if (TryGetMappedLayerPatterns(layerMapping, layer, out var mapped) && mapped.Count > 0)
+        {
+            return true;
+        }
+
+        if (LegacyLayerSubKeys.TryGetValue(layer, out var subKeys))
+        {
+            foreach (var sub in subKeys)
+            {
+                if (TryGetMappedLayerPatterns(layerMapping, sub, out var subMapped) && subMapped.Count > 0)
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
     private static IReadOnlyList<string> LayerPatterns(
         string? root,
         IReadOnlyDictionary<string, IReadOnlyList<string>>? layerMapping,
@@ -279,25 +460,48 @@ public static class ArchitecturePresets
         var patterns = new List<string>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
+        void AddPattern(string p)
+        {
+            if (!string.IsNullOrWhiteSpace(p) && seen.Add(p)) patterns.Add(p);
+        }
+
         foreach (var layer in layers)
         {
-            if (TryGetMappedLayerPatterns(layerMapping, layer, out var mapped) && mapped.Count > 0)
+            var matchedOverride = false;
+            if (LegacyLayerSubKeys.TryGetValue(layer, out var subKeys))
             {
-                foreach (var p in mapped)
+                foreach (var sub in subKeys)
                 {
-                    if (!string.IsNullOrWhiteSpace(p) && seen.Add(p)) patterns.Add(p);
+                    if (TryGetMappedLayerPatterns(layerMapping, sub, out var subMapped) && subMapped.Count > 0)
+                    {
+                        foreach (var p in subMapped) AddPattern(p);
+                        matchedOverride = true;
+                    }
                 }
+            }
+            else if (TryGetMappedLayerPatterns(layerMapping, layer, out var mapped) && mapped.Count > 0)
+            {
+                foreach (var p in mapped) AddPattern(p);
+                matchedOverride = true;
+            }
+
+            if (matchedOverride)
+            {
                 continue;
             }
 
-            if (root is null)
+            var aliases = DefaultLayerAliases.TryGetValue(layer, out var expanded) ? expanded : [layer];
+            foreach (var alias in aliases)
             {
-                if (seen.Add($"{layer}.*")) patterns.Add($"{layer}.*");
-                if (seen.Add($"*.{layer}.*")) patterns.Add($"*.{layer}.*");
-            }
-            else
-            {
-                if (seen.Add($"{root}.{layer}.*")) patterns.Add($"{root}.{layer}.*");
+                if (root is null)
+                {
+                    AddPattern($"{alias}.*");
+                    AddPattern($"*.{alias}.*");
+                }
+                else
+                {
+                    AddPattern($"{root}.{alias}.*");
+                }
             }
         }
         return patterns;
@@ -330,34 +534,73 @@ public static class ArchitecturePresets
 }
 
 /// <summary>
-/// Enforces boundary isolation between peer modules/slices (e.g. *.Modules.&lt;Name&gt;.* or *.Features.&lt;Name&gt;.*),
+/// Enforces boundary isolation between peer modules/slices (e.g. *.Modules.&lt;Name&gt;.* or *.Features/Pages/Endpoints.&lt;Name&gt;.*),
 /// allowing cross-module references only into explicitly permitted contract sub-namespaces.
 /// </summary>
-public sealed class SliceIsolationRule(
-    string id,
-    string name,
-    string description,
-    RuleSeverity severity,
-    string segmentMarker,
-    IReadOnlyList<string> allowedPublicSubNamespaces,
-    string? rootNamespace = null,
-    IReadOnlyList<string>? excludePatterns = null) : IArchitectureRule
+public sealed class SliceIsolationRule : IArchitectureRule
 {
-    private readonly string _marker = string.IsNullOrWhiteSpace(segmentMarker) ? "Modules" : segmentMarker.Trim();
-    private readonly string? _normalizedRoot = string.IsNullOrWhiteSpace(rootNamespace)
-        ? null
-        : rootNamespace.Trim().Trim('.', '*');
-    private readonly IReadOnlyList<string>? _excludePatterns = excludePatterns;
+    private readonly IReadOnlyList<string> _markers;
+    private readonly IReadOnlyList<string> _allowedPublicSubNamespaces;
+    private readonly string? _normalizedRoot;
+    private readonly IReadOnlyList<string>? _excludePatterns;
 
-    public string Id { get; } = id;
-    public string Name { get; } = name;
-    public string Description { get; } = description;
-    public RuleSeverity Severity { get; } = severity;
+    public SliceIsolationRule(
+        string id,
+        string name,
+        string description,
+        RuleSeverity severity,
+        string segmentMarker,
+        IReadOnlyList<string> allowedPublicSubNamespaces,
+        string? rootNamespace = null,
+        IReadOnlyList<string>? excludePatterns = null)
+        : this(
+            id,
+            name,
+            description,
+            severity,
+            [string.IsNullOrWhiteSpace(segmentMarker) ? "Modules" : segmentMarker.Trim()],
+            allowedPublicSubNamespaces,
+            rootNamespace,
+            excludePatterns)
+    {
+    }
+
+    public SliceIsolationRule(
+        string id,
+        string name,
+        string description,
+        RuleSeverity severity,
+        IReadOnlyList<string> segmentMarkers,
+        IReadOnlyList<string> allowedPublicSubNamespaces,
+        string? rootNamespace = null,
+        IReadOnlyList<string>? excludePatterns = null)
+    {
+        Id = id;
+        Name = name;
+        Description = description;
+        Severity = severity;
+        var cleaned = segmentMarkers
+            .Where(m => !string.IsNullOrWhiteSpace(m))
+            .Select(m => m.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        _markers = cleaned.Count > 0 ? cleaned : ["Modules"];
+        _allowedPublicSubNamespaces = allowedPublicSubNamespaces;
+        _normalizedRoot = string.IsNullOrWhiteSpace(rootNamespace)
+            ? null
+            : rootNamespace.Trim().Trim('.', '*');
+        _excludePatterns = excludePatterns;
+    }
+
+    public string Id { get; }
+    public string Name { get; }
+    public string Description { get; }
+    public RuleSeverity Severity { get; }
 
     internal bool HasUnmatchedSegment(CodeGraph graph) =>
         !graph.GetNodes(NodeKind.Type).Any(t =>
             MatchesRoot(t.Namespace) &&
-            ExtractSlice(t.Namespace, _marker, out _, out _) is not null);
+            ExtractSlice(t.Namespace, _markers, out _, out _, out _) is not null);
 
     public IEnumerable<RuleViolation> Evaluate(CodeGraph graph, IReadOnlyDictionary<string, NodeMetrics> metrics)
     {
@@ -374,32 +617,33 @@ public sealed class SliceIsolationRule(
 
             if (!MatchesRoot(from.Namespace) || !MatchesRoot(to.Namespace)) continue;
 
-            var fromSlicePath = ExtractSlice(from.Namespace, _marker, out _, out _);
-            var toSlicePath = ExtractSlice(to.Namespace, _marker, out var toSliceName, out var toSubSegment);
+            var fromSlicePath = ExtractSlice(from.Namespace, _markers, out _, out _, out var fromMarker);
+            var toSlicePath = ExtractSlice(to.Namespace, _markers, out var toSliceName, out var toSubSegment, out _);
             if (fromSlicePath is null || toSlicePath is null) continue;
             if (string.Equals(fromSlicePath, toSlicePath, StringComparison.OrdinalIgnoreCase)) continue;
 
             // Allow references into shared/contract peer slices directly under the marker (e.g. *.Modules.Contracts.* or *.Features.Shared.*)
             if (toSliceName is not null &&
-                allowedPublicSubNamespaces.Any(a => !string.IsNullOrWhiteSpace(a) && GlobMatcher.IsMatch(toSliceName, a)))
+                _allowedPublicSubNamespaces.Any(a => !string.IsNullOrWhiteSpace(a) && GlobMatcher.IsMatch(toSliceName, a)))
             {
                 continue;
             }
 
             // Allow references into explicitly public contract sub-namespaces (e.g. *.Modules.Billing.Contracts.*)
             if (toSubSegment is not null &&
-                allowedPublicSubNamespaces.Any(a => !string.IsNullOrWhiteSpace(a) && GlobMatcher.IsMatch(toSubSegment, a)))
+                _allowedPublicSubNamespaces.Any(a => !string.IsNullOrWhiteSpace(a) && GlobMatcher.IsMatch(toSubSegment, a)))
             {
                 continue;
             }
 
             if (!seenPairs.Add((from.Id, to.Id))) continue;
 
+            var markerLabel = (fromMarker ?? _markers[0]).ToLowerInvariant();
             yield return new RuleViolation(
                 RuleId: Id,
                 RuleName: Name,
                 Severity: Severity,
-                Message: $"Cross-{_marker.ToLowerInvariant()} boundary violation: '{from.FullName}' ({fromSlicePath}) depends on internal type '{to.FullName}' ({toSlicePath}). Only [{string.Join(", ", allowedPublicSubNamespaces)}] sub-namespaces are allowed across boundaries.",
+                Message: $"Cross-{markerLabel} boundary violation: '{from.FullName}' ({fromSlicePath}) depends on internal type '{to.FullName}' ({toSlicePath}). Only [{string.Join(", ", _allowedPublicSubNamespaces)}] sub-namespaces are allowed across boundaries.",
                 NodeId: from.Id,
                 TargetNodeId: to.Id,
                 Location: edge.Location ?? from.Location);
@@ -422,21 +666,31 @@ public sealed class SliceIsolationRule(
                ns.StartsWith(_normalizedRoot + ".", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static string? ExtractSlice(string? ns, string marker, out string? sliceName, out string? subSegment)
+    private static string? ExtractSlice(
+        string? ns,
+        IReadOnlyList<string> markers,
+        out string? sliceName,
+        out string? subSegment,
+        out string? matchedMarker)
     {
         sliceName = null;
         subSegment = null;
+        matchedMarker = null;
         if (string.IsNullOrWhiteSpace(ns)) return null;
 
         var segments = ns.Split('.', StringSplitOptions.RemoveEmptyEntries);
         for (var i = 0; i < segments.Length - 1; i++)
         {
-            if (segments[i].Equals(marker, StringComparison.OrdinalIgnoreCase))
+            for (var m = 0; m < markers.Count; m++)
             {
-                sliceName = segments[i + 1];
-                subSegment = i + 2 < segments.Length ? segments[i + 2] : null;
-                // Key by full prefix + marker + sliceName so nested slices under different parent modules stay distinct
-                return string.Join('.', segments[..(i + 2)]);
+                if (segments[i].Equals(markers[m], StringComparison.OrdinalIgnoreCase))
+                {
+                    sliceName = segments[i + 1];
+                    subSegment = i + 2 < segments.Length ? segments[i + 2] : null;
+                    matchedMarker = markers[m];
+                    // Key by full prefix + marker + sliceName so nested slices under different parent modules stay distinct
+                    return string.Join('.', segments[..(i + 2)]);
+                }
             }
         }
 

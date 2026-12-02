@@ -2,6 +2,8 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using ArchLens.Analysis;
 using ArchLens.Model;
+using YamlDotNet.Core;
+using YamlDotNet.Core.Events;
 using YamlDotNet.Serialization;
 using YamlDotNet.Serialization.NamingConventions;
 
@@ -14,6 +16,7 @@ public sealed class YamlRuleSetProvider : IRuleSetProvider
 {
     private static readonly IDeserializer Deserializer = new DeserializerBuilder()
         .WithNamingConvention(UnderscoredNamingConvention.Instance)
+        .WithTypeConverter(new StringOrListTypeConverter())
         .WithDuplicateKeyChecking()
         .Build();
 
@@ -381,11 +384,11 @@ public sealed class YamlRuleSetProvider : IRuleSetProvider
                 $"Rule '{id}' (forbid_dependency) does not support 'exclude:'. Use 'exclude_from:' (or 'exclude_from_project'/'exclude_from_projects') to exclude source types/projects.");
         }
 
-        var fromProjects = CombinePatterns(entry.FromProject, ValidatePatternList(entry.FromProjects, $"rule '{id}' ('from_projects')"));
-        var toProjects = CombinePatterns(entry.ToProject, ValidatePatternList(entry.ToProjects, $"rule '{id}' ('to_projects')"));
-        var excludeFromProjects = CombinePatterns(entry.ExcludeFromProject, ValidatePatternList(entry.ExcludeFromProjects, $"rule '{id}' ('exclude_from_projects')"));
-        var toPatterns = ValidatePatternList(entry.To, $"rule '{id}' ('to')") ?? [];
-        var ruleExcludeFrom = ValidatePatternList(entry.ExcludeFrom, $"rule '{id}' ('exclude_from')");
+        var fromProjects = CombinePatterns(entry.FromProject, ValidatePatternList(entry.FromProjects?.Items, $"rule '{id}' ('from_projects')"));
+        var toProjects = CombinePatterns(entry.ToProject, ValidatePatternList(entry.ToProjects?.Items, $"rule '{id}' ('to_projects')"));
+        var excludeFromProjects = CombinePatterns(entry.ExcludeFromProject, ValidatePatternList(entry.ExcludeFromProjects?.Items, $"rule '{id}' ('exclude_from_projects')"));
+        var toPatterns = ValidatePatternList(entry.To?.Items, $"rule '{id}' ('to')") ?? [];
+        var ruleExcludeFrom = ValidatePatternList(entry.ExcludeFrom?.Items, $"rule '{id}' ('exclude_from')");
         var mergedExcludeFrom = MergeExcludes(globalExclude, ruleExcludeFrom);
 
         if (string.IsNullOrWhiteSpace(entry.From) && (fromProjects is null || fromProjects.Count == 0))
@@ -412,15 +415,15 @@ public sealed class YamlRuleSetProvider : IRuleSetProvider
     private static AllowOnlyDependenciesRule BuildAllowOnlyDependenciesRule(
         string id, string name, string description, RuleSeverity severity, RuleEntry entry, List<string>? globalExclude)
     {
-        if (entry.Exclude is { Count: > 0 } || entry.ExcludeFrom is { Count: > 0 } ||
-            !string.IsNullOrWhiteSpace(entry.ExcludeFromProject) || entry.ExcludeFromProjects is { Count: > 0 })
+        if (entry.Exclude is { Count: > 0 } || entry.ExcludeFrom?.Items is { Count: > 0 } ||
+            !string.IsNullOrWhiteSpace(entry.ExcludeFromProject) || entry.ExcludeFromProjects?.Items is { Count: > 0 })
         {
             throw new InvalidOperationException(
                 $"Rule '{id}' (allow_only_dependencies) does not support 'exclude:' or 'exclude_from:'. Narrow 'from' / 'from_project' or use 'forbid_dependency' for exclusions.");
         }
 
-        var fromProjects = CombinePatterns(entry.FromProject, ValidatePatternList(entry.FromProjects, $"rule '{id}' ('from_projects')"));
-        var allowed = ValidatePatternList(entry.Allow ?? entry.To, $"rule '{id}' ('allow')") ?? [];
+        var fromProjects = CombinePatterns(entry.FromProject, ValidatePatternList(entry.FromProjects?.Items, $"rule '{id}' ('from_projects')"));
+        var allowed = ValidatePatternList((entry.Allow ?? entry.To)?.Items, $"rule '{id}' ('allow')") ?? [];
 
         if (string.IsNullOrWhiteSpace(entry.From) && (fromProjects is null || fromProjects.Count == 0))
         {
@@ -582,7 +585,7 @@ public sealed class YamlRuleSetProvider : IRuleSetProvider
 
         IReadOnlyList<string> effectiveAllowed = entry.Allow is null
             ? ["Contracts", "Public", "IntegrationEvents", "Abstractions"]
-            : (entry.Allow.Count == 0 ? [] : ValidatePatternList(entry.Allow, $"rule '{id}' ('allow')") ?? []);
+            : (entry.Allow.Items.Count == 0 ? [] : ValidatePatternList(entry.Allow.Items, $"rule '{id}' ('allow')") ?? []);
         var excludes = MergeExcludes(globalExclude, ValidatePatternList(entry.Exclude, $"rule '{id}' ('exclude')"));
         ValidateGlobs(id, excludes);
         return new SliceIsolationRule(
@@ -593,7 +596,7 @@ public sealed class YamlRuleSetProvider : IRuleSetProvider
             excludePatterns: excludes);
     }
 
-    private static List<string>? ValidatePatternList(List<string>? patterns, string context)
+    private static List<string>? ValidatePatternList(IReadOnlyList<string?>? patterns, string context)
     {
         if (patterns is null || patterns.Count == 0)
         {
@@ -849,22 +852,43 @@ public sealed class YamlRuleSetProvider : IRuleSetProvider
         return merged;
     }
 
-    private static readonly HashSet<string> ValidLayerNames = new(StringComparer.OrdinalIgnoreCase)
+    private static readonly Dictionary<string, string> LayerKeyAliases = new(StringComparer.OrdinalIgnoreCase)
     {
-        "domain", "application", "infrastructure", "persistence", "presentation", "web", "api",
-        "shared", "common", "features", "modules", "buildingblocks", "building_blocks"
+        ["infra"] = "infrastructure",
+        ["data"] = "infrastructure",
+        ["storage"] = "infrastructure",
+        ["adapters"] = "infrastructure",
+        ["clients"] = "infrastructure",
+        ["external"] = "infrastructure",
+        ["app"] = "application",
+        ["usecases"] = "application",
+        ["appservices"] = "application",
+        ["ui"] = "presentation",
+        ["shell"] = "presentation",
+        ["cli"] = "presentation",
+        ["host"] = "presentation",
+        ["server"] = "presentation",
+        ["bot"] = "presentation",
+        ["endpoints"] = "presentation",
+        ["pages"] = "presentation",
+        ["mcp"] = "presentation",
+        ["core"] = "domain",
+        ["model"] = "domain",
+        ["models"] = "domain",
+        ["entities"] = "domain",
+        ["buildingblocks"] = "buildingblocks"
     };
 
     private static IReadOnlyDictionary<string, IReadOnlyList<string>>? NormalizeLayerMapping(
-        Dictionary<string, List<string>>? layers)
+        Dictionary<string, StringOrList?>? layers)
     {
         if (layers is null || layers.Count == 0)
         {
             return null;
         }
 
-        var map = new Dictionary<string, IReadOnlyList<string>>(StringComparer.OrdinalIgnoreCase);
-        var seenKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var map = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        var seenRawKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var (key, values) in layers)
         {
             if (string.IsNullOrWhiteSpace(key))
@@ -873,13 +897,8 @@ public sealed class YamlRuleSetProvider : IRuleSetProvider
             }
 
             var trimmedKey = key.Trim();
-            if (!ValidLayerNames.Contains(trimmedKey))
-            {
-                throw new InvalidOperationException(
-                    $"Unknown layer name '{trimmedKey}' in 'layers:'. Supported layer keys: domain, application, infrastructure, persistence, presentation, web, api, shared, common, features, modules, building_blocks.");
-            }
-            var canonicalKey = trimmedKey.Replace("_", string.Empty, StringComparison.Ordinal);
-            if (!seenKeys.Add(canonicalKey))
+            var normalizedRawKey = trimmedKey.Replace("_", string.Empty, StringComparison.Ordinal);
+            if (!seenRawKeys.Add(normalizedRawKey))
             {
                 throw new InvalidOperationException(
                     $"Duplicate layer key '{trimmedKey}' in 'layers:' (layer names are case-insensitive). Combine all patterns under a single '{trimmedKey.ToLowerInvariant()}:' entry.");
@@ -890,14 +909,35 @@ public sealed class YamlRuleSetProvider : IRuleSetProvider
                 continue;
             }
 
-            var cleaned = ValidatePatternList(values, $"layers.{trimmedKey}");
-            if (cleaned is { Count: > 0 })
+            var cleaned = ValidatePatternList(values.Items, $"layers.{trimmedKey}");
+            if (cleaned is not { Count: > 0 })
             {
-                map[trimmedKey] = cleaned;
+                continue;
+            }
+
+            var targetKey = LayerKeyAliases.TryGetValue(normalizedRawKey, out var aliased)
+                ? aliased
+                : trimmedKey;
+
+            if (!map.TryGetValue(targetKey, out var existing))
+            {
+                map[targetKey] = cleaned;
+            }
+            else
+            {
+                foreach (var p in cleaned)
+                {
+                    if (!existing.Contains(p, StringComparer.OrdinalIgnoreCase))
+                    {
+                        existing.Add(p);
+                    }
+                }
             }
         }
 
-        return map.Count > 0 ? map : null;
+        return map.Count > 0
+            ? map.ToDictionary(kv => kv.Key, kv => (IReadOnlyList<string>)kv.Value, StringComparer.OrdinalIgnoreCase)
+            : null;
     }
 
     private static IReadOnlyList<DeadCodeAcknowledgement>? MergeAcknowledgements(
@@ -921,7 +961,7 @@ public sealed class YamlRuleSetProvider : IRuleSetProvider
         public string? Preset { get; set; }
         public List<string>? Presets { get; set; }
         public string? RootNamespace { get; set; }
-        public Dictionary<string, List<string>>? Layers { get; set; }
+        public Dictionary<string, StringOrList?>? Layers { get; set; }
         public List<string>? Exclude { get; set; }
         public List<AcknowledgeEntry>? Acknowledge { get; set; }
         public List<RuleEntry>? Rules { get; set; }
@@ -1015,14 +1055,14 @@ public sealed class YamlRuleSetProvider : IRuleSetProvider
         public string? Type { get; set; }
         public string? From { get; set; }
         public string? FromProject { get; set; }
-        public List<string>? FromProjects { get; set; }
-        public List<string>? To { get; set; }
+        public StringOrList? FromProjects { get; set; }
+        public StringOrList? To { get; set; }
         public string? ToProject { get; set; }
-        public List<string>? ToProjects { get; set; }
-        public List<string>? Allow { get; set; }
-        public List<string>? ExcludeFrom { get; set; }
+        public StringOrList? ToProjects { get; set; }
+        public StringOrList? Allow { get; set; }
+        public StringOrList? ExcludeFrom { get; set; }
         public string? ExcludeFromProject { get; set; }
-        public List<string>? ExcludeFromProjects { get; set; }
+        public StringOrList? ExcludeFromProjects { get; set; }
         public List<string>? Exclude { get; set; }
         public string? Scope { get; set; }
         public string? Metric { get; set; }
@@ -1044,5 +1084,62 @@ public sealed class YamlRuleSetProvider : IRuleSetProvider
         public bool? IncludeGeneratedOrEf { get; set; }
         public bool? IncludeInfrastructure { get; set; }
         public List<AcknowledgeEntry>? Acknowledge { get; set; }
+    }
+
+    private sealed class StringOrList(List<string?> items)
+    {
+        public List<string?> Items { get; } = items;
+    }
+
+    private sealed class StringOrListTypeConverter : IYamlTypeConverter
+    {
+        public bool Accepts(Type type) => type == typeof(StringOrList);
+
+        public object? ReadYaml(IParser parser, Type type, ObjectDeserializer rootDeserializer)
+        {
+            if (parser.TryConsume<Scalar>(out var scalar))
+            {
+                if (IsPlainNull(scalar))
+                {
+                    return null;
+                }
+                return new StringOrList([scalar.Value]);
+            }
+
+            if (parser.TryConsume<SequenceStart>(out _))
+            {
+                var items = new List<string?>();
+                while (!parser.TryConsume<SequenceEnd>(out _))
+                {
+                    if (parser.TryConsume<Scalar>(out var itemScalar))
+                    {
+                        items.Add(IsPlainNull(itemScalar) ? null : itemScalar.Value);
+                    }
+                    else
+                    {
+                        var current = parser.Current;
+                        throw new YamlException(
+                            current?.Start ?? Mark.Empty,
+                            current?.End ?? Mark.Empty,
+                            "Invalid value type: expected a string item inside YAML list.");
+                    }
+                }
+                return new StringOrList(items);
+            }
+
+            var errNode = parser.Current;
+            throw new YamlException(
+                errNode?.Start ?? Mark.Empty,
+                errNode?.End ?? Mark.Empty,
+                "Invalid value type: expected a string or YAML list.");
+        }
+
+        public void WriteYaml(IEmitter emitter, object? value, Type type, ObjectSerializer serializer) =>
+            throw new NotSupportedException();
+
+        private static bool IsPlainNull(Scalar scalar) =>
+            scalar.Style == ScalarStyle.Plain &&
+            (string.IsNullOrEmpty(scalar.Value) ||
+             scalar.Value is "~" or "null" or "Null" or "NULL");
     }
 }
