@@ -471,13 +471,14 @@ public class Milestone4Tests
             .Select(a => a!.Name)
             .ToList();
 
-        Assert.Equal(12, toolNames.Count);
+        Assert.Equal(13, toolNames.Count);
         Assert.All(toolNames, name => Assert.DoesNotContain("archlens_", name ?? "", StringComparison.OrdinalIgnoreCase));
         Assert.Contains("overview", toolNames);
         Assert.Contains("query", toolNames);
         Assert.Contains("check_rules", toolNames);
         Assert.Contains("export_diagram", toolNames);
         Assert.Contains("diff", toolNames);
+        Assert.Contains("suggest_config", toolNames);
 
         // Verify Prompt attributes & outputs (no archlens_ tool prefix + preset forwarding)
         Assert.NotNull(typeof(ArchLensPrompts).GetCustomAttribute<McpServerPromptTypeAttribute>());

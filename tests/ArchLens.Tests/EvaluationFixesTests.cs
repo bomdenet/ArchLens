@@ -1286,7 +1286,8 @@ public sealed class EvaluationFixesTests
         var lcomComp = CSharpCompilation.Create("StatelessPropTest", [lcomTree], refs);
         Assert.Equal(1, Lcom4Calculator.Calculate(lcomComp.GetTypeByMetadataName("Demo.TicTacToeGame")!, _ => lcomComp.GetSemanticModel(lcomTree)));
 
-        // 2. Parent-child cycle suppression does NOT suppress SCCs containing sibling-to-sibling edges
+        // 2. Parent-child cycle suppression suppresses hub-only parent cycles (one-way sibling edges)
+        //    but does NOT suppress SCCs containing a real sibling-to-sibling cycle
         var cycleNodes = new List<CodeNode>
         {
             new("App.Shell.Host", "Host", "App.Shell.Host", NodeKind.Type, "App", "App.Shell", TypeKind.Class),
@@ -1297,6 +1298,7 @@ public sealed class EvaluationFixesTests
         {
             new("App.Shell.Host", "App.Shell.Screens.MainScreen", DependencyKind.MethodCall),
             new("App.Shell.Screens.MainScreen", "App.Shell.ViewModels.MainVm", DependencyKind.FieldOrProperty),
+            new("App.Shell.ViewModels.MainVm", "App.Shell.Screens.MainScreen", DependencyKind.MethodCall),
             new("App.Shell.ViewModels.MainVm", "App.Shell.Host", DependencyKind.TypeReference)
         };
         var cycleGraph = new CodeGraph("C:/repo", cycleNodes, cycleEdges);
@@ -1304,6 +1306,7 @@ public sealed class EvaluationFixesTests
         var cycleReport = analyzer.CheckRules(cycleGraph, [new NoCyclesRule("NC-1", "No cycles", "", RuleSeverity.Error, NodeKind.Namespace)]);
         Assert.Single(cycleReport.Violations);
         Assert.Null(cycleReport.SuppressedCycles);
+        Assert.Contains("App.Shell.Screens -> App.Shell.ViewModels -> App.Shell.Screens", cycleReport.Violations[0].Message);
 
         // 3. Invalid YAML severity, scope, type_kind, and unknown metric fail loudly instead of silent pass
         var provider = new YamlRuleSetProvider();
@@ -2302,18 +2305,18 @@ public sealed class EvaluationFixesTests
         {
             var analyzer = new ArchitectureAnalyzerService();
 
-            // 1. Migration sibling cycle (OrdinaryFeature -> Migrations.First -> Migrations.Second -> OrdinaryFeature) must NOT be suppressed
+            // 1. Migration sibling cycle (OrdinaryFeature.App -> Migrations.First -> Migrations.Second -> OrdinaryFeature.App) must NOT be suppressed
             var migNodes = new List<CodeNode>
             {
-                new("OrdinaryFeature.Entry", "Entry", "OrdinaryFeature.Entry", NodeKind.Type, "App", "OrdinaryFeature", TypeKind.Class),
+                new("OrdinaryFeature.App.Entry", "Entry", "OrdinaryFeature.App.Entry", NodeKind.Type, "App", "OrdinaryFeature.App", TypeKind.Class),
                 new("OrdinaryFeature.Migrations.First.A", "A", "OrdinaryFeature.Migrations.First.A", NodeKind.Type, "App", "OrdinaryFeature.Migrations.First", TypeKind.Class),
                 new("OrdinaryFeature.Migrations.Second.B", "B", "OrdinaryFeature.Migrations.Second.B", NodeKind.Type, "App", "OrdinaryFeature.Migrations.Second", TypeKind.Class)
             };
             var migEdges = new List<DependencyEdge>
             {
-                new("OrdinaryFeature.Entry", "OrdinaryFeature.Migrations.First.A", DependencyKind.MethodCall),
+                new("OrdinaryFeature.App.Entry", "OrdinaryFeature.Migrations.First.A", DependencyKind.MethodCall),
                 new("OrdinaryFeature.Migrations.First.A", "OrdinaryFeature.Migrations.Second.B", DependencyKind.MethodCall),
-                new("OrdinaryFeature.Migrations.Second.B", "OrdinaryFeature.Entry", DependencyKind.MethodCall)
+                new("OrdinaryFeature.Migrations.Second.B", "OrdinaryFeature.App.Entry", DependencyKind.MethodCall)
             };
             var migGraph = new CodeGraph(tempDir, migNodes, migEdges);
             var migCheck = analyzer.CheckRules(migGraph, [new NoCyclesRule("CYC-1", "No cycles", "", RuleSeverity.Error, NodeKind.Namespace)]);
