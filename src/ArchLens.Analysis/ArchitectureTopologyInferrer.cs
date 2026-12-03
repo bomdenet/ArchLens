@@ -147,13 +147,16 @@ public static class ArchitectureTopologyInferrer
         const int lcom4Threshold = 3;
         const int ctorParamsThreshold = 8;
 
+        var effectiveProdProjectCount = CountEffectiveProdProjects(prodProjects, prodTypes);
+        var isSingleProject = effectiveProdProjectCount <= 1;
         var isLibrarySolution = IsLibrarySolution(prodProjects, prodTypes, projectNodesByName, layers);
-        var (recommendedPreset, rationale, notes) = ChoosePreset(
-            prodProjects, prodTypes, layers, distinctModules, distinctVsaSlices,
-            isLibrarySolution, excludePatterns, cognitiveThreshold, p95Cognitive);
+        var (recommendedPreset, rationale, notes, overrideIntraProjectCycles) = ChoosePreset(
+            graph, metrics, prodProjects, prodTypes, rootNamespace, layers,
+            distinctModules, distinctVsaSlices, isSingleProject, isLibrarySolution,
+            excludePatterns, cognitiveThreshold, p95Cognitive);
 
         var yaml = RenderYaml(
-            rootNamespace, recommendedPreset, layers, excludePatterns, cognitiveThreshold);
+            rootNamespace, recommendedPreset, layers, excludePatterns, cognitiveThreshold, overrideIntraProjectCycles);
 
         return new SuggestedConfigResult(
             RootNamespace: rootNamespace,
@@ -350,6 +353,7 @@ public static class ArchitectureTopologyInferrer
         var assignedPrefixes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var ns in distinctNamespaces)
         {
+            if (IsAspireInfrastructureName(ns!)) continue;
             var segments = ns!.Split('.', StringSplitOptions.RemoveEmptyEntries);
             if (segments.Length == 0 || IgnoredRootNamespaces.Contains(segments[0])) continue;
 
@@ -358,6 +362,7 @@ public static class ArchitectureTopologyInferrer
 
             // Inspect the immediate layer segment first (e.g. MyApp.<Layer> or <Layer>)
             var candidateSegment = segments[startIdx];
+            if (IsAspireInfrastructureName(candidateSegment)) continue;
             var tier = ClassifyToken(candidateSegment);
             if (tier is not null)
             {
@@ -393,6 +398,11 @@ public static class ArchitectureTopologyInferrer
 
             foreach (var proj in prodProjects)
             {
+                if (IsAspireInfrastructureName(proj.Name))
+                {
+                    continue;
+                }
+
                 var projTypes = prodTypes
                     .Where(t => t.ProjectName.Equals(proj.Name, StringComparison.OrdinalIgnoreCase) &&
                                 !string.IsNullOrWhiteSpace(t.Namespace) &&
@@ -401,7 +411,9 @@ public static class ArchitectureTopologyInferrer
                 var projPrefix = projTypes.Count > 0
                     ? GetProjectNamespacePrefix(projTypes, proj.Name, rootSegments)
                     : proj.Name;
-                if (string.IsNullOrWhiteSpace(projPrefix) || assignedPrefixes.ContainsKey(projPrefix))
+                if (string.IsNullOrWhiteSpace(projPrefix) ||
+                    IsAspireInfrastructureName(projPrefix) ||
+                    assignedPrefixes.ContainsKey(projPrefix))
                 {
                     continue;
                 }
@@ -416,9 +428,15 @@ public static class ArchitectureTopologyInferrer
             }
         }
 
+        // Validate every emitted layer glob against actual production types so vacuous globs are never emitted.
         foreach (var (prefix, tier) in assignedPrefixes)
         {
-            tierPatterns[tier].Add($"{prefix}.*");
+            if (IsAspireInfrastructureName(prefix)) continue;
+            var pattern = $"{prefix}.*";
+            if (prodTypes.Any(t => GlobMatcher.IsMatch(t.FullName, pattern)))
+            {
+                tierPatterns[tier].Add(pattern);
+            }
         }
 
         var result = new Dictionary<string, IReadOnlyList<string>>(StringComparer.OrdinalIgnoreCase);
@@ -582,12 +600,115 @@ public static class ArchitectureTopologyInferrer
             pkg.StartsWith("Microsoft.AspNetCore", StringComparison.OrdinalIgnoreCase));
     }
 
-    private static (string Preset, string Rationale, List<string> Notes) ChoosePreset(
+    private static readonly Dictionary<string, HashSet<string>> CanonicalCleanLayerSegments = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["domain"] = new(StringComparer.OrdinalIgnoreCase) { "Domain" },
+        ["application"] = new(StringComparer.OrdinalIgnoreCase) { "Application", "UseCases" },
+        ["infrastructure"] = new(StringComparer.OrdinalIgnoreCase) { "Infrastructure", "Persistence" },
+        ["presentation"] = new(StringComparer.OrdinalIgnoreCase) { "Presentation", "Web", "Api" }
+    };
+
+    private static bool IsAspireInfrastructureName(string name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return false;
+        foreach (var seg in name.Split('.', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (seg.Equals("ServiceDefaults", StringComparison.OrdinalIgnoreCase) ||
+                seg.Equals("AppHost", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static int CountEffectiveProdProjects(IReadOnlyList<ProjectInfo> prodProjects, IReadOnlyList<CodeNode> prodTypes)
+    {
+        if (prodProjects.Count > 0)
+        {
+            var nonAspire = prodProjects.Count(p => !IsAspireInfrastructureName(p.Name));
+            return nonAspire > 0 ? nonAspire : prodProjects.Count;
+        }
+
+        return prodTypes
+            .Select(t => t.ProjectName)
+            .Where(p => !string.IsNullOrWhiteSpace(p) && !IsAspireInfrastructureName(p))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Count();
+    }
+
+    private static bool HasThreeOrMoreCanonicalCleanLayers(IReadOnlyDictionary<string, IReadOnlyList<string>> layers)
+    {
+        var canonicalTierCount = 0;
+        foreach (var (tier, patterns) in layers)
+        {
+            if (!CanonicalCleanLayerSegments.TryGetValue(tier, out var canonicalTokens)) continue;
+            var hasCanonical = patterns.Any(p =>
+            {
+                var trimmed = p.TrimEnd('*', '.');
+                var lastDot = trimmed.LastIndexOf('.');
+                var lastSeg = lastDot >= 0 ? trimmed[(lastDot + 1)..] : trimmed;
+                return canonicalTokens.Contains(lastSeg);
+            });
+            if (hasCanonical) canonicalTierCount++;
+        }
+        return canonicalTierCount >= 3;
+    }
+
+    private static (bool HasActiveBoundaryRule, int ForbidViolationCount) SimulatePresetBoundaryRules(
+        CodeGraph graph,
+        IReadOnlyDictionary<string, NodeMetrics> metrics,
+        string preset,
+        string rootNamespace,
+        IReadOnlyDictionary<string, IReadOnlyList<string>> layers,
+        IReadOnlyList<string> excludePatterns)
+    {
+        var effectiveRoot = string.IsNullOrWhiteSpace(rootNamespace) ? null : rootNamespace;
+        var effectiveLayers = preset is "clean-architecture" or "ddd" && layers.Count > 0 ? layers : null;
+        var effectiveExcludes = excludePatterns.Count > 0 ? excludePatterns : null;
+        var rules = ArchitecturePresets.CreateRules(preset, effectiveRoot, effectiveLayers, effectiveExcludes);
+
+        var hasActiveBoundaryRule = false;
+        var forbidViolationCount = 0;
+        foreach (var rule in rules)
+        {
+            switch (rule)
+            {
+                case ForbidDependencyRule forbid:
+                    if (forbid.CountMatchedSourceSymbols(graph) > 0 && forbid.CountMatchedTargetSymbols(graph) > 0)
+                    {
+                        hasActiveBoundaryRule = true;
+                        forbidViolationCount += forbid.Evaluate(graph, metrics).Count();
+                    }
+                    break;
+                case AllowOnlyDependenciesRule allowOnly:
+                    if (allowOnly.CountMatchedSourceSymbols(graph) > 0)
+                    {
+                        hasActiveBoundaryRule = true;
+                    }
+                    break;
+                case SliceIsolationRule slice:
+                    if (!slice.HasUnmatchedSegment(graph))
+                    {
+                        hasActiveBoundaryRule = true;
+                    }
+                    break;
+            }
+        }
+
+        return (hasActiveBoundaryRule, forbidViolationCount);
+    }
+
+    private static (string Preset, string Rationale, List<string> Notes, bool OverrideIntraProjectCycles) ChoosePreset(
+        CodeGraph graph,
+        IReadOnlyDictionary<string, NodeMetrics> metrics,
         IReadOnlyList<ProjectInfo> prodProjects,
         IReadOnlyList<CodeNode> prodTypes,
+        string rootNamespace,
         IReadOnlyDictionary<string, IReadOnlyList<string>> layers,
         int distinctModules,
         int distinctVsaSlices,
+        bool isSingleProject,
         bool isLibrarySolution,
         IReadOnlyList<string> excludePatterns,
         int cognitiveThreshold,
@@ -605,19 +726,29 @@ public static class ArchitectureTopologyInferrer
 
         if (distinctModules >= 2)
         {
-            return (
-                "modular-monolith",
-                $"Detected {distinctModules} distinct module namespace(s) under *.Modules.* across {prodTypes.Count} production type(s); recommending 'modular-monolith' to enforce contract-only cross-module boundaries.",
-                notes);
+            var (hasActive, _) = SimulatePresetBoundaryRules(graph, metrics, "modular-monolith", rootNamespace, layers, excludePatterns);
+            if (hasActive)
+            {
+                return (
+                    "modular-monolith",
+                    $"Detected {distinctModules} distinct module namespace(s) under *.Modules.* across {prodTypes.Count} production type(s); recommending 'modular-monolith' to enforce contract-only cross-module boundaries.",
+                    notes,
+                    false);
+            }
         }
 
         var hasFullCleanStack = layers.ContainsKey("domain") && layers.ContainsKey("application") && layers.ContainsKey("infrastructure");
         if (distinctVsaSlices >= 2 && !hasFullCleanStack)
         {
-            return (
-                "vertical-slice",
-                $"Detected {distinctVsaSlices} distinct vertical slice(s) under *.Features/Pages/Endpoints.* across {prodTypes.Count} production type(s); recommending 'vertical-slice' to enforce slice isolation.",
-                notes);
+            var (hasActive, _) = SimulatePresetBoundaryRules(graph, metrics, "vertical-slice", rootNamespace, layers, excludePatterns);
+            if (hasActive)
+            {
+                return (
+                    "vertical-slice",
+                    $"Detected {distinctVsaSlices} distinct vertical slice(s) under *.Features/Pages/Endpoints.* across {prodTypes.Count} production type(s); recommending 'vertical-slice' to enforce slice isolation.",
+                    notes,
+                    false);
+            }
         }
 
         if (isLibrarySolution)
@@ -626,23 +757,66 @@ public static class ArchitectureTopologyInferrer
             return (
                 "library",
                 $"Detected reusable class library/SDK topology ({Math.Max(1, prodProjects.Count)} project(s), {prodTypes.Count} type(s), no app host EXE); recommending 'library' preset (cycles, calibrated complexity, god-class, LCOM4, I* naming).",
-                notes);
+                notes,
+                false);
         }
 
         if (layers.Count >= 2)
         {
-            var layerList = string.Join(", ", layers.Keys);
-            return (
-                "clean-architecture",
-                $"Detected {layers.Count} architectural tier(s) ({layerList}) across {Math.Max(1, prodProjects.Count)} project(s) and {prodTypes.Count} type(s); recommending 'clean-architecture' with repository-matched layer mappings.",
-                notes);
+            var hasCanonicalStack = HasThreeOrMoreCanonicalCleanLayers(layers);
+            var (hasActiveBoundary, forbidViolations) = SimulatePresetBoundaryRules(
+                graph, metrics, "clean-architecture", rootNamespace, layers, excludePatterns);
+
+            if (isSingleProject)
+            {
+                // Single-project apps only qualify for clean-architecture when 3+ canonical layers exist
+                // with zero immediate forbid_dependency violations; otherwise 'minimal' enforces intra-project
+                // cycles cleanly without vacuous cross_project_only rules or false-positive layer errors.
+                if (hasCanonicalStack && hasActiveBoundary && forbidViolations == 0)
+                {
+                    var layerList = string.Join(", ", layers.Keys);
+                    notes.Add("Single-project Clean Architecture layout detected; overriding CLEAN-004 with cross_project_only: false so intra-project namespace cycles are enforced.");
+                    return (
+                        "clean-architecture",
+                        $"Detected {layers.Count} canonical Clean Architecture tier(s) ({layerList}) within a single project ({prodTypes.Count} type(s)) with 0 layer violations; recommending 'clean-architecture' with intra-project cycle enforcement.",
+                        notes,
+                        true);
+                }
+
+                notes.Add("Single-project application defaulted to 'minimal' to enforce intra-project namespace cycles and avoid false-positive or vacuous multi-project Clean Architecture rules.");
+                return (
+                    "minimal",
+                    $"Detected a single-project application ({prodTypes.Count} type(s)); recommending 'minimal' preset (intra-project cycles, calibrated complexity, god-class, captive DI).",
+                    notes,
+                    false);
+            }
+
+            var hasViolationStorm = !hasCanonicalStack &&
+                forbidViolations >= 15 &&
+                forbidViolations >= Math.Max(15, (int)Math.Ceiling(prodTypes.Count * 0.25));
+
+            if (hasActiveBoundary && !hasViolationStorm)
+            {
+                var layerList = string.Join(", ", layers.Keys);
+                return (
+                    "clean-architecture",
+                    $"Detected {layers.Count} architectural tier(s) ({layerList}) across {Math.Max(1, prodProjects.Count)} project(s) and {prodTypes.Count} type(s); recommending 'clean-architecture' with repository-matched layer mappings.",
+                    notes,
+                    false);
+            }
+
+            if (hasViolationStorm)
+            {
+                notes.Add($"Heuristic Clean Architecture layer mapping triggered {forbidViolations} immediate dependency violation(s); falling back to 'minimal' until custom layers are configured.");
+            }
         }
 
         notes.Add("Small or flat codebase without multi-layer boundaries; using 'minimal' avoids vacuous Clean Architecture layer rules.");
         return (
             "minimal",
             $"Detected a compact/flat application ({Math.Max(1, prodProjects.Count)} project(s), {prodTypes.Count} type(s), {layers.Count} recognized layer tier); recommending 'minimal' preset (cycles, calibrated complexity, god-class, captive DI).",
-            notes);
+            notes,
+            false);
     }
 
     private static (int Threshold, int P95) InferCognitiveThreshold(
@@ -681,7 +855,8 @@ public static class ArchitectureTopologyInferrer
         string preset,
         IReadOnlyDictionary<string, IReadOnlyList<string>> layers,
         IReadOnlyList<string> excludePatterns,
-        int cognitiveThreshold)
+        int cognitiveThreshold,
+        bool overrideIntraProjectCycles)
     {
         var sb = new StringBuilder();
         sb.AppendLine($"# ArchLens configuration inferred from repository topology (preset: {preset})");
@@ -717,25 +892,40 @@ public static class ArchitectureTopologyInferrer
         }
 
         sb.AppendLine();
-        if (cognitiveThreshold > 30)
+        var hasRules = cognitiveThreshold > 30 || (overrideIntraProjectCycles && preset == "clean-architecture");
+        if (hasRules)
         {
-            var cognitiveRuleId = preset switch
-            {
-                "clean-architecture" => "CLEAN-006",
-                "vertical-slice" => "VSA-006",
-                "library" => "LIB-002",
-                "minimal" => "MIN-002",
-                _ => "COG-001"
-            };
             var target = string.IsNullOrWhiteSpace(rootNamespace) ? "*" : $"{rootNamespace}.*";
             sb.AppendLine("rules:");
-            sb.AppendLine($"  - id: {cognitiveRuleId}");
-            sb.AppendLine($"    name: \"Keep cognitive complexity within calibrated baseline (<= {cognitiveThreshold})\"");
-            sb.AppendLine("    type: max_metric");
-            sb.AppendLine("    severity: warning");
-            sb.AppendLine("    metric: max_method_cognitive_complexity");
-            sb.AppendLine($"    threshold: {cognitiveThreshold.ToString(CultureInfo.InvariantCulture)}");
-            sb.AppendLine($"    target: \"{EscapeYaml(target)}\"");
+            if (overrideIntraProjectCycles && preset == "clean-architecture")
+            {
+                sb.AppendLine("  - id: CLEAN-004");
+                sb.AppendLine("    name: \"No namespace dependency cycles\"");
+                sb.AppendLine("    type: no_cycles");
+                sb.AppendLine("    severity: warning");
+                sb.AppendLine("    scope: namespace");
+                sb.AppendLine("    cross_project_only: false");
+                sb.AppendLine($"    target: \"{EscapeYaml(target)}\"");
+            }
+
+            if (cognitiveThreshold > 30)
+            {
+                var cognitiveRuleId = preset switch
+                {
+                    "clean-architecture" => "CLEAN-006",
+                    "vertical-slice" => "VSA-006",
+                    "library" => "LIB-002",
+                    "minimal" => "MIN-002",
+                    _ => "COG-001"
+                };
+                sb.AppendLine($"  - id: {cognitiveRuleId}");
+                sb.AppendLine($"    name: \"Keep cognitive complexity within calibrated baseline (<= {cognitiveThreshold})\"");
+                sb.AppendLine("    type: max_metric");
+                sb.AppendLine("    severity: warning");
+                sb.AppendLine("    metric: max_method_cognitive_complexity");
+                sb.AppendLine($"    threshold: {cognitiveThreshold.ToString(CultureInfo.InvariantCulture)}");
+                sb.AppendLine($"    target: \"{EscapeYaml(target)}\"");
+            }
         }
         else
         {

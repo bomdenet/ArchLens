@@ -26,6 +26,7 @@ public static class ImpactAnalyzer
         bool strict = false)
     {
         var targetKind = targetNode.Kind;
+        var duplicateFullNames = FindDuplicateFullNamesAcrossProjects(graph, targetKind);
         if (targetKind == NodeKind.Type && targetNode.ContainingTypeId is null)
         {
             graph = CollapseNestedTypes(graph);
@@ -345,7 +346,13 @@ public static class ImpactAnalyzer
         var allImpacted = visited
             .Select(kvp => (Node: graph.FindNode(kvp.Key), kvp.Value.Distance, kvp.Value.Category))
             .Where(x => x.Node is not null)
-            .Select(x => new ImpactNode(x.Node!.Id, x.Node.FullName, x.Node.ProjectName, x.Distance, x.Node.Location, x.Category))
+            .Select(x => new ImpactNode(
+                x.Node!.Id,
+                FormatDisambiguatedFullName(x.Node, duplicateFullNames),
+                x.Node.ProjectName,
+                x.Distance,
+                x.Node.Location,
+                x.Category))
             .OrderBy(n => n.Distance)
             .ThenBy(n => n.FullName, StringComparer.Ordinal)
             .ToList();
@@ -373,9 +380,23 @@ public static class ImpactAnalyzer
         IReadOnlyList<ImpactNode>? topDirectDependents = null;
         if (isTruncated || allImpacted.Count > 20)
         {
+            var outgoingCouplingByNode = new Dictionary<string, int>(StringComparer.Ordinal);
+            foreach (var (fromId, _) in edgesByPair.Keys)
+            {
+                outgoingCouplingByNode[fromId] = outgoingCouplingByNode.GetValueOrDefault(fromId, 0) + 1;
+            }
+
+            int GetIncomingFanIn(string nodeId) =>
+                reverseAdj.TryGetValue(nodeId, out var deps) ? deps.Count : 0;
+
+            int GetTotalCoupling(string nodeId) =>
+                GetIncomingFanIn(nodeId) + outgoingCouplingByNode.GetValueOrDefault(nodeId, 0);
+
             var topDirect = allImpacted
                 .Where(n => n.Distance == 1 && string.Equals(n.Category, "consumer", StringComparison.Ordinal))
-                .OrderBy(n => n.FullName, StringComparer.Ordinal)
+                .OrderByDescending(n => GetIncomingFanIn(n.NodeId))
+                .ThenByDescending(n => GetTotalCoupling(n.NodeId))
+                .ThenBy(n => n.FullName, StringComparer.Ordinal)
                 .ThenBy(n => n.NodeId, StringComparer.Ordinal)
                 .Take(5)
                 .ToList();
@@ -387,7 +408,7 @@ public static class ImpactAnalyzer
 
         return new ImpactAnalysisResult(
             TargetNodeId: targetNode.Id,
-            TargetFullName: targetNode.FullName,
+            TargetFullName: FormatDisambiguatedFullName(targetNode, duplicateFullNames),
             DirectDependentsCount: directCount,
             TotalTransitiveDependentsCount: allImpacted.Count,
             AffectedProjects: affectedProjects,
@@ -399,6 +420,35 @@ public static class ImpactAnalyzer
             Note: notes.Count > 0 ? string.Join(" ", notes) : null,
             TopDirectDependents: topDirectDependents);
     }
+
+    private static HashSet<string> FindDuplicateFullNamesAcrossProjects(CodeGraph graph, NodeKind kind)
+    {
+        var firstProjectByFullName = new Dictionary<string, string>(StringComparer.Ordinal);
+        var duplicates = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var node in graph.GetNodes(kind))
+        {
+            if (string.IsNullOrWhiteSpace(node.ProjectName))
+            {
+                continue;
+            }
+            if (!firstProjectByFullName.TryGetValue(node.FullName, out var firstProject))
+            {
+                firstProjectByFullName[node.FullName] = node.ProjectName;
+            }
+            else if (!string.Equals(firstProject, node.ProjectName, StringComparison.Ordinal))
+            {
+                duplicates.Add(node.FullName);
+            }
+        }
+        return duplicates;
+    }
+
+    private static string FormatDisambiguatedFullName(CodeNode node, HashSet<string> duplicateFullNames) =>
+        duplicateFullNames.Contains(node.FullName) &&
+        !string.IsNullOrWhiteSpace(node.ProjectName) &&
+        !node.FullName.StartsWith(node.ProjectName + "::", StringComparison.Ordinal)
+            ? $"{node.ProjectName}::{node.FullName}"
+            : node.FullName;
 
     private static CodeGraph CollapseNestedTypes(CodeGraph graph)
     {

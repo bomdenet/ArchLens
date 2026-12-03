@@ -49,10 +49,14 @@ public sealed class DeadCodeAnalyzer
 
         HashSet<string>? reachableTypes = null;
         HashSet<string>? inSolutionContractImplMethodIds = null;
+        Dictionary<string, HashSet<string>>? contractToImpls = null;
+        Dictionary<string, HashSet<string>>? implToContracts = null;
+        HashSet<string>? diRegisteredTypeIds = null;
         if (effectiveScope == NodeKind.Method)
         {
             reachableTypes = ComputeReachableSet(graph, NodeKind.Type, detectors, acknowledged, excludePatterns);
-            inSolutionContractImplMethodIds = WireInSolutionContractToImplEdges(graph, nodes, adjacency, reachableTypes, includeDiRegistrations);
+            (inSolutionContractImplMethodIds, contractToImpls, implToContracts, diRegisteredTypeIds) =
+                WireInSolutionContractToImplEdges(graph, nodes, adjacency, reachableTypes, includeDiRegistrations);
         }
 
         var entryPoints = new HashSet<string>(StringComparer.Ordinal);
@@ -77,81 +81,22 @@ public sealed class DeadCodeAnalyzer
 
         var reachable = RunReachabilityBfs(entryPoints, adjacency);
 
-        var incomingCounts = new Dictionary<string, int>(StringComparer.Ordinal);
-        foreach (var (_, targets) in adjacency)
-        {
-            foreach (var target in targets)
-            {
-                incomingCounts[target] = incomingCounts.GetValueOrDefault(target, 0) + 1;
-            }
-        }
+        var methodById = effectiveScope == NodeKind.Method
+            ? nodes.ToDictionary(n => n.Id, StringComparer.Ordinal)
+            : null;
 
-        // In method scope, if a concrete class implements an interface and its implementing method is actually
-        // invoked (has incoming calls from reachable code), mark the corresponding interface method declaration reachable
-        // so interface declarations aren't flagged dead when callers invoke through the concrete type.
         if (effectiveScope == NodeKind.Method)
         {
-            var invokedImplMethodsByType = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
-            var invokedImplNameAritiesByType = new Dictionary<string, HashSet<(string NormName, int ParamCount)>>(StringComparer.Ordinal);
-            foreach (var m in nodes)
-            {
-                if (m.ContainingTypeId is null || !reachable.Contains(m.Id)) continue;
-                if (incomingCounts.GetValueOrDefault(m.Id, 0) <= 0) continue;
-                if (!EntryPointDetectors.HasMetadataFlag(m, "implementsInterface")) continue;
-
-                var sigSuffix = ExtractMethodSignatureSuffix(m);
-                if (!invokedImplMethodsByType.TryGetValue(m.ContainingTypeId, out var set))
-                {
-                    set = new HashSet<string>(StringComparer.Ordinal);
-                    invokedImplMethodsByType[m.ContainingTypeId] = set;
-                }
-                set.Add(sigSuffix);
-
-                if (!invokedImplNameAritiesByType.TryGetValue(m.ContainingTypeId, out var nameAritySet))
-                {
-                    nameAritySet = [];
-                    invokedImplNameAritiesByType[m.ContainingTypeId] = nameAritySet;
-                }
-                nameAritySet.Add(ExtractNormalizedNameAndArity(sigSuffix));
-            }
-
-            if (invokedImplMethodsByType.Count > 0)
-            {
-                var invokedInterfaceSignatures = new HashSet<(string InterfaceId, string Sig)>();
-                var invokedInterfaceNameArities = new HashSet<(string InterfaceId, string NormName, int ParamCount)>();
-                foreach (var edge in graph.Edges)
-                {
-                    if (edge.Kind != DependencyKind.Implements) continue;
-                    if (invokedImplMethodsByType.TryGetValue(edge.FromId, out var sigs))
-                    {
-                        foreach (var sig in sigs)
-                        {
-                            invokedInterfaceSignatures.Add((edge.ToId, sig));
-                        }
-                    }
-                    if (invokedImplNameAritiesByType.TryGetValue(edge.FromId, out var nameArities))
-                    {
-                        foreach (var (normName, paramCount) in nameArities)
-                        {
-                            invokedInterfaceNameArities.Add((edge.ToId, normName, paramCount));
-                        }
-                    }
-                }
-
-                if (invokedInterfaceSignatures.Count > 0 || invokedInterfaceNameArities.Count > 0)
-                {
-                    foreach (var m in nodes)
-                    {
-                        if (m.ContainingTypeId is null || reachable.Contains(m.Id)) continue;
-                        var mSig = ExtractMethodSignatureSuffix(m);
-                        if (invokedInterfaceSignatures.Contains((m.ContainingTypeId, mSig)) ||
-                            invokedInterfaceNameArities.Contains((m.ContainingTypeId, ExtractNormalizedNameAndArity(mSig).NormName, ExtractNormalizedNameAndArity(mSig).ParamCount)))
-                        {
-                            reachable.Add(m.Id);
-                        }
-                    }
-                }
-            }
+            PropagateLiveContractReachability(
+                nodes,
+                methodById!,
+                reachable,
+                entryPoints,
+                adjacency,
+                reachableTypes!,
+                diRegisteredTypeIds!,
+                contractToImpls!,
+                implToContracts!);
         }
 
         var matchedAcks = new List<DeadCodeAcknowledgement>();
@@ -188,6 +133,21 @@ public sealed class DeadCodeAnalyzer
                 {
                     reachable.Add(reachedId);
                 }
+
+                if (effectiveScope == NodeKind.Method)
+                {
+                    PropagateLiveContractReachability(
+                        nodes,
+                        methodById!,
+                        reachable,
+                        entryPoints,
+                        adjacency,
+                        reachableTypes!,
+                        diRegisteredTypeIds!,
+                        contractToImpls!,
+                        implToContracts!,
+                        acknowledgedRoots);
+                }
             }
         }
 
@@ -220,6 +180,19 @@ public sealed class DeadCodeAnalyzer
         var testOnlyReachable = directTestOnlyRoots.Count > 0
             ? RunReachabilityBfs(directTestOnlyRoots, adjacency)
             : new HashSet<string>(StringComparer.Ordinal);
+
+        // Propagate test-only classification bidirectionally between interface/base contracts and their
+        // concrete implementations/overrides so test-exercised contracts do not leak into dead candidates.
+        if (effectiveScope == NodeKind.Method && testOnlyReachable.Count > 0)
+        {
+            PropagateTestOnlyContractReachability(
+                testOnlyReachable,
+                reachable,
+                skippedImplicitConstructors,
+                adjacency,
+                contractToImpls!,
+                implToContracts!);
+        }
 
         var duplicateFullNames = FindDuplicateFullNamesAcrossProjects(nodes);
 
@@ -415,7 +388,11 @@ public sealed class DeadCodeAnalyzer
         return node.FullName;
     }
 
-    private static HashSet<string> WireInSolutionContractToImplEdges(
+    private static (
+        HashSet<string> InSolutionOnlyImpls,
+        Dictionary<string, HashSet<string>> ContractToImpls,
+        Dictionary<string, HashSet<string>> ImplToContracts,
+        HashSet<string> DiRegisteredTypeIds) WireInSolutionContractToImplEdges(
         CodeGraph graph,
         List<CodeNode> methodNodes,
         Dictionary<string, HashSet<string>> adjacency,
@@ -571,6 +548,30 @@ public sealed class DeadCodeAnalyzer
         bool IsReachableOrDiRegisteredType(string typeId) =>
             reachableTypes.Contains(typeId) || diRegisteredTypeIds.Contains(typeId);
 
+        var contractToImpls = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        var implToContracts = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+
+        void RecordContractPair(string contractMethodId, string implMethodId)
+        {
+            if (string.Equals(contractMethodId, implMethodId, StringComparison.Ordinal))
+            {
+                return;
+            }
+            if (!contractToImpls.TryGetValue(contractMethodId, out var impls))
+            {
+                impls = new HashSet<string>(StringComparer.Ordinal);
+                contractToImpls[contractMethodId] = impls;
+            }
+            impls.Add(implMethodId);
+
+            if (!implToContracts.TryGetValue(implMethodId, out var contracts))
+            {
+                contracts = new HashSet<string>(StringComparer.Ordinal);
+                implToContracts[implMethodId] = contracts;
+            }
+            contracts.Add(contractMethodId);
+        }
+
         void AddDispatchEdge(string contractMethodId, string implMethodId)
         {
             if (string.Equals(contractMethodId, implMethodId, StringComparison.Ordinal))
@@ -596,10 +597,13 @@ public sealed class DeadCodeAnalyzer
             var fromNode = graph.FindNode(edge.FromId);
             var toNode = graph.FindNode(edge.ToId);
             if (fromNode is { Kind: NodeKind.Method, ContainingTypeId: not null } &&
-                toNode is { Kind: NodeKind.Method } &&
-                IsReachableOrDiRegisteredType(fromNode.ContainingTypeId))
+                toNode is { Kind: NodeKind.Method })
             {
-                AddDispatchEdge(toNode.Id, fromNode.Id);
+                RecordContractPair(toNode.Id, fromNode.Id);
+                if (IsReachableOrDiRegisteredType(fromNode.ContainingTypeId))
+                {
+                    AddDispatchEdge(toNode.Id, fromNode.Id);
+                }
             }
         }
 
@@ -660,11 +664,12 @@ public sealed class DeadCodeAnalyzer
 
             if (matchedContractMethods.Count > 0)
             {
-                // Only propagate polymorphic contract calls into implementations whose owning type is reachable or DI-registered;
-                // methods on dead/uninstantiated types stay dead even if they implement a live interface method.
-                if (IsReachableOrDiRegisteredType(m.ContainingTypeId))
+                foreach (var contractMethodId in matchedContractMethods)
                 {
-                    foreach (var contractMethodId in matchedContractMethods)
+                    RecordContractPair(contractMethodId, m.Id);
+                    // Only propagate polymorphic contract calls into implementations whose owning type is reachable or DI-registered;
+                    // methods on dead/uninstantiated types stay dead even if they implement a live interface method.
+                    if (IsReachableOrDiRegisteredType(m.ContainingTypeId))
                     {
                         AddDispatchEdge(contractMethodId, m.Id);
                     }
@@ -677,7 +682,168 @@ public sealed class DeadCodeAnalyzer
             }
         }
 
-        return inSolutionOnlyImpls;
+        return (inSolutionOnlyImpls, contractToImpls, implToContracts, diRegisteredTypeIds);
+    }
+
+    private static void PropagateLiveContractReachability(
+        List<CodeNode> methodNodes,
+        Dictionary<string, CodeNode> methodById,
+        HashSet<string> reachable,
+        HashSet<string> entryPoints,
+        Dictionary<string, HashSet<string>> adjacency,
+        HashSet<string> reachableTypes,
+        HashSet<string> diRegisteredTypeIds,
+        Dictionary<string, HashSet<string>> contractToImpls,
+        Dictionary<string, HashSet<string>> implToContracts,
+        HashSet<string>? acknowledgedRoots = null)
+    {
+        if (contractToImpls.Count == 0 && implToContracts.Count == 0)
+        {
+            return;
+        }
+
+        var incomingByTarget = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        foreach (var (fromId, targets) in adjacency)
+        {
+            foreach (var target in targets)
+            {
+                if (!incomingByTarget.TryGetValue(target, out var callers))
+                {
+                    callers = [];
+                    incomingByTarget[target] = callers;
+                }
+                callers.Add(fromId);
+            }
+        }
+
+        var liveOwners = new HashSet<string>(reachableTypes, StringComparer.Ordinal);
+        liveOwners.UnionWith(diRegisteredTypeIds);
+
+        var changed = true;
+        while (changed)
+        {
+            changed = false;
+            foreach (var m in methodNodes)
+            {
+                if (m.ContainingTypeId is not null && reachable.Contains(m.Id))
+                {
+                    liveOwners.Add(m.ContainingTypeId);
+                }
+            }
+
+            var newlySeeded = new HashSet<string>(StringComparer.Ordinal);
+
+            // Concrete -> contract: when an implementation/override is invoked directly from live code,
+            // mark the corresponding interface/base declaration reachable so it is not falsely flagged dead.
+            foreach (var (implId, contracts) in implToContracts)
+            {
+                if (!reachable.Contains(implId)) continue;
+                var invokedDirectly = entryPoints.Contains(implId) ||
+                    (acknowledgedRoots is not null && acknowledgedRoots.Contains(implId)) ||
+                    (incomingByTarget.TryGetValue(implId, out var callers) &&
+                     callers.Any(c => reachable.Contains(c) && !contracts.Contains(c)));
+                if (!invokedDirectly) continue;
+
+                foreach (var contractId in contracts)
+                {
+                    if (!reachable.Contains(contractId))
+                    {
+                        newlySeeded.Add(contractId);
+                    }
+                }
+            }
+
+            // Contract -> concrete: when an interface/base method is reachable AND the implementing type is live
+            // (reachable at type-scope, DI-registered, or has any reachable method), dispatch to its implementation.
+            foreach (var (contractId, impls) in contractToImpls)
+            {
+                if (!reachable.Contains(contractId)) continue;
+                foreach (var implId in impls)
+                {
+                    if (reachable.Contains(implId)) continue;
+                    if (methodById.TryGetValue(implId, out var implNode) &&
+                        implNode.ContainingTypeId is not null &&
+                        liveOwners.Contains(implNode.ContainingTypeId))
+                    {
+                        newlySeeded.Add(implId);
+                    }
+                }
+            }
+
+            if (newlySeeded.Count > 0)
+            {
+                foreach (var id in RunReachabilityBfs(newlySeeded, adjacency))
+                {
+                    if (reachable.Add(id))
+                    {
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    private static void PropagateTestOnlyContractReachability(
+        HashSet<string> testOnlyReachable,
+        HashSet<string> reachable,
+        HashSet<string> skippedImplicitConstructors,
+        Dictionary<string, HashSet<string>> adjacency,
+        Dictionary<string, HashSet<string>> contractToImpls,
+        Dictionary<string, HashSet<string>> implToContracts)
+    {
+        if (contractToImpls.Count == 0 && implToContracts.Count == 0)
+        {
+            return;
+        }
+
+        var changed = true;
+        while (changed)
+        {
+            changed = false;
+            var newlyTestOnly = new HashSet<string>(StringComparer.Ordinal);
+
+            foreach (var id in testOnlyReachable)
+            {
+                if (implToContracts.TryGetValue(id, out var contracts))
+                {
+                    foreach (var contractId in contracts)
+                    {
+                        if (!reachable.Contains(contractId) &&
+                            !skippedImplicitConstructors.Contains(contractId) &&
+                            !testOnlyReachable.Contains(contractId))
+                        {
+                            newlyTestOnly.Add(contractId);
+                        }
+                    }
+                }
+
+                if (contractToImpls.TryGetValue(id, out var impls))
+                {
+                    foreach (var implId in impls)
+                    {
+                        if (!reachable.Contains(implId) &&
+                            !skippedImplicitConstructors.Contains(implId) &&
+                            !testOnlyReachable.Contains(implId))
+                        {
+                            newlyTestOnly.Add(implId);
+                        }
+                    }
+                }
+            }
+
+            if (newlyTestOnly.Count > 0)
+            {
+                foreach (var reachedId in RunReachabilityBfs(newlyTestOnly, adjacency))
+                {
+                    if (!reachable.Contains(reachedId) &&
+                        !skippedImplicitConstructors.Contains(reachedId) &&
+                        testOnlyReachable.Add(reachedId))
+                    {
+                        changed = true;
+                    }
+                }
+            }
+        }
     }
 
     private static bool IsExplicitInterfaceSignature(string sigSuffix)
