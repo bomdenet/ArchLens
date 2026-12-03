@@ -428,13 +428,66 @@ public sealed class EfCoreAndFrameworkEntryPointDetector : IEntryPointDetector
         "JsonConstructor", "ActivatorUtilitiesConstructor", "SerializationConstructor"
     };
 
+    private static readonly HashSet<string> CompilerPolyfillTypes = new(StringComparer.Ordinal)
+    {
+        // System.Runtime.CompilerServices
+        "System.Runtime.CompilerServices.IsExternalInit",
+        "System.Runtime.CompilerServices.RequiredMemberAttribute",
+        "System.Runtime.CompilerServices.CompilerFeatureRequiredAttribute",
+        "System.Runtime.CompilerServices.CallerArgumentExpressionAttribute",
+        "System.Runtime.CompilerServices.ModuleInitializerAttribute",
+        "System.Runtime.CompilerServices.SkipLocalsInitAttribute",
+        "System.Runtime.CompilerServices.InterpolatedStringHandlerAttribute",
+        "System.Runtime.CompilerServices.InterpolatedStringHandlerArgumentAttribute",
+        "System.Runtime.CompilerServices.CollectionBuilderAttribute",
+        "System.Runtime.CompilerServices.OverloadResolutionPriorityAttribute",
+        "System.Runtime.CompilerServices.DisableRuntimeMarshallingAttribute",
+        "System.Runtime.CompilerServices.UnsafeAccessorAttribute",
+        "System.Runtime.CompilerServices.UnsafeAccessorKind",
+        "System.Runtime.CompilerServices.ParamCollectionAttribute",
+        "System.Runtime.CompilerServices.RefSafetyRulesAttribute",
+        "System.Runtime.CompilerServices.ScopedRefAttribute",
+        "System.Runtime.CompilerServices.RuntimeFeature",
+        "System.Runtime.CompilerServices.TupleElementNamesAttribute",
+        "System.Runtime.CompilerServices.NullableAttribute",
+        "System.Runtime.CompilerServices.NullableContextAttribute",
+        "System.Runtime.CompilerServices.NullablePublicOnlyAttribute",
+        // System.Diagnostics.CodeAnalysis
+        "System.Diagnostics.CodeAnalysis.SetsRequiredMembersAttribute",
+        "System.Diagnostics.CodeAnalysis.UnscopedRefAttribute",
+        "System.Diagnostics.CodeAnalysis.DoesNotReturnAttribute",
+        "System.Diagnostics.CodeAnalysis.DoesNotReturnIfAttribute",
+        "System.Diagnostics.CodeAnalysis.MaybeNullAttribute",
+        "System.Diagnostics.CodeAnalysis.MaybeNullWhenAttribute",
+        "System.Diagnostics.CodeAnalysis.NotNullAttribute",
+        "System.Diagnostics.CodeAnalysis.NotNullIfNotNullAttribute",
+        "System.Diagnostics.CodeAnalysis.NotNullWhenAttribute",
+        "System.Diagnostics.CodeAnalysis.MemberNotNullAttribute",
+        "System.Diagnostics.CodeAnalysis.MemberNotNullWhenAttribute",
+        "System.Diagnostics.CodeAnalysis.AllowNullAttribute",
+        "System.Diagnostics.CodeAnalysis.DisallowNullAttribute",
+        "System.Diagnostics.CodeAnalysis.DynamicallyAccessedMembersAttribute",
+        "System.Diagnostics.CodeAnalysis.DynamicallyAccessedMemberTypes",
+        "System.Diagnostics.CodeAnalysis.RequiresUnreferencedCodeAttribute",
+        "System.Diagnostics.CodeAnalysis.RequiresDynamicCodeAttribute",
+        "System.Diagnostics.CodeAnalysis.RequiresAssemblyFilesAttribute",
+        "System.Diagnostics.CodeAnalysis.StringSyntaxAttribute",
+        "System.Diagnostics.CodeAnalysis.ExperimentalAttribute",
+        "System.Diagnostics.CodeAnalysis.ConstantExpectedAttribute",
+        // System downlevel language polyfills
+        "System.Index",
+        "System.Range",
+        "System.HashCode"
+    };
+
     public string Name => "EfCoreAndFramework";
 
     public bool IsEntryPoint(CodeNode node, CodeGraph graph)
     {
         if (node.Kind == NodeKind.Type)
         {
-            if (EntryPointDetectors.HasMetadataFlag(node, "isMigration") ||
+            if (IsCompilerPolyfillType(node) ||
+                EntryPointDetectors.HasMetadataFlag(node, "isMigration") ||
                 EntryPointDetectors.HasMetadataFlag(node, "isJsonSerializerContext") ||
                 EntryPointDetectors.HasMetadataFlag(node, "referencedByAssemblyAttribute") ||
                 EntryPointDetectors.HasMetadataFlag(node, "referencedByRazorView") ||
@@ -471,9 +524,29 @@ public sealed class EfCoreAndFrameworkEntryPointDetector : IEntryPointDetector
                 graph.FindNode(node.ContainingTypeId) is { } parent &&
                 IsEntryPoint(parent, graph))
             {
+                if (IsCompilerPolyfillType(parent))
+                {
+                    return true;
+                }
+
                 return node.Metadata?.GetValueOrDefault("methodKind") == "Constructor" ||
                        FrameworkMethods.Contains(node.Name);
             }
+        }
+
+        return false;
+    }
+
+    private static bool IsCompilerPolyfillType(CodeNode node)
+    {
+        if (CompilerPolyfillTypes.Contains(node.FullName))
+        {
+            return true;
+        }
+
+        if (!string.IsNullOrEmpty(node.Namespace) && !string.IsNullOrEmpty(node.Name))
+        {
+            return CompilerPolyfillTypes.Contains($"{node.Namespace}.{node.Name}");
         }
 
         return false;

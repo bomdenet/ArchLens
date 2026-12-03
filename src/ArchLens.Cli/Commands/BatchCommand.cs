@@ -119,6 +119,11 @@ internal static class BatchCommand
             var parts = SplitBatchArgs(sub);
             if (parts.Length == 0) continue;
             var subCmd = parts[0].ToLowerInvariant();
+            if (subCmd is not ("overview" or "hotspots" or "check" or "dead-code" or "di" or "graph"))
+            {
+                Console.Error.WriteLine($"Error: Unsupported batch subcommand '{parts[0]}'. Supported batch subcommands: overview, hotspots, check, dead-code, di, graph.");
+                return (false, false, false, false, 2);
+            }
 
             if (subCmd == "di" && extractorName == "IL")
             {

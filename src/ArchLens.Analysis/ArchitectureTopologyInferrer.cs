@@ -767,8 +767,19 @@ public static class ArchitectureTopologyInferrer
             return true;
         }
 
+        if (!string.IsNullOrWhiteSpace(proj.FilePath))
+        {
+            var normalized = proj.FilePath.Replace('\\', '/');
+            if (normalized.Contains("/tools/", StringComparison.OrdinalIgnoreCase) ||
+                normalized.StartsWith("tools/", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
         return proj.Name.EndsWith(".Tool", StringComparison.OrdinalIgnoreCase) ||
                proj.Name.EndsWith(".Tools", StringComparison.OrdinalIgnoreCase) ||
+               proj.Name.EndsWith(".Docs", StringComparison.OrdinalIgnoreCase) ||
                proj.Name.Equals("Tool", StringComparison.OrdinalIgnoreCase) ||
                proj.Name.Equals("Tools", StringComparison.OrdinalIgnoreCase);
     }
