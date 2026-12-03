@@ -94,7 +94,7 @@ public static class SarifExporter
 
         var uriBaseId = originalUriBaseIds is not null ? "SRCROOT" : null;
         var results = new List<SarifResult>(violationList.Count + diagList.Count);
-        var seenResultKeys = new HashSet<(string RuleId, string Level, string Message, string? Uri, int Line, int Col, string? Project)>();
+        var seenResultKeys = new HashSet<(string RuleId, string Level, string Message, string? Uri, int Line, int Col, string? Project, string? NodeId, string? TargetNodeId)>();
 
         void TryAddResult(
             string ruleId,
@@ -104,15 +104,29 @@ public static class SarifExporter
             string? nodeId,
             string? targetNodeId,
             string? projectName = null,
-            List<SarifLocation>? relatedLocations = null)
+            List<SarifLocation>? relatedLocations = null,
+            bool isAnalyzerDiagnostic = false,
+            string? extraDisambiguator = null)
         {
             var locations = BuildLocations(loc, uriBaseId, rootPath);
             var firstLoc = locations?[0].PhysicalLocation;
             var locationFile = firstLoc?.ArtifactLocation.Uri ?? string.Empty;
-            var key = (ruleId, level, message, firstLoc?.ArtifactLocation.Uri, firstLoc?.Region.StartLine ?? 0, firstLoc?.Region.StartColumn ?? 0, projectName);
+            var startLine = firstLoc?.Region.StartLine ?? 0;
+            var startColumn = firstLoc?.Region.StartColumn ?? 0;
+            var key = (ruleId, level, message, firstLoc?.ArtifactLocation.Uri, startLine, startColumn, projectName, nodeId, targetNodeId);
             if (seenResultKeys.Add(key))
             {
-                var fingerprint = ComputePartialFingerprint(ruleId, nodeId, targetNodeId, locationFile);
+                var fingerprint = ComputePartialFingerprint(
+                    ruleId,
+                    nodeId,
+                    targetNodeId,
+                    projectName,
+                    locationFile,
+                    startLine,
+                    startColumn,
+                    message,
+                    isAnalyzerDiagnostic,
+                    extraDisambiguator);
                 results.Add(new SarifResult(
                     RuleId: ruleId,
                     RuleIndex: ruleIndexById[ruleId],
@@ -133,6 +147,12 @@ public static class SarifExporter
         foreach (var v in violationList)
         {
             var relatedLocations = BuildCycleRelatedLocations(v, uriBaseId, rootPath);
+            var isAnalyzerBridge = v.Details is not null &&
+                v.Details.TryGetValue("source", out var src) &&
+                string.Equals(src, "analyzer", StringComparison.OrdinalIgnoreCase);
+            var projectName = ExtractViolationProjectName(v, isAnalyzerBridge);
+            var extraDisambiguator = v.Details?.GetValueOrDefault("cycleKey")
+                ?? v.Details?.GetValueOrDefault("dependencyTypeId");
             TryAddResult(
                 v.RuleId,
                 MapLevel(v.Severity),
@@ -140,8 +160,10 @@ public static class SarifExporter
                 v.Location,
                 v.NodeId,
                 v.TargetNodeId,
-                projectName: null,
-                relatedLocations: relatedLocations);
+                projectName: projectName,
+                relatedLocations: relatedLocations,
+                isAnalyzerDiagnostic: isAnalyzerBridge,
+                extraDisambiguator: extraDisambiguator);
         }
 
         foreach (var d in diagList)
@@ -154,7 +176,8 @@ public static class SarifExporter
                 d.Location,
                 nodeId: d.ProjectName,
                 targetNodeId: null,
-                projectName: d.ProjectName);
+                projectName: d.ProjectName,
+                isAnalyzerDiagnostic: true);
         }
 
         var notifications = new List<SarifNotification>();
@@ -200,15 +223,97 @@ public static class SarifExporter
         return JsonSerializer.Serialize(log, JsonOptions);
     }
 
+    private static string? ExtractViolationProjectName(RuleViolation v, bool isAnalyzerBridge)
+    {
+        if (v.Details is not null)
+        {
+            if (v.Details.TryGetValue("project", out var explicitProj) && !string.IsNullOrWhiteSpace(explicitProj))
+            {
+                return explicitProj;
+            }
+            if (v.Details.TryGetValue("projects", out var projects) &&
+                !string.IsNullOrWhiteSpace(projects) &&
+                !projects.Contains(';', StringComparison.Ordinal))
+            {
+                return projects.Trim();
+            }
+        }
+
+        if (isAnalyzerBridge && !string.IsNullOrWhiteSpace(v.NodeId))
+        {
+            return v.NodeId;
+        }
+
+        if (!string.IsNullOrWhiteSpace(v.NodeId))
+        {
+            var sep = v.NodeId.IndexOf("::", StringComparison.Ordinal);
+            if (sep > 0)
+            {
+                return v.NodeId[..sep];
+            }
+        }
+
+        return null;
+    }
+
     private static string ComputePartialFingerprint(
         string ruleId,
         string? nodeId,
         string? targetNodeId,
-        string? locationFile)
+        string? projectName,
+        string? locationFile,
+        int startLine,
+        int startColumn,
+        string? message,
+        bool isAnalyzerDiagnostic,
+        string? extraDisambiguator)
     {
-        var input = $"{ruleId}|{nodeId ?? string.Empty}|{targetNodeId ?? string.Empty}|{locationFile ?? string.Empty}";
+        string input;
+        if (isAnalyzerDiagnostic)
+        {
+            var normMsg = NormalizeFingerprintMessage(message);
+            input = $"{ruleId}|{projectName ?? nodeId ?? string.Empty}|{locationFile ?? string.Empty}|{startLine.ToString(CultureInfo.InvariantCulture)}|{startColumn.ToString(CultureInfo.InvariantCulture)}|{normMsg}";
+        }
+        else if (string.IsNullOrWhiteSpace(nodeId))
+        {
+            var normMsg = NormalizeFingerprintMessage(message);
+            input = $"{ruleId}|{projectName ?? string.Empty}|{targetNodeId ?? string.Empty}|{locationFile ?? string.Empty}|{startLine.ToString(CultureInfo.InvariantCulture)}|{startColumn.ToString(CultureInfo.InvariantCulture)}|{normMsg}";
+        }
+        else
+        {
+            input = $"{ruleId}|{projectName ?? string.Empty}|{nodeId}|{targetNodeId ?? string.Empty}|{locationFile ?? string.Empty}|{extraDisambiguator ?? string.Empty}";
+        }
+
         var hash = SHA256.HashData(Encoding.UTF8.GetBytes(input));
         return Convert.ToHexString(hash.AsSpan(0, 8)).ToLowerInvariant();
+    }
+
+    private static string NormalizeFingerprintMessage(string? message)
+    {
+        if (string.IsNullOrWhiteSpace(message))
+        {
+            return string.Empty;
+        }
+
+        var sb = new StringBuilder(message.Length);
+        var inWhitespace = false;
+        foreach (var ch in message.Trim())
+        {
+            if (char.IsWhiteSpace(ch))
+            {
+                if (!inWhitespace)
+                {
+                    sb.Append(' ');
+                    inWhitespace = true;
+                }
+            }
+            else
+            {
+                sb.Append(ch);
+                inWhitespace = false;
+            }
+        }
+        return sb.ToString();
     }
 
     private static List<SarifLocation>? BuildCycleRelatedLocations(

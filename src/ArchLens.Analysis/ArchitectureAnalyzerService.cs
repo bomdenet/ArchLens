@@ -18,8 +18,40 @@ public sealed class ArchitectureAnalyzerService
 
     private static readonly HashSet<string> ArchitecturalNoisyRules = new(StringComparer.OrdinalIgnoreCase)
     {
-        "CA1068", "CA1848", "CA1822", "CA1859", "CA1873", "CA1062", "CA1707", "CA2007"
+        "CA1068", "CA1848", "CA1822", "CA1859", "CA1873", "CA1062", "CA1707", "CA2007",
+        "RS0016", "RS0017", "RS0022", "RS0024", "RS0025", "RS0026", "RS0027", "RS0036", "RS0037", "RS0041"
     };
+
+    private static bool IsNoisyArchitecturalDiagnostic(AnalyzerDiagnostic d)
+    {
+        if (ArchitecturalNoisyRules.Contains(d.Id))
+        {
+            return true;
+        }
+
+        if (d.Id.StartsWith("RS00", StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(d.Category, "ApiDesign", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (d.Id.StartsWith("SA", StringComparison.OrdinalIgnoreCase) ||
+            d.Id.StartsWith("SX", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (d.Id.StartsWith("RCS", StringComparison.OrdinalIgnoreCase) &&
+            d.Severity != RuleSeverity.Error &&
+            (string.Equals(d.Category, "Style", StringComparison.OrdinalIgnoreCase) ||
+             string.Equals(d.Category, "Formatting", StringComparison.OrdinalIgnoreCase) ||
+             string.Equals(d.Category, "Readability", StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+
+        return false;
+    }
 
     private readonly MetricsEngine _metricsEngine;
     private readonly IReadOnlyList<IEntryPointDetector> _customEntryPointDetectors;
@@ -379,6 +411,8 @@ public sealed class ArchitectureAnalyzerService
             }
         }
 
+        DisambiguateDuplicateProjectViolations(graph, allViolations, acknowledgedViolations);
+
         var configuredRuleIds = ruleList.Select(r => r.Id).ToHashSet(StringComparer.Ordinal);
         if (includeAnalyzerDiagnostics && graph.AnalyzerDiagnostics.Count > 0)
         {
@@ -502,6 +536,22 @@ public sealed class ArchitectureAnalyzerService
                 {
                     var ruleIds = string.Join(", ", unmatchedCustom.Select(r => r.Id));
                     configNote = $"Advisory: selector rule(s) ({ruleIds}) matched 0 symbols in the graph; verify target/namespace/segment globs match this codebase.";
+                }
+
+                var partialUnmatchedBoundary = presetBoundaryRules
+                    .Where(r => r switch
+                    {
+                        ForbidDependencyRule f => f.CountMatchedSourceSymbols(graph) == 0,
+                        AllowOnlyDependenciesRule a => a.CountMatchedSourceSymbols(graph) == 0,
+                        SliceIsolationRule si => si.HasUnmatchedSegment(graph),
+                        _ => false
+                    })
+                    .ToList();
+                if (partialUnmatchedBoundary.Count > 0)
+                {
+                    var ruleIds = string.Join(", ", partialUnmatchedBoundary.Select(r => r.Id));
+                    var partialNote = $"Note: boundary rule(s) {ruleIds} matched 0 source symbols; verify your layers: mapping.";
+                    configNote = string.IsNullOrWhiteSpace(configNote) ? partialNote : $"{configNote} {partialNote}";
                 }
             }
         }
@@ -635,6 +685,155 @@ public sealed class ArchitectureAnalyzerService
         return $"rootNamespace '{rootNamespace}' matched 0 types (out of {types.Count} in the graph); namespace-scoped preset rules evaluated vacuously.{prefixHint} Verify rootNamespace or omit it.";
     }
 
+    private static void DisambiguateDuplicateProjectViolations(
+        CodeGraph graph,
+        List<RuleViolation> violations,
+        List<AcknowledgedRuleViolation> acknowledgedViolations)
+    {
+        if (violations.Count == 0 && acknowledgedViolations.Count == 0)
+        {
+            return;
+        }
+
+        var duplicateTypeFullNames = FindDuplicateFullNamesAcrossProjects(graph, NodeKind.Type);
+        var duplicateMethodFullNames = FindDuplicateFullNamesAcrossProjects(graph, NodeKind.Method);
+        if (duplicateTypeFullNames.Count == 0 && duplicateMethodFullNames.Count == 0)
+        {
+            return;
+        }
+
+        bool IsDuplicateNode(CodeNode? node) =>
+            node is not null &&
+            !string.IsNullOrWhiteSpace(node.ProjectName) &&
+            ((node.Kind == NodeKind.Type && duplicateTypeFullNames.Contains(node.FullName)) ||
+             (node.Kind == NodeKind.Method && duplicateMethodFullNames.Contains(node.FullName)));
+
+        static string Qualify(CodeNode node) =>
+            node.FullName.StartsWith(node.ProjectName + "::", StringComparison.Ordinal)
+                ? node.FullName
+                : $"{node.ProjectName}::{node.FullName}";
+
+        static string ReplaceFirstQuoted(string message, string rawName, string qualifiedName, int startIndex, out int afterIndex)
+        {
+            var token = $"'{rawName}'";
+            var idx = message.IndexOf(token, startIndex, StringComparison.Ordinal);
+            if (idx < 0)
+            {
+                afterIndex = startIndex;
+                return message;
+            }
+            var replacement = $"'{qualifiedName}'";
+            afterIndex = idx + replacement.Length;
+            return string.Concat(message.AsSpan(0, idx), replacement, message.AsSpan(idx + token.Length));
+        }
+
+        RuleViolation DisambiguateOne(RuleViolation v)
+        {
+            if (v.Details is not null && v.Details.TryGetValue("source", out var src) && src == "analyzer")
+            {
+                return v;
+            }
+
+            var fromNode = !string.IsNullOrWhiteSpace(v.NodeId) ? graph.FindNode(v.NodeId) : null;
+            var toNode = !string.IsNullOrWhiteSpace(v.TargetNodeId) ? graph.FindNode(v.TargetNodeId) : null;
+            var dupFrom = IsDuplicateNode(fromNode);
+            var dupTo = IsDuplicateNode(toNode);
+            if (!dupFrom && !dupTo)
+            {
+                return v;
+            }
+
+            var newNodeId = v.NodeId;
+            var newTargetNodeId = v.TargetNodeId;
+            var newMessage = v.Message;
+            var searchFrom = 0;
+
+            if (dupFrom)
+            {
+                var qualifiedFrom = Qualify(fromNode!);
+                if (string.Equals(newNodeId, fromNode!.FullName, StringComparison.Ordinal))
+                {
+                    newNodeId = qualifiedFrom;
+                }
+                if (!newMessage.Contains($"'{qualifiedFrom}'", StringComparison.Ordinal))
+                {
+                    newMessage = ReplaceFirstQuoted(newMessage, fromNode.FullName, qualifiedFrom, searchFrom, out searchFrom);
+                }
+            }
+
+            if (dupTo)
+            {
+                var qualifiedTo = Qualify(toNode!);
+                if (string.Equals(newTargetNodeId, toNode!.FullName, StringComparison.Ordinal))
+                {
+                    newTargetNodeId = qualifiedTo;
+                }
+                if (!newMessage.Contains($"'{qualifiedTo}'", StringComparison.Ordinal) ||
+                    (dupFrom && string.Equals(fromNode!.FullName, toNode.FullName, StringComparison.Ordinal)))
+                {
+                    newMessage = ReplaceFirstQuoted(newMessage, toNode.FullName, qualifiedTo, searchFrom, out _);
+                }
+            }
+
+            var newDetails = v.Details;
+            if (dupFrom && (newDetails is null || !newDetails.ContainsKey("project")))
+            {
+                var copy = newDetails is not null
+                    ? new Dictionary<string, string>(newDetails, StringComparer.Ordinal)
+                    : new Dictionary<string, string>(StringComparer.Ordinal);
+                copy["project"] = fromNode!.ProjectName;
+                newDetails = copy;
+            }
+
+            return v with
+            {
+                NodeId = newNodeId,
+                TargetNodeId = newTargetNodeId,
+                Message = newMessage,
+                Details = newDetails
+            };
+        }
+
+        for (var i = 0; i < violations.Count; i++)
+        {
+            violations[i] = DisambiguateOne(violations[i]);
+        }
+
+        for (var i = 0; i < acknowledgedViolations.Count; i++)
+        {
+            var ack = acknowledgedViolations[i];
+            var updatedViolation = DisambiguateOne(ack.Violation);
+            var fromNode = !string.IsNullOrWhiteSpace(ack.Violation.NodeId) ? graph.FindNode(ack.Violation.NodeId) : null;
+            var updatedSymbol = IsDuplicateNode(fromNode) ? Qualify(fromNode!) : ack.Symbol;
+            if (!ReferenceEquals(updatedViolation, ack.Violation) || !string.Equals(updatedSymbol, ack.Symbol, StringComparison.Ordinal))
+            {
+                acknowledgedViolations[i] = ack with { Violation = updatedViolation, Symbol = updatedSymbol };
+            }
+        }
+    }
+
+    private static HashSet<string> FindDuplicateFullNamesAcrossProjects(CodeGraph graph, NodeKind kind)
+    {
+        var firstProjectByFullName = new Dictionary<string, string>(StringComparer.Ordinal);
+        var duplicates = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var node in graph.GetNodes(kind))
+        {
+            if (string.IsNullOrWhiteSpace(node.ProjectName))
+            {
+                continue;
+            }
+            if (!firstProjectByFullName.TryGetValue(node.FullName, out var firstProject))
+            {
+                firstProjectByFullName[node.FullName] = node.ProjectName;
+            }
+            else if (!string.Equals(firstProject, node.ProjectName, StringComparison.Ordinal))
+            {
+                duplicates.Add(node.FullName);
+            }
+        }
+        return duplicates;
+    }
+
     private static List<string> ResolveViolationProjects(CodeGraph graph, RuleViolation v)
     {
         if (v.Details is not null && v.Details.TryGetValue("projects", out var rawProjects) && !string.IsNullOrWhiteSpace(rawProjects))
@@ -735,7 +934,8 @@ public sealed class ArchitectureAnalyzerService
             normalizedProfile = profile.Trim().ToLowerInvariant() switch
             {
                 "architectural" or "arch" => "architectural",
-                "all" or "default" or "project" => "all",
+                "project" or "default" => "project",
+                "all" => "all",
                 _ => throw new ArgumentException(
                     $"Unknown analyzer profile '{profile}'. Supported profiles: 'architectural', 'project', 'all'.",
                     nameof(profile))
@@ -896,14 +1096,13 @@ public sealed class ArchitectureAnalyzerService
         List<AnalyzerDiagnostic> afterProfile;
         if (normalizedProfile == "architectural")
         {
-            var explicitlyTargetedNoisyRule = !string.IsNullOrWhiteSpace(filterPattern) &&
-                ArchitecturalNoisyRules.Contains(filterPattern.Trim());
+            var trimmedFilter = filterPattern?.Trim();
             afterProfile = new List<AnalyzerDiagnostic>(afterExcludes.Count);
             foreach (var d in afterExcludes)
             {
-                var isExplicitlyRequested = explicitlyTargetedNoisyRule &&
-                    d.Id.Equals(filterPattern!.Trim(), StringComparison.OrdinalIgnoreCase);
-                if (!isExplicitlyRequested && ArchitecturalNoisyRules.Contains(d.Id))
+                var isExplicitlyRequested = !string.IsNullOrWhiteSpace(trimmedFilter) &&
+                    d.Id.Equals(trimmedFilter, StringComparison.OrdinalIgnoreCase);
+                if (!isExplicitlyRequested && IsNoisyArchitecturalDiagnostic(d))
                 {
                     filteredOutByProfile++;
                     continue;

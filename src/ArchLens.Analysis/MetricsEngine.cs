@@ -1,3 +1,4 @@
+using System.Text.Json;
 using ArchLens.Model;
 
 namespace ArchLens.Analysis;
@@ -7,6 +8,11 @@ namespace ArchLens.Analysis;
 /// </summary>
 public sealed class MetricsEngine
 {
+    private static readonly JsonSerializerOptions MetadataJsonOptions = new()
+    {
+        PropertyNameCaseInsensitive = true
+    };
+
     private readonly IReadOnlyList<ICustomMetricCalculator> _customCalculators;
 
     public MetricsEngine(IEnumerable<ICustomMetricCalculator>? customCalculators = null)
@@ -73,8 +79,10 @@ public sealed class MetricsEngine
                 peakCognitiveMethodName = peakCog?.Name;
             }
 
-            peakComplexityMethodName ??= GetNonEmptyMetadata(node, "peakComplexityMethodName");
-            peakCognitiveMethodName ??= GetNonEmptyMetadata(node, "peakCognitiveMethodName");
+            peakComplexityMethodName ??= GetNonEmptyMetadata(node, "peakComplexityMethod")
+                ?? GetNonEmptyMetadata(node, "peakComplexityMethodName");
+            peakCognitiveMethodName ??= GetNonEmptyMetadata(node, "peakCognitiveMethod")
+                ?? GetNonEmptyMetadata(node, "peakCognitiveMethodName");
 
             result[node.Id] = new NodeMetrics(
                 NodeId: node.Id,
@@ -111,7 +119,7 @@ public sealed class MetricsEngine
             return [];
         }
 
-        return graph.GetNodes(NodeKind.Method)
+        var fromMethodNodes = graph.GetNodes(NodeKind.Method)
             .Where(m => string.Equals(m.ContainingTypeId, typeNodeId, StringComparison.Ordinal) &&
                         !EntryPointDetectors.HasMetadataFlag(m, "isCompilerSynthesizedCtor"))
             .OrderByDescending(m => m.CognitiveComplexity)
@@ -128,11 +136,40 @@ public sealed class MetricsEngine
                 LineCount: m.LineCount,
                 Location: m.Location))
             .ToList();
+
+        if (fromMethodNodes.Count > 0)
+        {
+            return fromMethodNodes;
+        }
+
+        var typeNode = graph.FindNode(typeNodeId);
+        if (typeNode?.Metadata is not null &&
+            typeNode.Metadata.TryGetValue("topMethods", out var rawTopMethods) &&
+            !string.IsNullOrWhiteSpace(rawTopMethods))
+        {
+            try
+            {
+                var deserialized = JsonSerializer.Deserialize<List<MethodSummaryInfo>>(rawTopMethods, MetadataJsonOptions);
+                if (deserialized is { Count: > 0 })
+                {
+                    return deserialized
+                        .Where(m => m is not null && !string.IsNullOrWhiteSpace(m.Name))
+                        .Take(maxMethods)
+                        .ToList();
+                }
+            }
+            catch (JsonException)
+            {
+                // Ignore malformed metadata and return empty summary list.
+            }
+        }
+
+        return [];
     }
 
     /// <summary>
     /// Computes connected components of instance methods within a type that explain LCOM4 &gt;= 2,
-    /// connecting methods via intra-type calls, shared field/member access metadata, or shared FieldOrProperty edges.
+    /// preferring exact extractor-emitted JSON clusters and falling back to graph method clustering.
     /// </summary>
     public static IReadOnlyList<IReadOnlyList<string>> ComputeLcom4Clusters(
         CodeGraph graph,
@@ -148,26 +185,60 @@ public sealed class MetricsEngine
             typeNode.Metadata.TryGetValue("lcom4Clusters", out var rawClusters) &&
             !string.IsNullOrWhiteSpace(rawClusters))
         {
-            var clusterSeparator = rawClusters.Contains("||", StringComparison.Ordinal) ? "||" : "|";
-            var parsed = rawClusters
-                .Split(clusterSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-                .Select(group =>
-                {
-                    var memberDelimiter = group.Contains(';', StringComparison.Ordinal) ? ';' : ',';
-                    return (IReadOnlyList<string>)group
-                        .Split(memberDelimiter, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-                        .Distinct(StringComparer.Ordinal)
-                        .OrderBy(n => n, StringComparer.Ordinal)
-                        .ToList();
-                })
-                .Where(c => c.Count > 0)
-                .OrderByDescending(c => c.Count)
-                .ThenBy(c => c[0], StringComparer.Ordinal)
-                .ToList();
-
-            if (parsed.Count > 0)
+            var trimmed = rawClusters.TrimStart();
+            if (trimmed.StartsWith('['))
             {
-                return parsed;
+                try
+                {
+                    var deserialized = JsonSerializer.Deserialize<List<List<string>>>(trimmed, MetadataJsonOptions);
+                    if (deserialized is { Count: > 0 })
+                    {
+                        var normalized = deserialized
+                            .Where(c => c is { Count: > 0 })
+                            .Select(c => (IReadOnlyList<string>)c
+                                .Where(n => !string.IsNullOrWhiteSpace(n))
+                                .Distinct(StringComparer.Ordinal)
+                                .OrderBy(n => n, StringComparer.Ordinal)
+                                .ToList())
+                            .Where(c => c.Count > 0)
+                            .OrderByDescending(c => c.Count)
+                            .ThenBy(c => c[0], StringComparer.Ordinal)
+                            .ToList();
+
+                        if (normalized.Count > 0)
+                        {
+                            return normalized;
+                        }
+                    }
+                }
+                catch (JsonException)
+                {
+                    // Fall through to graph clustering fallback on malformed JSON metadata.
+                }
+            }
+            else
+            {
+                var clusterSeparator = rawClusters.Contains("||", StringComparison.Ordinal) ? "||" : "|";
+                var parsed = rawClusters
+                    .Split(clusterSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                    .Select(group =>
+                    {
+                        var memberDelimiter = group.Contains(';', StringComparison.Ordinal) ? ';' : ',';
+                        return (IReadOnlyList<string>)group
+                            .Split(memberDelimiter, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                            .Distinct(StringComparer.Ordinal)
+                            .OrderBy(n => n, StringComparer.Ordinal)
+                            .ToList();
+                    })
+                    .Where(c => c.Count > 0)
+                    .OrderByDescending(c => c.Count)
+                    .ThenBy(c => c[0], StringComparer.Ordinal)
+                    .ToList();
+
+                if (parsed.Count > 0)
+                {
+                    return parsed;
+                }
             }
         }
 
