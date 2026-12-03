@@ -14,7 +14,7 @@ namespace ArchLens.Extraction.Roslyn;
 /// </summary>
 public sealed class SqliteGraphCache : IPersistentGraphCache, IDisposable
 {
-    private const int BaseSchemaVersion = 36;
+    private const int BaseSchemaVersion = 37;
     private static readonly int CurrentSchemaVersion = ComputeEffectiveSchemaVersion();
 
     private static int ComputeEffectiveSchemaVersion()
@@ -221,23 +221,7 @@ public sealed class SqliteGraphCache : IPersistentGraphCache, IDisposable
             if (!IsAvailable) return;
             try
             {
-                var dto = new CachedSnapshotDto(
-                    SnapshotId: snapshot.SnapshotId,
-                    TargetPath: snapshot.TargetPath,
-                    CapturedAt: snapshot.CapturedAt,
-                    RootPath: snapshot.Graph.RootPath,
-                    Nodes: snapshot.Graph.Nodes.ToList(),
-                    Edges: snapshot.Graph.Edges.ToList(),
-                    Projects: snapshot.Graph.Projects.ToList(),
-                    Diagnostics: snapshot.Graph.Diagnostics.ToList(),
-                    DiRegistrations: snapshot.Graph.DiRegistrations.ToList(),
-                    AnalyzerDiagnostics: snapshot.Graph.AnalyzerDiagnostics.ToList(),
-                    LoadStatus: snapshot.Graph.LoadStatus,
-                    ExcludedTestProjectCount: snapshot.Graph.ExcludedTestProjectCount,
-                    MethodsIncluded: snapshot.Graph.MethodsIncluded,
-                    AnalyzersLoadedCount: snapshot.Graph.AnalyzersLoadedCount,
-                    AvailableAnalyzerCategories: snapshot.Graph.AvailableAnalyzerCategories?.ToList(),
-                    RuleConfigurationFingerprint: snapshot.RuleConfigurationFingerprint);
+                var dto = CreateSnapshotDto(snapshot);
 
                 var compressed = CompressUtf8(JsonSerializer.Serialize(dto, JsonOptions));
                 var rootsJson = JsonSerializer.Serialize(watchedRoots);
