@@ -270,16 +270,49 @@ internal static class SymbolDependencyExtractor
         return impl.DeclaringSyntaxReferences.Length > 0;
     }
 
+    internal sealed record TypeSyntaxStatsResult(
+        int LineCount,
+        int TotalCyclomatic,
+        int MaxMethodCyclomatic,
+        int TotalCognitive,
+        int MaxMethodCognitive,
+        string? PeakComplexityMethod,
+        string? PeakCognitiveMethod,
+        IReadOnlyList<MethodSummaryInfo> TopMethods);
+
     public static (int LineCount, int TotalCyclomatic, int MaxMethodCyclomatic, int TotalCognitive, int MaxMethodCognitive) ComputeTypeSyntaxStats(
         INamedTypeSymbol type,
         bool includeGenerated = false,
         Func<SyntaxTree, SemanticModel>? getSemanticModel = null)
+    {
+        var detailed = ComputeTypeSyntaxStatsDetailed(type, includeGenerated, getSemanticModel);
+        return (detailed.LineCount, detailed.TotalCyclomatic, detailed.MaxMethodCyclomatic, detailed.TotalCognitive, detailed.MaxMethodCognitive);
+    }
+
+    public static TypeSyntaxStatsResult ComputeTypeSyntaxStatsDetailed(
+        INamedTypeSymbol type,
+        bool includeGenerated = false,
+        Func<SyntaxTree, SemanticModel>? getSemanticModel = null,
+        string? rootDir = null,
+        string? typeId = null,
+        Func<IMethodSymbol, string>? formatMethodId = null)
     {
         var totalLines = 0;
         var totalCyclomatic = 0;
         var maxCyclomatic = 0;
         var totalCognitive = 0;
         var maxCognitive = 0;
+        var effectiveTypeId = typeId ?? GetTypeId(type);
+        var scoredMethods = new List<MethodSummaryInfo>();
+        var peakCandidates = new List<MethodSummaryInfo>();
+
+        string ResolveMethodId(IMethodSymbol? sym, string fallbackName) =>
+            sym is not null
+                ? (formatMethodId is not null ? formatMethodId(sym) : GetMethodId(sym))
+                : $"{effectiveTypeId}.{fallbackName}()";
+
+        SourceLocation? ResolveLoc(Location loc) =>
+            string.IsNullOrWhiteSpace(rootDir) ? null : ToSourceLocation(loc, rootDir);
 
         foreach (var syntaxRef in type.DeclaringSyntaxReferences)
         {
@@ -339,16 +372,44 @@ internal static class SymbolDependencyExtractor
                         totalCognitive += topLevelCog;
                         if (topLevelCc > maxCyclomatic) maxCyclomatic = topLevelCc;
                         if (topLevelCog > maxCognitive) maxCognitive = topLevelCog;
+
+                        var mainLines = 1;
+                        SourceLocation? mainLoc = null;
+                        if (mainStatements.Count > 0)
+                        {
+                            var firstSpan = mainStatements[0].GetLocation().GetLineSpan();
+                            var lastSpan = mainStatements[^1].GetLocation().GetLineSpan();
+                            mainLines = Math.Max(1, lastSpan.EndLinePosition.Line - firstSpan.StartLinePosition.Line + 1);
+                            mainLoc = ResolveLoc(mainStatements[0].GetLocation());
+                        }
+                        var mainSym = type.GetMembers().OfType<IMethodSymbol>().FirstOrDefault(m => m.Name == "<Main>$");
+                        var mainInfo = new MethodSummaryInfo(
+                            ResolveMethodId(mainSym, "<Main>$"), "<Main>$", topLevelCc, topLevelCog, mainLines, mainLoc);
+                        scoredMethods.Add(mainInfo);
+                        peakCandidates.Add(mainInfo);
                     }
 
                     foreach (var lf in localFuncs)
                     {
+                        var lfSym = topLevelSemModel?.GetDeclaredSymbol(lf) as IMethodSymbol;
                         var lfCc = CyclomaticComplexityWalker.Calculate(lf);
-                        var lfCog = CognitiveComplexityWalker.Calculate(lf, semanticModel: topLevelSemModel);
+                        var lfCog = CognitiveComplexityWalker.Calculate(lf, lf.Identifier.ValueText, lf.ParameterList.Parameters.Count, topLevelSemModel, lfSym);
                         totalCyclomatic += lfCc;
                         totalCognitive += lfCog;
                         if (lfCc > maxCyclomatic) maxCyclomatic = lfCc;
                         if (lfCog > maxCognitive) maxCognitive = lfCog;
+
+                        var lfSpan = lf.GetLocation().GetLineSpan();
+                        var lfLines = Math.Max(1, lfSpan.EndLinePosition.Line - lfSpan.StartLinePosition.Line + 1);
+                        var lfInfo = new MethodSummaryInfo(
+                            ResolveMethodId(lfSym, lf.Identifier.ValueText),
+                            lf.Identifier.ValueText,
+                            lfCc,
+                            lfCog,
+                            lfLines,
+                            ResolveLoc(lf.GetLocation()));
+                        scoredMethods.Add(lfInfo);
+                        peakCandidates.Add(lfInfo);
                     }
                 }
                 continue;
@@ -382,6 +443,20 @@ internal static class SymbolDependencyExtractor
                 totalCognitive += initCog;
                 if (initCc > maxCyclomatic) maxCyclomatic = initCc;
                 if (initCog > maxCognitive) maxCognitive = initCog;
+
+                var pSpan = primaryTypeDecl.ParameterList.GetLocation().GetLineSpan();
+                var pLines = Math.Max(1, pSpan.EndLinePosition.Line - pSpan.StartLinePosition.Line + 1);
+                var primaryCtorSym = type.InstanceConstructors.FirstOrDefault(c =>
+                    c.DeclaringSyntaxReferences.Any(r => r.GetSyntax() is TypeDeclarationSyntax));
+                var ctorInfo = new MethodSummaryInfo(
+                    ResolveMethodId(primaryCtorSym, ".ctor"),
+                    ".ctor",
+                    initCc,
+                    initCog,
+                    pLines,
+                    ResolveLoc(primaryTypeDecl.ParameterList.GetLocation()));
+                scoredMethods.Add(ctorInfo);
+                peakCandidates.Add(ctorInfo);
             }
 
             foreach (var execNode in executables)
@@ -401,20 +476,92 @@ internal static class SymbolDependencyExtractor
                     IndexerDeclarationSyntax idx => idx.ExpressionBody!,
                     _ => execNode
                 };
+
+                var declSym = semModel?.GetDeclaredSymbol(execNode) as IMethodSymbol;
                 var cc = CyclomaticComplexityWalker.Calculate(target);
-                var cog = CognitiveComplexityWalker.Calculate(target, semanticModel: semModel);
+                var cog = execNode is MethodDeclarationSyntax mDecl
+                    ? CognitiveComplexityWalker.Calculate(target, mDecl.Identifier.ValueText, mDecl.ParameterList.Parameters.Count, semModel, declSym)
+                    : CognitiveComplexityWalker.Calculate(target, semanticModel: semModel);
                 totalCyclomatic += cc;
                 totalCognitive += cog;
                 if (!isSyntheticRenderTree)
                 {
                     if (cc > maxCyclomatic) maxCyclomatic = cc;
                     if (cog > maxCognitive) maxCognitive = cog;
+
+                    var shortName = ExtractExecutableShortName(execNode, declSym);
+                    var execSpan = execNode.GetLocation().GetLineSpan();
+                    var execLines = Math.Max(1, execSpan.EndLinePosition.Line - execSpan.StartLinePosition.Line + 1);
+                    var info = new MethodSummaryInfo(
+                        ResolveMethodId(declSym, shortName),
+                        shortName,
+                        cc,
+                        cog,
+                        execLines,
+                        ResolveLoc(execNode.GetLocation()));
+                    peakCandidates.Add(info);
+                    if (execNode is BaseMethodDeclarationSyntax || cc > 1 || cog > 0)
+                    {
+                        scoredMethods.Add(info);
+                    }
                 }
             }
         }
 
-        return (totalLines, totalCyclomatic, maxCyclomatic, totalCognitive, maxCognitive);
+        var peakCcMethod = peakCandidates
+            .Where(m => m.CyclomaticComplexity > 0)
+            .OrderByDescending(m => m.CyclomaticComplexity)
+            .ThenByDescending(m => m.CognitiveComplexity)
+            .ThenByDescending(m => m.LineCount)
+            .ThenBy(m => m.Name, StringComparer.Ordinal)
+            .FirstOrDefault()?.Name;
+
+        var peakCogMethod = peakCandidates
+            .Where(m => m.CognitiveComplexity > 0)
+            .OrderByDescending(m => m.CognitiveComplexity)
+            .ThenByDescending(m => m.CyclomaticComplexity)
+            .ThenByDescending(m => m.LineCount)
+            .ThenBy(m => m.Name, StringComparer.Ordinal)
+            .FirstOrDefault()?.Name;
+
+        var topMethods = scoredMethods
+            .OrderByDescending(m => m.CognitiveComplexity)
+            .ThenByDescending(m => m.CyclomaticComplexity)
+            .ThenByDescending(m => m.LineCount)
+            .ThenBy(m => m.Name, StringComparer.Ordinal)
+            .ThenBy(m => m.NodeId, StringComparer.Ordinal)
+            .Take(10)
+            .ToList();
+
+        return new TypeSyntaxStatsResult(
+            totalLines,
+            totalCyclomatic,
+            maxCyclomatic,
+            totalCognitive,
+            maxCognitive,
+            peakCcMethod,
+            peakCogMethod,
+            topMethods);
     }
+
+    private static string ExtractExecutableShortName(SyntaxNode execNode, IMethodSymbol? sym) => execNode switch
+    {
+        MethodDeclarationSyntax m => m.Identifier.ValueText,
+        ConstructorDeclarationSyntax c => c.Modifiers.Any(SyntaxKind.StaticKeyword) ? ".cctor" : ".ctor",
+        DestructorDeclarationSyntax => "Finalize",
+        OperatorDeclarationSyntax op => sym?.Name ?? $"operator {op.OperatorToken.Text}",
+        ConversionOperatorDeclarationSyntax conv => sym?.Name ?? (conv.ImplicitOrExplicitKeyword.IsKind(SyntaxKind.ImplicitKeyword) ? "op_Implicit" : "op_Explicit"),
+        PropertyDeclarationSyntax prop => prop.Identifier.ValueText,
+        IndexerDeclarationSyntax => "this[]",
+        AccessorDeclarationSyntax acc => sym?.Name ?? acc.Parent?.Parent switch
+        {
+            PropertyDeclarationSyntax p => $"{acc.Keyword.ValueText}_{p.Identifier.ValueText}",
+            IndexerDeclarationSyntax => $"{acc.Keyword.ValueText}_Item",
+            EventDeclarationSyntax e => $"{acc.Keyword.ValueText}_{e.Identifier.ValueText}",
+            _ => acc.Keyword.ValueText
+        },
+        _ => sym?.Name ?? "method"
+    };
 
     public static (int LineCount, int Cyclomatic, int Cognitive) ComputeMethodSyntaxStats(
         IMethodSymbol method,
@@ -799,6 +946,13 @@ internal static class SymbolDependencyExtractor
                             var invInfo = semanticModel.GetSymbolInfo(inv);
                             target = invInfo.Symbol as IMethodSymbol
                                 ?? invInfo.CandidateSymbols.OfType<IMethodSymbol>().FirstOrDefault();
+                            if (target is not null)
+                            {
+                                foreach (var reflected in ResolveReflectedMethods(inv, target, semanticModel))
+                                {
+                                    TryRecordMethod(reflected);
+                                }
+                            }
                         }
                         else if (node is ObjectCreationExpressionSyntax create)
                         {
@@ -1115,37 +1269,35 @@ internal static class SymbolDependencyExtractor
         Dictionary<(string From, string To, DependencyKind Kind), (int Weight, SourceLocation? Location)> aggregator,
         IReadOnlyDictionary<string, string>? projectNameByAssemblyName = null)
     {
-        if (invoked.Name is not ("GetMethod" or "GetRuntimeMethod" or "GetMember") ||
-            invoked.ContainingType?.ToDisplayString() is not ("System.Type" or "System.Reflection.RuntimeReflectionExtensions") ||
+        foreach (var member in ResolveReflectedMethods(invocation, invoked, semanticModel))
+        {
+            RecordMethodTarget(sourceMethodId, member, DependencyKind.MethodCall, invLoc, knownMethodIds, aggregator, projectNameByAssemblyName);
+        }
+    }
+
+    private static IEnumerable<IMethodSymbol> ResolveReflectedMethods(
+        InvocationExpressionSyntax invocation,
+        IMethodSymbol invoked,
+        SemanticModel semanticModel)
+    {
+        if (invoked.Name is not ("GetMethod" or "GetRuntimeMethod" or "GetMember" or "GetDeclaredMethod" or "GetDeclaredMethods") ||
+            invoked.ContainingType?.ToDisplayString() is not ("System.Type" or "System.Reflection.TypeInfo" or "System.Reflection.RuntimeReflectionExtensions") ||
             invocation.ArgumentList.Arguments.Count == 0 ||
             invocation.Expression is not MemberAccessExpressionSyntax ma)
         {
-            return;
+            yield break;
         }
 
-        INamedTypeSymbol? reflectedType = null;
-        if (ma.Expression is TypeOfExpressionSyntax typeofExpr)
-        {
-            reflectedType = semanticModel.GetTypeInfo(typeofExpr.Type).Type as INamedTypeSymbol;
-        }
-        else if (ma.Expression is IdentifierNameSyntax idExpr &&
-                 semanticModel.GetSymbolInfo(idExpr).Symbol is ILocalSymbol local &&
-                 local.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax() is VariableDeclaratorSyntax decl &&
-                 decl.Initializer?.Value is TypeOfExpressionSyntax localTypeOf)
-        {
-            reflectedType = semanticModel.GetTypeInfo(localTypeOf.Type).Type as INamedTypeSymbol;
-        }
-
+        var reflectedType = ResolveReflectedTypeExpression(ma.Expression, semanticModel);
         if (reflectedType is null)
         {
-            return;
+            yield break;
         }
 
-        var nameArgExpr = invocation.ArgumentList.Arguments[0].Expression;
-        var constName = semanticModel.GetConstantValue(nameArgExpr);
-        if (!constName.HasValue || constName.Value is not string methodName || string.IsNullOrWhiteSpace(methodName))
+        var methodName = ResolveConstantMethodName(invocation.ArgumentList.Arguments[0].Expression, semanticModel);
+        if (string.IsNullOrWhiteSpace(methodName))
         {
-            return;
+            yield break;
         }
 
         for (var cur = reflectedType.OriginalDefinition; cur is not null; cur = cur.BaseType?.OriginalDefinition)
@@ -1153,14 +1305,95 @@ internal static class SymbolDependencyExtractor
             var matched = false;
             foreach (var member in cur.GetMembers(methodName).OfType<IMethodSymbol>())
             {
-                RecordMethodTarget(sourceMethodId, member, DependencyKind.MethodCall, invLoc, knownMethodIds, aggregator, projectNameByAssemblyName);
+                yield return member;
                 matched = true;
+            }
+            if (!matched)
+            {
+                var explicitSuffix = "." + methodName;
+                foreach (var member in cur.GetMembers().OfType<IMethodSymbol>())
+                {
+                    if (member.MethodKind == MethodKind.ExplicitInterfaceImplementation &&
+                        member.Name.EndsWith(explicitSuffix, StringComparison.Ordinal))
+                    {
+                        yield return member;
+                        matched = true;
+                    }
+                }
             }
             if (matched)
             {
                 break;
             }
         }
+    }
+
+    private static INamedTypeSymbol? ResolveReflectedTypeExpression(ExpressionSyntax expr, SemanticModel semanticModel)
+    {
+        while (expr is ParenthesizedExpressionSyntax paren)
+        {
+            expr = paren.Expression;
+        }
+
+        if (expr is TypeOfExpressionSyntax typeofExpr)
+        {
+            return semanticModel.GetTypeInfo(typeofExpr.Type).Type as INamedTypeSymbol;
+        }
+
+        if (expr is InvocationExpressionSyntax { Expression: MemberAccessExpressionSyntax { Name.Identifier.ValueText: "GetTypeInfo" } getTypeInfoMa })
+        {
+            return ResolveReflectedTypeExpression(getTypeInfoMa.Expression, semanticModel);
+        }
+
+        if (expr is IdentifierNameSyntax idExpr)
+        {
+            var sym = semanticModel.GetSymbolInfo(idExpr).Symbol;
+            if (sym is ILocalSymbol local &&
+                local.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax() is VariableDeclaratorSyntax localDecl &&
+                localDecl.Initializer?.Value is { } localInit)
+            {
+                return ResolveReflectedTypeExpression(localInit, semanticModel);
+            }
+            if (sym is IFieldSymbol field &&
+                field.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax() is VariableDeclaratorSyntax fieldDecl &&
+                fieldDecl.Initializer?.Value is { } fieldInit)
+            {
+                var fieldModel = fieldDecl.SyntaxTree == semanticModel.SyntaxTree
+                    ? semanticModel
+                    : semanticModel.Compilation.GetSemanticModel(fieldDecl.SyntaxTree);
+                return ResolveReflectedTypeExpression(fieldInit, fieldModel);
+            }
+        }
+
+        return null;
+    }
+
+    private static string? ResolveConstantMethodName(ExpressionSyntax nameArgExpr, SemanticModel semanticModel)
+    {
+        var constName = semanticModel.GetConstantValue(nameArgExpr);
+        if (constName.HasValue && constName.Value is string s && !string.IsNullOrWhiteSpace(s))
+        {
+            return s;
+        }
+
+        if (nameArgExpr is LiteralExpressionSyntax lit && lit.IsKind(SyntaxKind.StringLiteralExpression))
+        {
+            return lit.Token.ValueText;
+        }
+
+        if (IsNameofInvocation(nameArgExpr) &&
+            nameArgExpr is InvocationExpressionSyntax { ArgumentList.Arguments.Count: 1 } nameofInv)
+        {
+            var arg = nameofInv.ArgumentList.Arguments[0].Expression;
+            return arg switch
+            {
+                IdentifierNameSyntax id => id.Identifier.ValueText,
+                MemberAccessExpressionSyntax ma => ma.Name.Identifier.ValueText,
+                _ => null
+            };
+        }
+
+        return null;
     }
 
     private static SourceLocation? GetBaseListLocation(
@@ -1667,7 +1900,17 @@ internal static class SymbolDependencyExtractor
         var key = (fromId, toId, kind);
         if (aggregator.TryGetValue(key, out var existing))
         {
-            aggregator[key] = (existing.Weight + 1, existing.Location ?? location);
+            var bestLocation = existing.Location;
+            if (bestLocation is null ||
+                (location is not null &&
+                 (GeneratedCodeClassifier.IsRazorGeneratedFilePath(bestLocation.FilePath) ||
+                  GeneratedCodeClassifier.IsGeneratedFilePath(bestLocation.FilePath)) &&
+                 !GeneratedCodeClassifier.IsRazorGeneratedFilePath(location.FilePath) &&
+                 !GeneratedCodeClassifier.IsGeneratedFilePath(location.FilePath)))
+            {
+                bestLocation = location;
+            }
+            aggregator[key] = (existing.Weight + 1, bestLocation);
         }
         else
         {

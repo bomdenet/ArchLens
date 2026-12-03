@@ -933,6 +933,16 @@ internal static class CsprojMetadataReader
         return null;
     }
 
+    public static bool IsBenchmarkProjectName(string normalizedProjectName) =>
+        normalizedProjectName.Contains(".Benchmark", StringComparison.OrdinalIgnoreCase) ||
+        normalizedProjectName.Equals("Benchmark", StringComparison.OrdinalIgnoreCase) ||
+        normalizedProjectName.Equals("Benchmarks", StringComparison.OrdinalIgnoreCase);
+
+    public static bool HasBenchmarkPackageReference(CsprojMetadata? meta) =>
+        meta?.PackageReferences.Any(pkg =>
+            pkg.Equals("BenchmarkDotNet", StringComparison.OrdinalIgnoreCase) ||
+            pkg.StartsWith("BenchmarkDotNet.", StringComparison.OrdinalIgnoreCase)) == true;
+
     public static bool IsTestProjectName(string normalizedProjectName) =>
         normalizedProjectName.EndsWith(".Tests", StringComparison.OrdinalIgnoreCase) ||
         normalizedProjectName.EndsWith(".Test", StringComparison.OrdinalIgnoreCase) ||
@@ -954,7 +964,8 @@ internal static class CsprojMetadataReader
 
     /// <summary>
     /// Identifies test-support projects (e.g. Foo.Tests.Support, or helper libraries under a tests/ directory
-    /// referenced exclusively by test projects). Production libraries under src/ are never misclassified.
+    /// referenced exclusively by test projects). Production libraries under src/ are never misclassified,
+    /// except explicit *.Tests.* / *.Test.* projects (benchmarks are handled by IsAuxiliaryProject).
     /// </summary>
     public static HashSet<string> DetectTestSupportProjects(
         IReadOnlyList<(string NormalizedName, string? FilePath, IReadOnlyList<string> ProjectReferences)> allProjects,
@@ -964,9 +975,15 @@ internal static class CsprojMetadataReader
 
         foreach (var proj in allProjects)
         {
-            if (!directTestProjects.Contains(proj.NormalizedName) &&
-                !IsInSrcDirectory(proj.FilePath) &&
-                IsTestSupportProjectName(proj.NormalizedName))
+            if (directTestProjects.Contains(proj.NormalizedName) || IsBenchmarkProjectName(proj.NormalizedName))
+            {
+                continue;
+            }
+
+            var hasExplicitTestsSegment =
+                proj.NormalizedName.Contains(".Tests.", StringComparison.OrdinalIgnoreCase) ||
+                proj.NormalizedName.Contains(".Test.", StringComparison.OrdinalIgnoreCase);
+            if (hasExplicitTestsSegment || (!IsInSrcDirectory(proj.FilePath) && IsTestSupportProjectName(proj.NormalizedName)))
             {
                 testSupport.Add(proj.NormalizedName);
             }
@@ -1049,8 +1066,25 @@ internal static class CsprojMetadataReader
                normalizedProjectName.EndsWith(".Primitives", StringComparison.OrdinalIgnoreCase);
     }
 
-    public static bool IsAuxiliaryProject(string normalizedProjectName, string? projectFilePath, string? rootDir)
+    public static bool IsAuxiliaryProject(
+        string normalizedProjectName,
+        string? projectFilePath,
+        string? rootDir,
+        Dictionary<string, CsprojMetadata>? metadataByPath = null)
     {
+        if (IsBenchmarkProjectName(normalizedProjectName))
+        {
+            return true;
+        }
+
+        if (projectFilePath is not null &&
+            metadataByPath is not null &&
+            metadataByPath.TryGetValue(projectFilePath, out var meta) &&
+            HasBenchmarkPackageReference(meta))
+        {
+            return true;
+        }
+
         if (string.IsNullOrWhiteSpace(projectFilePath))
         {
             return false;
@@ -1069,24 +1103,29 @@ internal static class CsprojMetadataReader
         }
 
         // Projects outside rootDir (e.g. ../DreamSolution/src/Dream) are external references, never auxiliary.
-        if (relPath.StartsWith("../", StringComparison.Ordinal) || IsInSrcDirectory(relPath))
+        if (relPath.StartsWith("../", StringComparison.Ordinal))
         {
             return false;
         }
 
+        var inSrc = IsInSrcDirectory(relPath);
         var segments = relPath.Split('/', StringSplitOptions.RemoveEmptyEntries);
         // Check directory segments (exclude the .csproj filename itself)
         for (var i = 0; i < segments.Length - 1; i++)
         {
             var seg = segments[i];
-            if (seg.Equals("sandbox", StringComparison.OrdinalIgnoreCase) ||
-                seg.Equals("sandboxes", StringComparison.OrdinalIgnoreCase) ||
-                seg.Equals("samples", StringComparison.OrdinalIgnoreCase) ||
-                seg.Equals("sample", StringComparison.OrdinalIgnoreCase) ||
-                seg.Equals("benchmarks", StringComparison.OrdinalIgnoreCase) ||
-                seg.Equals("benchmark", StringComparison.OrdinalIgnoreCase) ||
-                seg.Equals("tests", StringComparison.OrdinalIgnoreCase) ||
-                seg.Equals("test", StringComparison.OrdinalIgnoreCase))
+            if (seg.Equals("benchmarks", StringComparison.OrdinalIgnoreCase) ||
+                seg.Equals("benchmark", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+            if (!inSrc &&
+                (seg.Equals("sandbox", StringComparison.OrdinalIgnoreCase) ||
+                 seg.Equals("sandboxes", StringComparison.OrdinalIgnoreCase) ||
+                 seg.Equals("samples", StringComparison.OrdinalIgnoreCase) ||
+                 seg.Equals("sample", StringComparison.OrdinalIgnoreCase) ||
+                 seg.Equals("tests", StringComparison.OrdinalIgnoreCase) ||
+                 seg.Equals("test", StringComparison.OrdinalIgnoreCase)))
             {
                 return true;
             }

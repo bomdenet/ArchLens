@@ -14,7 +14,7 @@ namespace ArchLens.Extraction.Roslyn;
 /// </summary>
 public sealed class SqliteGraphCache : IPersistentGraphCache, IDisposable
 {
-    private const int BaseSchemaVersion = 34;
+    private const int BaseSchemaVersion = 35;
     private static readonly int CurrentSchemaVersion = ComputeEffectiveSchemaVersion();
 
     private static int ComputeEffectiveSchemaVersion()
@@ -418,8 +418,15 @@ public sealed class SqliteGraphCache : IPersistentGraphCache, IDisposable
         }
     }
 
-    private static CachedSnapshotDto CreateSnapshotDto(ArchitectureSnapshot snapshot) =>
-        new(
+    private static CachedSnapshotDto CreateSnapshotDto(ArchitectureSnapshot snapshot)
+    {
+        List<RawAnalyzerDiagnostic>? rawDiagnostics = null;
+        if (RoslynAnalyzerRunner.TryGetRawBundle(snapshot.Graph, out var bundle) && bundle is not null)
+        {
+            rawDiagnostics = bundle.RawDiagnostics.ToList();
+        }
+
+        return new CachedSnapshotDto(
             SnapshotId: snapshot.SnapshotId,
             TargetPath: snapshot.TargetPath,
             CapturedAt: snapshot.CapturedAt,
@@ -435,7 +442,9 @@ public sealed class SqliteGraphCache : IPersistentGraphCache, IDisposable
             MethodsIncluded: snapshot.Graph.MethodsIncluded,
             AnalyzersLoadedCount: snapshot.Graph.AnalyzersLoadedCount,
             AvailableAnalyzerCategories: snapshot.Graph.AvailableAnalyzerCategories?.ToList(),
-            RuleConfigurationFingerprint: snapshot.RuleConfigurationFingerprint);
+            RuleConfigurationFingerprint: snapshot.RuleConfigurationFingerprint,
+            RawAnalyzerDiagnostics: rawDiagnostics);
+    }
 
     private bool TryInitializeSchema()
     {
@@ -553,6 +562,14 @@ public sealed class SqliteGraphCache : IPersistentGraphCache, IDisposable
             analyzersLoadedCount: dto.AnalyzersLoadedCount,
             availableAnalyzerCategories: dto.AvailableAnalyzerCategories);
 
+        if (dto.RawAnalyzerDiagnostics is not null)
+        {
+            RoslynAnalyzerRunner.AttachRawBundle(graph, new CachedRawAnalyzerBundle(
+                dto.RawAnalyzerDiagnostics,
+                dto.AnalyzersLoadedCount ?? 0,
+                dto.AvailableAnalyzerCategories ?? []));
+        }
+
         snapshot = new ArchitectureSnapshot(dto.SnapshotId, dto.TargetPath, dto.CapturedAt, graph)
         {
             RuleConfigurationFingerprint = dto.RuleConfigurationFingerprint
@@ -616,5 +633,6 @@ public sealed class SqliteGraphCache : IPersistentGraphCache, IDisposable
         bool MethodsIncluded = false,
         int? AnalyzersLoadedCount = null,
         List<string>? AvailableAnalyzerCategories = null,
-        string? RuleConfigurationFingerprint = null);
+        string? RuleConfigurationFingerprint = null,
+        List<RawAnalyzerDiagnostic>? RawAnalyzerDiagnostics = null);
 }

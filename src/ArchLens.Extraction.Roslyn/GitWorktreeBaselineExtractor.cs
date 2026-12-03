@@ -1,4 +1,7 @@
 using System.Diagnostics;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using ArchLens.Model;
 
@@ -166,6 +169,11 @@ public static partial class GitWorktreeBaselineExtractor
             // Use keepWorkspacesWarm: false so MSBuildWorkspace is disposed before removing the temp worktree on Windows.
             using var extractor = new RoslynCodeGraphExtractor(keepWorkspacesWarm: false);
             var snapshot = await extractor.ExtractAsync(worktreeTarget, opt, cancellationToken);
+            var ruleFingerprint = ComputeWorktreeRuleFingerprint(worktreeTarget, tempWorktreeDir, fullTarget, repoRoot);
+            if (ruleFingerprint is not null)
+            {
+                snapshot = snapshot with { RuleConfigurationFingerprint = ruleFingerprint };
+            }
             if (persistentCache is not null && snapshot.Graph.LoadStatus is not { Degraded: true })
             {
                 persistentCache.SetBaseline(cacheKey, snapshot, resolvedSha);
@@ -211,6 +219,231 @@ public static partial class GitWorktreeBaselineExtractor
                 }
             }
         }
+    }
+
+    internal static string? ComputeWorktreeRuleFingerprint(
+        string worktreeTarget,
+        string worktreeRoot,
+        string? workingTreeTarget = null,
+        string? workingTreeRoot = null)
+    {
+        try
+        {
+            var configPath = DiscoverWorktreeRuleFile(worktreeTarget, worktreeRoot);
+            if (configPath is null)
+            {
+                return ComputeConfigurationFingerprintHash(fileFingerprint: null, presets: [], rootNamespace: null);
+            }
+
+            var yamlContent = File.ReadAllText(configPath);
+            // Align CRLF/LF with the current working tree copy when content is logically identical
+            // (prevents false rule-diff warnings on Windows when core.autocrlf changes line endings in detached worktrees).
+            if (!string.IsNullOrWhiteSpace(workingTreeTarget) && !string.IsNullOrWhiteSpace(workingTreeRoot))
+            {
+                var workingConfigPath = DiscoverWorktreeRuleFile(workingTreeTarget, workingTreeRoot);
+                if (workingConfigPath is not null)
+                {
+                    var workingYaml = File.ReadAllText(workingConfigPath);
+                    if (string.Equals(
+                            yamlContent.Replace("\r\n", "\n", StringComparison.Ordinal),
+                            workingYaml.Replace("\r\n", "\n", StringComparison.Ordinal),
+                            StringComparison.Ordinal))
+                    {
+                        yamlContent = workingYaml;
+                    }
+                }
+            }
+
+            var fileFingerprint = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(yamlContent)));
+            ParseTopLevelRuleMetadata(yamlContent, out var rootNamespace, out var presets);
+            return ComputeConfigurationFingerprintHash(fileFingerprint, presets, rootNamespace);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static string? DiscoverWorktreeRuleFile(string worktreeTarget, string worktreeRoot)
+    {
+        var fullRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(worktreeRoot));
+        var startDir = Directory.Exists(worktreeTarget)
+            ? Path.GetFullPath(worktreeTarget)
+            : Path.GetDirectoryName(Path.GetFullPath(worktreeTarget));
+
+        var pathComparison = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+
+        string[] candidates = [".archlens.yaml", ".archlens.yml", "archlens.yaml", "archlens.yml"];
+        var dir = startDir;
+        while (!string.IsNullOrWhiteSpace(dir))
+        {
+            var normDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(dir));
+            if (!normDir.Equals(fullRoot, pathComparison) &&
+                !normDir.StartsWith(fullRoot + Path.DirectorySeparatorChar, pathComparison))
+            {
+                break;
+            }
+
+            foreach (var candidate in candidates)
+            {
+                var full = Path.Combine(normDir, candidate);
+                if (File.Exists(full))
+                {
+                    return full;
+                }
+            }
+
+            if (normDir.Equals(fullRoot, pathComparison))
+            {
+                break;
+            }
+
+            dir = Directory.GetParent(normDir)?.FullName;
+        }
+
+        return null;
+    }
+
+    private static void ParseTopLevelRuleMetadata(string yamlContent, out string? rootNamespace, out List<string> presets)
+    {
+        rootNamespace = null;
+        presets = [];
+        var inPresetsBlock = false;
+
+        foreach (var rawLine in yamlContent.Split('\n'))
+        {
+            var line = rawLine.TrimEnd('\r');
+            var trimmed = line.Trim();
+            if (trimmed.Length == 0 || trimmed[0] == '#')
+            {
+                continue;
+            }
+
+            var isIndented = char.IsWhiteSpace(line[0]);
+            if (inPresetsBlock)
+            {
+                if (isIndented && trimmed.StartsWith('-'))
+                {
+                    var item = UnquoteYamlScalar(StripInlineYamlComment(trimmed[1..]));
+                    if (!string.IsNullOrWhiteSpace(item))
+                    {
+                        presets.Add(item);
+                    }
+                    continue;
+                }
+                if (!isIndented)
+                {
+                    inPresetsBlock = false;
+                }
+            }
+
+            if (isIndented)
+            {
+                continue;
+            }
+
+            var colon = line.IndexOf(':');
+            if (colon <= 0)
+            {
+                continue;
+            }
+
+            var key = line[..colon].Trim();
+            var valuePart = StripInlineYamlComment(line[(colon + 1)..]).Trim();
+
+            if (key.Equals("root_namespace", StringComparison.OrdinalIgnoreCase))
+            {
+                var scalar = UnquoteYamlScalar(valuePart);
+                rootNamespace = string.IsNullOrWhiteSpace(scalar) ? null : scalar;
+            }
+            else if (key.Equals("preset", StringComparison.OrdinalIgnoreCase))
+            {
+                var scalar = UnquoteYamlScalar(valuePart);
+                if (!string.IsNullOrWhiteSpace(scalar))
+                {
+                    presets.Add(scalar);
+                }
+            }
+            else if (key.Equals("presets", StringComparison.OrdinalIgnoreCase))
+            {
+                if (valuePart.Length == 0)
+                {
+                    inPresetsBlock = true;
+                }
+                else if (valuePart.StartsWith('[') && valuePart.EndsWith(']'))
+                {
+                    foreach (var elem in valuePart[1..^1].Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                    {
+                        var scalar = UnquoteYamlScalar(elem);
+                        if (!string.IsNullOrWhiteSpace(scalar))
+                        {
+                            presets.Add(scalar);
+                        }
+                    }
+                }
+                else
+                {
+                    var scalar = UnquoteYamlScalar(valuePart);
+                    if (!string.IsNullOrWhiteSpace(scalar))
+                    {
+                        presets.Add(scalar);
+                    }
+                }
+            }
+        }
+    }
+
+    private static string StripInlineYamlComment(string value)
+    {
+        var inSingle = false;
+        var inDouble = false;
+        for (var i = 0; i < value.Length; i++)
+        {
+            var c = value[i];
+            if (c == '\'' && !inDouble) { inSingle = !inSingle; continue; }
+            if (c == '"' && !inSingle) { inDouble = !inDouble; continue; }
+            if (c == '#' && !inSingle && !inDouble && (i == 0 || char.IsWhiteSpace(value[i - 1])))
+            {
+                return value[..i].TrimEnd();
+            }
+        }
+        return value.Trim();
+    }
+
+    private static string UnquoteYamlScalar(string raw)
+    {
+        var s = raw.Trim();
+        if (s.Length >= 2 && ((s[0] == '"' && s[^1] == '"') || (s[0] == '\'' && s[^1] == '\'')))
+        {
+            s = s[1..^1];
+        }
+        return s.Trim();
+    }
+
+    private static string CanonicalizePresetId(string raw) => raw.Trim().ToLowerInvariant() switch
+    {
+        "clean-architecture" or "clean" or "onion" => "clean-architecture",
+        "vertical-slice" or "vsa" or "slices" => "vertical-slice",
+        "modular-monolith" or "modular" or "modules" => "modular-monolith",
+        "ddd" or "domain-driven-design" => "ddd",
+        "library" or "lib" or "sdk" or "nuget" => "library",
+        "minimal" or "min" or "basic" => "minimal",
+        var other => other
+    };
+
+    private static string ComputeConfigurationFingerprintHash(string? fileFingerprint, IEnumerable<string> presets, string? rootNamespace)
+    {
+        var presetIds = presets
+            .Where(p => !string.IsNullOrWhiteSpace(p))
+            .Select(CanonicalizePresetId)
+            .Distinct(StringComparer.Ordinal)
+            .OrderBy(p => p, StringComparer.Ordinal)
+            .ToArray();
+        var normalizedRoot = string.IsNullOrWhiteSpace(rootNamespace) ? null : rootNamespace.Trim().ToLowerInvariant();
+        var configuration = new { fileFingerprint, presetIds, rootNamespace = normalizedRoot };
+        return Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(configuration)));
     }
 
     private static string BuildGitRefBaselineKey(string repoRoot, string relTarget, string commitSha, ExtractionOptions opt)

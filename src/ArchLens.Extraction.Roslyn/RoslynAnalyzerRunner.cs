@@ -40,6 +40,61 @@ internal static class RoslynAnalyzerRunner
         "CA5350", "CA5351", "CA5359", "CA5394"
     };
 
+    private static readonly HashSet<string> PublicApiAnalyzerRuleIds = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "RS0016", "RS0017", "RS0022", "RS0024", "RS0025", "RS0026", "RS0027",
+        "RS0036", "RS0037", "RS0041", "RS0048", "RS0050", "RS0051"
+    };
+
+    internal static bool IsPublicApiAnalyzerRule(string id, string category) =>
+        PublicApiAnalyzerRuleIds.Contains(id) ||
+        (string.Equals(category, "ApiDesign", StringComparison.OrdinalIgnoreCase) &&
+         id.StartsWith("RS00", StringComparison.OrdinalIgnoreCase));
+
+    internal static AnalyzerOptions DeduplicateAdditionalFiles(AnalyzerOptions options)
+    {
+        var files = options.AdditionalFiles;
+        if (files.Length <= 1)
+        {
+            return options;
+        }
+
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var deduped = ImmutableArray.CreateBuilder<AdditionalText>(files.Length);
+        var removedAny = false;
+        foreach (var file in files)
+        {
+            if (string.IsNullOrWhiteSpace(file.Path))
+            {
+                deduped.Add(file);
+                continue;
+            }
+
+            string normalized;
+            try
+            {
+                normalized = Path.GetFullPath(file.Path);
+            }
+            catch
+            {
+                normalized = file.Path;
+            }
+
+            if (seen.Add(normalized))
+            {
+                deduped.Add(file);
+            }
+            else
+            {
+                removedAny = true;
+            }
+        }
+
+        return removedAny
+            ? new AnalyzerOptions(deduped.ToImmutable(), options.AnalyzerConfigOptionsProvider)
+            : options;
+    }
+
     private static readonly ConditionalWeakTable<CodeGraph, CachedRawAnalyzerBundle> RawBundles = new();
 
     public static void AttachRawBundle(CodeGraph graph, CachedRawAnalyzerBundle bundle) =>
@@ -116,20 +171,27 @@ internal static class RoslynAnalyzerRunner
         }
 
         var isArchitectural = string.Equals(analyzerProfile, "architectural", StringComparison.OrdinalIgnoreCase);
+        var isAllProfile = string.Equals(analyzerProfile, "all", StringComparison.OrdinalIgnoreCase);
+        var isProjectProfile = string.Equals(analyzerProfile, "project", StringComparison.OrdinalIgnoreCase);
         var categoryFilter = requestedCategories is { Count: > 0 }
             ? BuildCategoryFilter(requestedCategories)
-            : (isArchitectural ? null : BuildCategoryFilter(null));
+            : (isArchitectural || isAllProfile || isProjectProfile ? null : BuildCategoryFilter(null));
 
         var results = new List<AnalyzerDiagnostic>();
         foreach (var raw in rawDiagnostics)
         {
+            if (isArchitectural && IsPublicApiAnalyzerRule(raw.Id, raw.Category))
+            {
+                continue;
+            }
+
             if (categoryFilter is not null && !categoryFilter.Contains(raw.Category))
             {
                 continue;
             }
 
             RuleSeverity? effectiveSeverity;
-            if (isArchitectural && elevateSeverity)
+            if ((isArchitectural || isAllProfile) && elevateSeverity)
             {
                 effectiveSeverity = raw.ElevatedSeverity ?? raw.ArchitecturalSeverity;
             }
@@ -251,7 +313,8 @@ internal static class RoslynAnalyzerRunner
             }
             var effectiveCompilation = compilation.WithOptions(newCompOptions);
 
-            var compilationWithAnalyzers = effectiveCompilation.WithAnalyzers(analyzers, project.AnalyzerOptions);
+            var analyzerOptions = DeduplicateAdditionalFiles(project.AnalyzerOptions);
+            var compilationWithAnalyzers = effectiveCompilation.WithAnalyzers(analyzers, analyzerOptions);
             var rawDiagnostics = await compilationWithAnalyzers.GetAnalyzerDiagnosticsAsync(cancellationToken);
 
             var results = new List<RawAnalyzerDiagnostic>(rawDiagnostics.Length);
@@ -300,19 +363,20 @@ internal static class RoslynAnalyzerRunner
                 };
 
                 RuleSeverity? elevatedSeverity = naturalSeverity;
-                if (standardElevatedIds.Contains(diag.Id))
+                if (standardElevatedIds.Contains(diag.Id) || archElevatedIds.Contains(diag.Id))
                 {
                     if (naturalReport == ReportDiagnostic.Error)
                     {
                         elevatedSeverity = RuleSeverity.Error;
                     }
-                    else if (naturalReport is ReportDiagnostic.Warn or ReportDiagnostic.Info or ReportDiagnostic.Hidden)
+                    else if (naturalReport is ReportDiagnostic.Warn or ReportDiagnostic.Info or ReportDiagnostic.Hidden ||
+                             archElevatedIds.Contains(diag.Id))
                     {
                         elevatedSeverity = RuleSeverity.Warning;
                     }
                 }
 
-                RuleSeverity? architecturalSeverity = naturalSeverity;
+                RuleSeverity? architecturalSeverity = IsPublicApiAnalyzerRule(diag.Id, category) ? null : naturalSeverity;
                 if (archElevatedIds.Contains(diag.Id))
                 {
                     architecturalSeverity = naturalReport == ReportDiagnostic.Error

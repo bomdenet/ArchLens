@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Text;
+using System.Text.Json;
 using System.Xml.Linq;
 using ArchLens.Model;
 using Microsoft.CodeAnalysis;
@@ -532,6 +533,10 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
         {
             properties["NerdbankGitVersioningDisabled"] = "true";
         }
+        if (!properties.ContainsKey("NuGetAudit"))
+        {
+            properties["NuGetAudit"] = "false";
+        }
         var workspace = MSBuildWorkspace.Create(properties);
         var weakDiagList = new WeakReference<List<ExtractionDiagnostic>>(diagnostics);
         var diagLock = new object();
@@ -787,7 +792,7 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
             var isTestSide = directTestProjects.Contains(chosen.NormalizedName) ||
                              testSupportProjects.Contains(chosen.NormalizedName);
             var isAuxiliary = !isTestSide &&
-                              CsprojMetadataReader.IsAuxiliaryProject(chosen.NormalizedName, chosen.Project.FilePath, rootDir);
+                              CsprojMetadataReader.IsAuxiliaryProject(chosen.NormalizedName, chosen.Project.FilePath, rootDir, projectMetaByPath);
 
             if (options.IncludeTestProjects || (!isTestSide && !isAuxiliary))
             {
@@ -1053,6 +1058,7 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
             d.Source == "MSBuildWorkspace" &&
             d.Severity >= ExtractionDiagnosticSeverity.Warning &&
             !nonFatalWorkspaceDiagnostics.Contains(d) &&
+            !IsNuGetAuditDiagnostic(d.Message) &&
             !IsUnsupportedNonLanguageProjectDiagnostic(d.Message) &&
             !IsUnselectedTfmCompileTargetDiagnostic(d.Message) &&
             !IsNonFatalBuildTaskDiagnostic(d.Message) &&
@@ -1403,7 +1409,7 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
 
     private static bool ReferencesExcludedCsproj(string message, HashSet<string> selectedCsprojFileNames)
     {
-        var matches = System.Text.RegularExpressions.Regex.Matches(message, @"[^/\\""'\s]+\.csproj\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        var matches = System.Text.RegularExpressions.Regex.Matches(message, @"[^/\\""'\s\[\]]+\.csproj\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
         if (matches.Count == 0)
         {
             return false;
@@ -2470,15 +2476,72 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
                     mergedMeta["maxMethodComplexity"] = Math.Max(prevMaxCc, codeStats.MaxMethodCyclomatic).ToString();
                     mergedMeta["maxMethodCognitiveComplexity"] = Math.Max(prevMaxCog, codeStats.MaxMethodCognitive).ToString();
 
-                    var mergedLcom4 = razorHybridTypeSymbols.TryGetValue(comp.TypeId, out var hybridInfo) &&
-                                      (codeStats.InstanceMethodUses.Count > 0 || codeStats.FieldOrPropNames.Count > 0)
-                        ? Lcom4Calculator.CalculateWithRazorCodeBlock(
+                    if (codeStats.Methods.Count > 0)
+                    {
+                        var mergedMethods = new List<MethodSummaryInfo>();
+                        if (mergedMeta.TryGetValue("topMethods", out var rawExistingTop) && !string.IsNullOrWhiteSpace(rawExistingTop))
+                        {
+                            try
+                            {
+                                var parsedExisting = JsonSerializer.Deserialize<List<MethodSummaryInfo>>(rawExistingTop);
+                                if (parsedExisting is not null) mergedMethods.AddRange(parsedExisting);
+                            }
+                            catch { }
+                        }
+
+                        var existingNames = mergedMethods.Select(m => m.Name).ToHashSet(StringComparer.Ordinal);
+                        foreach (var rm in codeStats.Methods)
+                        {
+                            if (!existingNames.Contains(rm.Name))
+                            {
+                                mergedMethods.Add(new MethodSummaryInfo(
+                                    rm.MethodId,
+                                    rm.Name,
+                                    rm.CyclomaticComplexity,
+                                    rm.CognitiveComplexity,
+                                    rm.LineCount,
+                                    new SourceLocation(comp.RelativePath, rm.StartLine, 1)));
+                            }
+                        }
+
+                        ApplyMethodSummaryMetadata(mergedMeta, mergedMethods);
+                    }
+
+                    int mergedLcom4;
+                    IReadOnlyList<IReadOnlyList<string>> mergedClusters = [];
+                    if (razorHybridTypeSymbols.TryGetValue(comp.TypeId, out var hybridInfo) &&
+                        (codeStats.InstanceMethodUses.Count > 0 || codeStats.FieldOrPropNames.Count > 0))
+                    {
+                        (mergedLcom4, mergedClusters) = Lcom4Calculator.CalculateWithRazorCodeBlockAndClusters(
                             hybridInfo.Type, hybridInfo.GetModel, options.IncludeGeneratedCode,
-                            codeStats.InstanceMethodUses, codeStats.FieldOrPropNames)
-                        : (existing.Lcom4 == 0 && codeStats.Lcom4 > 0 ? codeStats.Lcom4 : existing.Lcom4);
+                            codeStats.InstanceMethodUses, codeStats.FieldOrPropNames);
+                    }
+                    else if (existing.Lcom4 == 0 && codeStats.Lcom4 > 0)
+                    {
+                        mergedLcom4 = codeStats.Lcom4;
+                        mergedClusters = codeStats.Lcom4Clusters ?? [];
+                    }
+                    else
+                    {
+                        mergedLcom4 = existing.Lcom4;
+                    }
+
+                    if (mergedLcom4 >= 2 && mergedClusters.Count >= 2)
+                    {
+                        mergedMeta["lcom4Clusters"] = JsonSerializer.Serialize(mergedClusters);
+                    }
+                    else if (mergedLcom4 < 2)
+                    {
+                        mergedMeta.Remove("lcom4Clusters");
+                    }
+
+                    var effectiveLoc = existing.Location is { } exLoc && GeneratedCodeClassifier.IsRazorGeneratedFilePath(exLoc.FilePath)
+                        ? new SourceLocation(comp.RelativePath, 1, 1)
+                        : existing.Location;
 
                     nodes[typeIdx] = existing with
                     {
+                        Location = effectiveLoc,
                         LineCount = existing.LineCount + comp.LineCount,
                         CyclomaticComplexity = existing.CyclomaticComplexity + codeStats.TotalCyclomatic,
                         CognitiveComplexity = existing.CognitiveComplexity + codeStats.TotalCognitive,
@@ -2503,6 +2566,23 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
                     ["maxMethodComplexity"] = codeStats.MaxMethodCyclomatic.ToString(),
                     ["maxMethodCognitiveComplexity"] = codeStats.MaxMethodCognitive.ToString()
                 };
+                if (codeStats.Lcom4 >= 2 && codeStats.Lcom4Clusters is { Count: >= 2 })
+                {
+                    compMeta["lcom4Clusters"] = JsonSerializer.Serialize(codeStats.Lcom4Clusters);
+                }
+                if (codeStats.Methods.Count > 0)
+                {
+                    var razorSummaries = codeStats.Methods
+                        .Select(rm => new MethodSummaryInfo(
+                            rm.MethodId,
+                            rm.Name,
+                            rm.CyclomaticComplexity,
+                            rm.CognitiveComplexity,
+                            rm.LineCount,
+                            new SourceLocation(comp.RelativePath, rm.StartLine, 1)))
+                        .ToList();
+                    ApplyMethodSummaryMetadata(compMeta, razorSummaries);
+                }
                 if (comp.IsEntryPoint)
                 {
                     compMeta["isUiEntryPoint"] = "true";
@@ -2734,6 +2814,8 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
                 }
             }
         }
+
+        RazorMetadataScanner.RemapRazorGeneratedEdgeLocations(allRazorComponents, nodes, edgeAggregator);
 
         var (staticExtOwners, tagHelpersByTag, tagHelpersByAttr) = CollectCshtmlHelperLookups(compiledProjects, collidingTypeIds);
         RazorMetadataScanner.MarkCshtmlViewReferences(
@@ -3068,6 +3150,12 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
                 continue;
             }
 
+            // Filter out non-fatal NuGet vulnerability audit advisories (NU1901-NU1904) surfaced as MSBuildWorkspace noise
+            if (IsNuGetAuditDiagnostic(diag.Message))
+            {
+                continue;
+            }
+
             // Filter out MSBuild diagnostics targeting excluded test/auxiliary projects
             if (ReferencesExcludedCsproj(diag.Message, selectedCsprojFileNames))
             {
@@ -3107,6 +3195,10 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
         diagnostics.Clear();
         diagnostics.AddRange(cleaned);
     }
+
+    private static bool IsNuGetAuditDiagnostic(string message) =>
+        !string.IsNullOrWhiteSpace(message) &&
+        System.Text.RegularExpressions.Regex.IsMatch(message, @"\bNU190[1-4]\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
 
     internal static string TruncateWorkspaceDiagnosticMessage(string message)
     {
@@ -3464,9 +3556,24 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
             ? GetTopLevelProgramLocation(type, rootDir, options.IncludeGeneratedCode) ??
               SymbolDependencyExtractor.GetPrimaryLocation(type, rootDir, options.IncludeGeneratedCode)
             : SymbolDependencyExtractor.GetPrimaryLocation(type, rootDir, options.IncludeGeneratedCode);
-        var (lineCount, totalComplexity, maxMethodComplexity, totalCognitive, maxMethodCognitive) =
-            SymbolDependencyExtractor.ComputeTypeSyntaxStats(type, options.IncludeGeneratedCode, getSemanticModel);
-        var lcom4 = Lcom4Calculator.Calculate(type, getSemanticModel, options.IncludeGeneratedCode);
+        var typeIsColliding = collidingTypeIds?.Contains(fullName) == true;
+        var syntaxStats = SymbolDependencyExtractor.ComputeTypeSyntaxStatsDetailed(
+            type,
+            options.IncludeGeneratedCode,
+            getSemanticModel,
+            rootDir: rootDir,
+            typeId: typeId,
+            formatMethodId: sym =>
+            {
+                var rawMethodId = GetCanonicalMethodNodeId(sym, projectName);
+                return typeIsColliding ? $"{projectName}::{rawMethodId}" : rawMethodId;
+            });
+        var lineCount = syntaxStats.LineCount;
+        var totalComplexity = syntaxStats.TotalCyclomatic;
+        var maxMethodComplexity = syntaxStats.MaxMethodCyclomatic;
+        var totalCognitive = syntaxStats.TotalCognitive;
+        var maxMethodCognitive = syntaxStats.MaxMethodCognitive;
+        var (lcom4, lcom4Clusters) = Lcom4Calculator.CalculateWithClusters(type, getSemanticModel, options.IncludeGeneratedCode);
 
         var maxCtorParams = type.InstanceConstructors
             .Where(c => !c.IsImplicitlyDeclared)
@@ -3486,6 +3593,22 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
             ["maxMethodCognitiveComplexity"] = maxMethodCognitive.ToString(),
             ["outputKind"] = outputKind
         };
+        if (!string.IsNullOrEmpty(syntaxStats.PeakComplexityMethod))
+        {
+            typeMetadata["peakComplexityMethod"] = syntaxStats.PeakComplexityMethod;
+        }
+        if (!string.IsNullOrEmpty(syntaxStats.PeakCognitiveMethod))
+        {
+            typeMetadata["peakCognitiveMethod"] = syntaxStats.PeakCognitiveMethod;
+        }
+        if (syntaxStats.TopMethods.Count > 0)
+        {
+            typeMetadata["topMethods"] = JsonSerializer.Serialize(syntaxStats.TopMethods);
+        }
+        if (lcom4 >= 2 && lcom4Clusters.Count >= 2)
+        {
+            typeMetadata["lcom4Clusters"] = JsonSerializer.Serialize(lcom4Clusters);
+        }
 
         var attrs = FormatAttributes(type);
         if (!string.IsNullOrEmpty(attrs)) typeMetadata["attributes"] = attrs;
@@ -4246,6 +4369,51 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
         target.Add(isOptional ? $"opt:{withCollection}" : withCollection);
     }
 
+    private static void ApplyMethodSummaryMetadata(Dictionary<string, string> metadata, IReadOnlyList<MethodSummaryInfo> methods)
+    {
+        if (methods.Count == 0)
+        {
+            return;
+        }
+
+        var peakCc = methods
+            .Where(m => m.CyclomaticComplexity > 0)
+            .OrderByDescending(m => m.CyclomaticComplexity)
+            .ThenByDescending(m => m.CognitiveComplexity)
+            .ThenByDescending(m => m.LineCount)
+            .ThenBy(m => m.Name, StringComparer.Ordinal)
+            .FirstOrDefault()?.Name;
+        if (!string.IsNullOrEmpty(peakCc))
+        {
+            metadata["peakComplexityMethod"] = peakCc;
+        }
+
+        var peakCog = methods
+            .Where(m => m.CognitiveComplexity > 0)
+            .OrderByDescending(m => m.CognitiveComplexity)
+            .ThenByDescending(m => m.CyclomaticComplexity)
+            .ThenByDescending(m => m.LineCount)
+            .ThenBy(m => m.Name, StringComparer.Ordinal)
+            .FirstOrDefault()?.Name;
+        if (!string.IsNullOrEmpty(peakCog))
+        {
+            metadata["peakCognitiveMethod"] = peakCog;
+        }
+
+        var top10 = methods
+            .OrderByDescending(m => m.CognitiveComplexity)
+            .ThenByDescending(m => m.CyclomaticComplexity)
+            .ThenByDescending(m => m.LineCount)
+            .ThenBy(m => m.Name, StringComparer.Ordinal)
+            .ThenBy(m => m.NodeId, StringComparer.Ordinal)
+            .Take(10)
+            .ToList();
+        if (top10.Count > 0)
+        {
+            metadata["topMethods"] = JsonSerializer.Serialize(top10);
+        }
+    }
+
     private static CodeNode CreateNamespaceNode(string ns, string projectName) =>
         new(
             Id: $"ns:{ns}",
@@ -4363,7 +4531,7 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
                         [csproj] = CsprojMetadataReader.Read(csproj)
                     };
                     return CsprojMetadataReader.IsTestProject(name, csproj, meta) ||
-                           CsprojMetadataReader.IsAuxiliaryProject(name, csproj, rootDir);
+                           CsprojMetadataReader.IsAuxiliaryProject(name, csproj, rootDir, meta);
                 }
             }
 

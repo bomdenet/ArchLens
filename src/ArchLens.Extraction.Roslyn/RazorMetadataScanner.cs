@@ -40,7 +40,8 @@ internal sealed record RazorCodeAnalysisResult(
     IReadOnlyList<(string Name, IReadOnlySet<string> Uses)> InstanceMethodUses,
     IReadOnlySet<string> FieldOrPropNames,
     IReadOnlyDictionary<string, string> MemberTypes,
-    IReadOnlyList<RazorQualifiedCall>? MemberBodyCalls = null);
+    IReadOnlyList<RazorQualifiedCall>? MemberBodyCalls = null,
+    IReadOnlyList<IReadOnlyList<string>>? Lcom4Clusters = null);
 
 internal sealed record RazorComponentInfo(
     string TypeId,
@@ -473,14 +474,22 @@ internal static partial class RazorMetadataScanner
             CollectAstTypeReferences(classDecl, startLine, refTypes);
         }
 
-        var lcom4 = ComputeCodeBlockLcom4(methodMemberUses, fieldOrPropNames);
+        var (lcom4, lcom4Clusters) = ComputeCodeBlockLcom4WithClusters(methodMemberUses, fieldOrPropNames);
         var readonlyUses = methodMemberUses
             .Select(m => (m.Name, (IReadOnlySet<string>)m.Uses))
             .ToList();
         return new RazorCodeAnalysisResult(
             totalCc, maxCc, totalCog, maxCog, memberCount, lcom4, refTypes, methods,
-            calledFromPropsAndFields, readonlyUses, fieldOrPropNames, memberTypes, memberBodyCalls);
+            calledFromPropsAndFields, readonlyUses, fieldOrPropNames, memberTypes, memberBodyCalls, lcom4Clusters);
     }
+
+    private static readonly HashSet<string> DiServiceGetterMethods = new(StringComparer.Ordinal)
+    {
+        "GetService",
+        "GetRequiredService",
+        "GetKeyedService",
+        "GetRequiredKeyedService"
+    };
 
     private static void CollectQualifiedCallsFromBody(
         SyntaxNode bodyRoot,
@@ -518,9 +527,73 @@ internal static partial class RazorMetadataScanner
             }
         }
 
+        static string? TryExtractDiServiceResolutionType(ExpressionSyntax expr)
+        {
+            expr = UnwrapExpression(expr);
+            if (expr is BinaryExpressionSyntax { RawKind: (int)SyntaxKind.CoalesceExpression } coal)
+            {
+                return TryExtractDiServiceResolutionType(coal.Left) ?? TryExtractDiServiceResolutionType(coal.Right);
+            }
+
+            while (expr is ConditionalAccessExpressionSyntax cond)
+            {
+                expr = UnwrapExpression(cond.WhenNotNull);
+            }
+
+            if (expr is InvocationExpressionSyntax inv)
+            {
+                GenericNameSyntax? genericName = inv.Expression switch
+                {
+                    GenericNameSyntax gn => gn,
+                    MemberAccessExpressionSyntax { Name: GenericNameSyntax maGn } => maGn,
+                    MemberBindingExpressionSyntax { Name: GenericNameSyntax mbGn } => mbGn,
+                    _ => null
+                };
+
+                if (genericName is not null &&
+                    DiServiceGetterMethods.Contains(genericName.Identifier.ValueText) &&
+                    genericName.TypeArgumentList.Arguments.Count == 1)
+                {
+                    var typeArg = genericName.TypeArgumentList.Arguments[0].ToString().Trim().TrimEnd('?');
+                    if (!string.IsNullOrWhiteSpace(typeArg))
+                    {
+                        return typeArg;
+                    }
+                }
+            }
+
+            return null;
+        }
+
+        static InvocationExpressionSyntax? FindDirectMemberBindingInvocation(ExpressionSyntax expr)
+        {
+            expr = UnwrapExpression(expr);
+            while (true)
+            {
+                if (expr is InvocationExpressionSyntax inv)
+                {
+                    if (inv.Expression is MemberBindingExpressionSyntax)
+                    {
+                        return inv;
+                    }
+                    if (inv.Expression is MemberAccessExpressionSyntax ma)
+                    {
+                        expr = UnwrapExpression(ma.Expression);
+                        continue;
+                    }
+                }
+                return null;
+            }
+        }
+
         (string? RootType, bool IsChained, bool IsObjectCreation) ResolveReceiverChain(ExpressionSyntax expr)
         {
             expr = UnwrapExpression(expr);
+            if (TryExtractDiServiceResolutionType(expr) is { } diServiceType)
+            {
+                return (diServiceType, false, false);
+            }
+
             if (expr is ObjectCreationExpressionSyntax objCreate)
             {
                 var createdType = objCreate.Type.ToString().Trim().TrimEnd('?');
@@ -617,7 +690,11 @@ internal static partial class RazorMetadataScanner
                         unwrapped = UnwrapExpression(coal.Left);
                     }
 
-                    if (unwrapped is ObjectCreationExpressionSyntax objCreate)
+                    if (TryExtractDiServiceResolutionType(unwrapped) is { } diServiceType)
+                    {
+                        localTypes[v.Identifier.ValueText] = diServiceType;
+                    }
+                    else if (unwrapped is ObjectCreationExpressionSyntax objCreate)
                     {
                         localTypes[v.Identifier.ValueText] = objCreate.Type.ToString().Trim().TrimEnd('?');
                     }
@@ -655,6 +732,10 @@ internal static partial class RazorMetadataScanner
                         localTypes.TryAdd(varName, pt);
                     }
                 }
+                else if (TryExtractDiServiceResolutionType(isPattern.Expression) is { } diServiceType)
+                {
+                    localTypes.TryAdd(varName, diServiceType);
+                }
                 else
                 {
                     var (rootType, isChained, _) = ResolveReceiverChain(isPattern.Expression);
@@ -670,7 +751,7 @@ internal static partial class RazorMetadataScanner
         foreach (var n in bodyRoot.DescendantNodes())
         {
             if (n is ConditionalAccessExpressionSyntax condAccess &&
-                condAccess.WhenNotNull is InvocationExpressionSyntax { Expression: MemberBindingExpressionSyntax { Name: SimpleNameSyntax condCallee } } condInv)
+                FindDirectMemberBindingInvocation(condAccess.WhenNotNull) is { Expression: MemberBindingExpressionSyntax { Name: SimpleNameSyntax condCallee } } condInv)
             {
                 var invLine = startLine + Math.Max(0, condInv.GetLocation().GetLineSpan().StartLinePosition.Line - 1);
                 var (rootType, isChained, isCreate) = ResolveReceiverChain(condAccess.Expression);
@@ -701,6 +782,17 @@ internal static partial class RazorMetadataScanner
                     {
                         qualifiedCalls.Add(new RazorQualifiedCall(rootType, qualCallee.Identifier.ValueText, invLine, isChained, isCreate));
                     }
+                }
+            }
+            else if (n is MemberAccessExpressionSyntax { Name: SimpleNameSyntax mgCallee } mgMa &&
+                     mgMa.Expression is not ThisExpressionSyntax &&
+                     mgMa.Parent is ArgumentSyntax)
+            {
+                var mgLine = startLine + Math.Max(0, mgMa.GetLocation().GetLineSpan().StartLinePosition.Line - 1);
+                var (rootType, isChained, isCreate) = ResolveReceiverChain(mgMa.Expression);
+                if (!string.IsNullOrWhiteSpace(rootType))
+                {
+                    qualifiedCalls.Add(new RazorQualifiedCall(rootType, mgCallee.Identifier.ValueText, mgLine, isChained, isCreate));
                 }
             }
             else if (n is IdentifierNameSyntax idName && (idents is not null || calledNames is not null))
@@ -1039,12 +1131,12 @@ internal static partial class RazorMetadataScanner
         return AccessibilityKind.Private;
     }
 
-    private static int ComputeCodeBlockLcom4(
+    private static (int Lcom4, IReadOnlyList<IReadOnlyList<string>> Clusters) ComputeCodeBlockLcom4WithClusters(
         List<(string Name, HashSet<string> Uses)> methods,
         HashSet<string> fieldsAndProps)
     {
-        if (methods.Count <= 1) return methods.Count;
-        if (fieldsAndProps.Count == 0) return 1;
+        if (methods.Count <= 1) return (methods.Count, []);
+        if (fieldsAndProps.Count == 0) return (1, []);
 
         var parent = Enumerable.Range(0, methods.Count).ToArray();
         int Find(int x) { while (parent[x] != x) { parent[x] = parent[parent[x]]; x = parent[x]; } return x; }
@@ -1081,7 +1173,14 @@ internal static partial class RazorMetadataScanner
 
         var roots = new HashSet<int>();
         for (var i = 0; i < methods.Count; i++) roots.Add(Find(i));
-        return roots.Count;
+        var lcom4 = roots.Count;
+        if (lcom4 < 2)
+        {
+            return (lcom4, []);
+        }
+
+        var clusters = Lcom4Calculator.BuildDeterministicClusters(Find, methods.Count, i => methods[i].Name);
+        return (lcom4, clusters);
     }
 
     private static void CollectAstTypeReferences(
@@ -1655,10 +1754,23 @@ internal static partial class RazorMetadataScanner
             var markupOnly = BlankCodeBlocksPreservingLines(stripped);
             var codeStats = AnalyzeCodeBlocks(comp);
 
-            // Emit exact MethodCall edges for @code qualified invocations (`Svc.Do()`, `RazorOnlyHelper.Hit()`, `Session.Lobby.CreateRoom()`)
+            // Emit exact MethodCall edges for @code qualified invocations (`Svc.Do()`, `RazorOnlyHelper.Hit()`, `Session.Lobby.CreateRoom()`, `var svc = Session?.Services.GetService<ISvc>(); Task.Run(() => svc.LoadAsync(id))`)
             foreach (var rm in codeStats.Methods)
             {
-                if (!emittedMethodIds.Contains(rm.MethodId)) continue;
+                List<string> sourceMethodIds;
+                if (emittedMethodIds.Contains(rm.MethodId))
+                {
+                    sourceMethodIds = [rm.MethodId];
+                }
+                else if (methodsByOwnerAndName.TryGetValue((comp.TypeId, rm.Name), out var ownerIndices) && ownerIndices.Count > 0)
+                {
+                    sourceMethodIds = ownerIndices.Select(i => nodes[i].Id).ToList();
+                }
+                else
+                {
+                    sourceMethodIds = [];
+                }
+
                 foreach (var qc in rm.QualifiedCalls)
                 {
                     var resolvedReceiver = ResolveReceiverType(comp, qc.ReceiverTypeOrName);
@@ -1674,28 +1786,38 @@ internal static partial class RazorMetadataScanner
                         foreach (var ct in chainedTargets) targetTypes.Add(ct);
                     }
 
+                    var callLoc = new SourceLocation(comp.RelativePath, qc.Line, 1);
                     if (qc.IsObjectCreation)
                     {
-                        var creationLoc = new SourceLocation(comp.RelativePath, qc.Line, 1);
                         SymbolDependencyExtractor.AddEdge(
                             edgeAggregator,
                             comp.TypeId,
                             resolvedReceiver,
                             DependencyKind.ObjectCreation,
-                            creationLoc);
+                            callLoc);
                         if (methodsByOwnerAndName.TryGetValue((resolvedReceiver, ".ctor"), out var ctorIndices))
                         {
                             foreach (var idx in ctorIndices)
                             {
                                 var ctorNode = nodes[idx];
-                                if (!string.Equals(rm.MethodId, ctorNode.Id, StringComparison.Ordinal))
+                                if (sourceMethodIds.Count > 0)
                                 {
-                                    SymbolDependencyExtractor.AddEdge(
-                                        edgeAggregator,
-                                        rm.MethodId,
-                                        ctorNode.Id,
-                                        DependencyKind.ObjectCreation,
-                                        creationLoc);
+                                    foreach (var srcMethodId in sourceMethodIds)
+                                    {
+                                        if (!string.Equals(srcMethodId, ctorNode.Id, StringComparison.Ordinal))
+                                        {
+                                            SymbolDependencyExtractor.AddEdge(
+                                                edgeAggregator,
+                                                srcMethodId,
+                                                ctorNode.Id,
+                                                DependencyKind.ObjectCreation,
+                                                callLoc);
+                                        }
+                                    }
+                                }
+                                else
+                                {
+                                    AddCaller(callersByMethodIndex, idx, comp.TypeId);
                                 }
                             }
                         }
@@ -1703,19 +1825,39 @@ internal static partial class RazorMetadataScanner
 
                     foreach (var targetTypeId in targetTypes)
                     {
+                        if (!string.Equals(comp.TypeId, targetTypeId, StringComparison.Ordinal))
+                        {
+                            SymbolDependencyExtractor.AddEdge(
+                                edgeAggregator,
+                                comp.TypeId,
+                                targetTypeId,
+                                DependencyKind.MethodCall,
+                                callLoc);
+                        }
+
                         if (methodsByOwnerAndName.TryGetValue((targetTypeId, qc.MethodName), out var targetIndices))
                         {
                             foreach (var idx in targetIndices)
                             {
                                 var targetNode = nodes[idx];
-                                if (!string.Equals(rm.MethodId, targetNode.Id, StringComparison.Ordinal))
+                                if (sourceMethodIds.Count > 0)
                                 {
-                                    SymbolDependencyExtractor.AddEdge(
-                                        edgeAggregator,
-                                        rm.MethodId,
-                                        targetNode.Id,
-                                        DependencyKind.MethodCall,
-                                        new SourceLocation(comp.RelativePath, qc.Line, 1));
+                                    foreach (var srcMethodId in sourceMethodIds)
+                                    {
+                                        if (!string.Equals(srcMethodId, targetNode.Id, StringComparison.Ordinal))
+                                        {
+                                            SymbolDependencyExtractor.AddEdge(
+                                                edgeAggregator,
+                                                srcMethodId,
+                                                targetNode.Id,
+                                                DependencyKind.MethodCall,
+                                                callLoc);
+                                        }
+                                    }
+                                }
+                                else
+                                {
+                                    AddCaller(callersByMethodIndex, idx, comp.TypeId);
                                 }
                             }
                         }
@@ -2646,6 +2788,112 @@ internal static partial class RazorMetadataScanner
             updatedMeta["referencedByRazorView"] = "true";
             nodes[idx] = n with { Metadata = updatedMeta };
         }
+    }
+
+    /// <summary>
+    /// Remaps edge locations originating from Razor components that still point into generated
+    /// <c>obj/.../*_razor.g.cs</c> files back to the real <c>.razor</c> source file and line.
+    /// </summary>
+    public static void RemapRazorGeneratedEdgeLocations(
+        IReadOnlyList<RazorComponentInfo> components,
+        IReadOnlyList<CodeNode> nodes,
+        Dictionary<(string From, string To, DependencyKind Kind), (int Weight, SourceLocation? Location)> edgeAggregator)
+    {
+        if (components.Count == 0 || edgeAggregator.Count == 0)
+        {
+            return;
+        }
+
+        var compByTypeId = new Dictionary<string, RazorComponentInfo>(StringComparer.Ordinal);
+        foreach (var comp in components)
+        {
+            compByTypeId.TryAdd(comp.TypeId, comp);
+            compByTypeId.TryAdd($"{comp.ProjectName}::{comp.TypeId}", comp);
+        }
+
+        var ownerTypeByMethodId = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var n in nodes)
+        {
+            if (n.Kind == NodeKind.Method && !string.IsNullOrEmpty(n.ContainingTypeId))
+            {
+                ownerTypeByMethodId[n.Id] = n.ContainingTypeId;
+            }
+        }
+
+        var linesByComp = new Dictionary<string, string[]>(StringComparer.Ordinal);
+        string[] GetLines(RazorComponentInfo comp)
+        {
+            if (!linesByComp.TryGetValue(comp.TypeId, out var lines))
+            {
+                lines = comp.Content.Split('\n');
+                linesByComp[comp.TypeId] = lines;
+            }
+            return lines;
+        }
+
+        List<((string From, string To, DependencyKind Kind) Key, int Weight, SourceLocation Remapped)>? updates = null;
+        foreach (var kvp in edgeAggregator)
+        {
+            var loc = kvp.Value.Location;
+            if (loc is null || !GeneratedCodeClassifier.IsRazorGeneratedFilePath(loc.FilePath))
+            {
+                continue;
+            }
+
+            if (!compByTypeId.TryGetValue(kvp.Key.From, out var comp) &&
+                !(ownerTypeByMethodId.TryGetValue(kvp.Key.From, out var ownerId) && compByTypeId.TryGetValue(ownerId, out comp)))
+            {
+                continue;
+            }
+
+            var targetSimple = ExtractSimpleName(kvp.Key.To);
+            var line = FindTargetLineInRazorLines(GetLines(comp), targetSimple);
+            updates ??= [];
+            updates.Add((kvp.Key, kvp.Value.Weight, new SourceLocation(comp.RelativePath, line, 1)));
+        }
+
+        if (updates is not null)
+        {
+            foreach (var (key, weight, remapped) in updates)
+            {
+                edgeAggregator[key] = (weight, remapped);
+            }
+        }
+    }
+
+    internal static int FindTargetLineInRazorLines(string[] lines, string targetSimpleName)
+    {
+        if (string.IsNullOrWhiteSpace(targetSimpleName) || lines.Length == 0)
+        {
+            return 1;
+        }
+
+        var tagPrefix = "<" + targetSimpleName;
+        for (var i = 0; i < lines.Length; i++)
+        {
+            var line = lines[i];
+            var idx = line.IndexOf(tagPrefix, StringComparison.Ordinal);
+            while (idx >= 0)
+            {
+                var nextIdx = idx + tagPrefix.Length;
+                if (nextIdx >= line.Length || char.IsWhiteSpace(line[nextIdx]) || line[nextIdx] is '/' or '>' or '.')
+                {
+                    return i + 1;
+                }
+                idx = line.IndexOf(tagPrefix, idx + 1, StringComparison.Ordinal);
+            }
+        }
+
+        var wordPattern = new Regex($@"(?<![A-Za-z0-9_]){Regex.Escape(targetSimpleName)}(?![A-Za-z0-9_])", RegexOptions.CultureInvariant);
+        for (var i = 0; i < lines.Length; i++)
+        {
+            if (wordPattern.IsMatch(lines[i]))
+            {
+                return i + 1;
+            }
+        }
+
+        return 1;
     }
 
     private static List<string> EnumerateRazorFiles(string projectDir) =>

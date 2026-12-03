@@ -44,8 +44,8 @@ public sealed class WorkspaceSessionManager : IDisposable
 
         var extractor = SelectExtractor(targetPath, options);
         var opt = options ?? new ExtractionOptions();
-        var key = NormalizeKey(targetPath, opt, extractor.Name, ignoreAnalyzerFilters: opt.IncludeAnalyzerDiagnostics);
-        var diskKey = NormalizeKey(targetPath, opt, extractor.Name, ignoreAnalyzerFilters: false);
+        var key = NormalizeKey(targetPath, opt, extractor.Name, ignoreAnalyzerFilters: true);
+        var diskKey = key;
         var requestedAnalyzerFilterSig = BuildAnalyzerFilterSignature(opt);
         var gate = _locks.GetOrAdd(key, _ => new SemaphoreSlim(1, 1));
         await gate.WaitAsync(cancellationToken);
@@ -199,6 +199,14 @@ public sealed class WorkspaceSessionManager : IDisposable
                     else if (!isSingleBinaryTarget)
                     {
                         tracker = ExpandTrackerIfNeeded(initialWatchRoot, diskCached, tracker, watchBinaries);
+                    }
+                    if (opt.IncludeAnalyzerDiagnostics &&
+                        RoslynAnalyzerRunner.TryGetRawBundle(diskCached.Graph, out var diskRawBundle) &&
+                        diskRawBundle is not null)
+                    {
+                        var projected = ProjectAnalyzerSnapshot(diskCached, diskRawBundle, opt);
+                        StoreEntry(key, projected, tracker, extractor, requestedAnalyzerFilterSig);
+                        return projected;
                     }
                     StoreEntry(key, diskCached, tracker, extractor, requestedAnalyzerFilterSig);
                     return diskCached;

@@ -12,18 +12,25 @@ namespace ArchLens.Extraction.Roslyn;
 /// </summary>
 public static class Lcom4Calculator
 {
-    public static int Calculate(INamedTypeSymbol type, Func<SyntaxTree, SemanticModel> getSemanticModel, bool includeGenerated = false)
+    public static int Calculate(INamedTypeSymbol type, Func<SyntaxTree, SemanticModel> getSemanticModel, bool includeGenerated = false) =>
+        CalculateWithClusters(type, getSemanticModel, includeGenerated).Lcom4;
+
+    public static (int Lcom4, IReadOnlyList<IReadOnlyList<string>> Clusters) CalculateWithClusters(
+        INamedTypeSymbol type,
+        Func<SyntaxTree, SemanticModel> getSemanticModel,
+        bool includeGenerated = false)
     {
         if (type.IsStatic ||
             type.TypeKind is Microsoft.CodeAnalysis.TypeKind.Interface or Microsoft.CodeAnalysis.TypeKind.Enum or Microsoft.CodeAnalysis.TypeKind.Delegate)
         {
-            return 0;
+            return (0, []);
         }
 
         var (methods, totalDeclaredInstanceMethods) = CollectInstanceMethods(type, includeGenerated);
         if (methods.Count <= 1)
         {
-            return methods.Count == 0 && totalDeclaredInstanceMethods > 0 ? 1 : methods.Count;
+            var single = methods.Count == 0 && totalDeclaredInstanceMethods > 0 ? 1 : methods.Count;
+            return (single, []);
         }
 
         var (instanceState, hasStoredInstanceState) = CollectInstanceState(type);
@@ -31,7 +38,7 @@ public static class Lcom4Calculator
         {
             // Stateless types (e.g. pure delegating adapters/services with no own or inherited stored state,
             // even if they expose constant/computed expression-bodied properties) have no disjoint state clusters to split.
-            return 1;
+            return (1, []);
         }
 
         var methodIndices = BuildMethodIndexMap(methods);
@@ -75,7 +82,14 @@ public static class Lcom4Calculator
             }
         }
 
-        return dsu.CountComponents();
+        var lcom4 = dsu.CountComponents();
+        if (lcom4 < 2)
+        {
+            return (lcom4, []);
+        }
+
+        var clusters = BuildDeterministicClusters(dsu.Find, methods.Count, i => methods[i].Name);
+        return (lcom4, clusters);
     }
 
     private static (List<IMethodSymbol> NonTrivial, int TotalDeclared) CollectInstanceMethods(INamedTypeSymbol type, bool includeGenerated)
@@ -129,17 +143,25 @@ public static class Lcom4Calculator
         Func<SyntaxTree, SemanticModel> getSemanticModel,
         bool includeGenerated,
         IReadOnlyList<(string Name, IReadOnlySet<string> Uses)> razorMethods,
+        IReadOnlySet<string> razorFieldsAndProps) =>
+        CalculateWithRazorCodeBlockAndClusters(type, getSemanticModel, includeGenerated, razorMethods, razorFieldsAndProps).Lcom4;
+
+    public static (int Lcom4, IReadOnlyList<IReadOnlyList<string>> Clusters) CalculateWithRazorCodeBlockAndClusters(
+        INamedTypeSymbol type,
+        Func<SyntaxTree, SemanticModel> getSemanticModel,
+        bool includeGenerated,
+        IReadOnlyList<(string Name, IReadOnlySet<string> Uses)> razorMethods,
         IReadOnlySet<string> razorFieldsAndProps)
     {
         if (razorMethods.Count == 0 && razorFieldsAndProps.Count == 0)
         {
-            return Calculate(type, getSemanticModel, includeGenerated);
+            return CalculateWithClusters(type, getSemanticModel, includeGenerated);
         }
 
         if (type.IsStatic ||
             type.TypeKind is Microsoft.CodeAnalysis.TypeKind.Interface or Microsoft.CodeAnalysis.TypeKind.Enum or Microsoft.CodeAnalysis.TypeKind.Delegate)
         {
-            return 0;
+            return (0, []);
         }
 
         var (csharpMethods, totalDeclaredCsharp) = CollectInstanceMethods(type, includeGenerated);
@@ -151,7 +173,8 @@ public static class Lcom4Calculator
         var totalMethodCount = csharpMethods.Count + extraRazorMethods.Count;
         if (totalMethodCount <= 1)
         {
-            return totalMethodCount == 0 && totalDeclaredCsharp > 0 ? 1 : totalMethodCount;
+            var single = totalMethodCount == 0 && totalDeclaredCsharp > 0 ? 1 : totalMethodCount;
+            return (single, []);
         }
 
         var (instanceState, hasStoredInstanceState) = CollectInstanceState(type);
@@ -164,7 +187,7 @@ public static class Lcom4Calculator
         var hasAnyStoredState = hasStoredInstanceState || razorFieldsAndProps.Count > 0;
         if (allStateNames.Count == 0 || !hasAnyStoredState)
         {
-            return 1;
+            return (1, []);
         }
 
         var dsu = new DisjointSet(totalMethodCount);
@@ -285,7 +308,53 @@ public static class Lcom4Calculator
             }
         }
 
-        return dsu.CountComponents();
+        var lcom4 = dsu.CountComponents();
+        if (lcom4 < 2)
+        {
+            return (lcom4, []);
+        }
+
+        var clusters = BuildDeterministicClusters(
+            dsu.Find,
+            totalMethodCount,
+            i => i < csharpMethods.Count ? csharpMethods[i].Name : extraRazorMethods[i - csharpMethods.Count].Name);
+        return (lcom4, clusters);
+    }
+
+    internal static IReadOnlyList<IReadOnlyList<string>> BuildDeterministicClusters(
+        Func<int, int> findRoot,
+        int count,
+        Func<int, string> getName)
+    {
+        var groups = new Dictionary<int, List<string>>();
+        for (var i = 0; i < count; i++)
+        {
+            var root = findRoot(i);
+            if (!groups.TryGetValue(root, out var list))
+            {
+                list = [];
+                groups[root] = list;
+            }
+            list.Add(getName(i));
+        }
+
+        var result = new List<IReadOnlyList<string>>(groups.Count);
+        foreach (var list in groups.Values)
+        {
+            var sorted = list
+                .Distinct(StringComparer.Ordinal)
+                .OrderBy(n => n, StringComparer.Ordinal)
+                .ToList();
+            result.Add(sorted);
+        }
+
+        result.Sort(static (a, b) =>
+        {
+            var countCmp = b.Count.CompareTo(a.Count);
+            if (countCmp != 0) return countCmp;
+            return string.CompareOrdinal(a[0], b[0]);
+        });
+        return result;
     }
 
     private static bool IsTrivialNoOpMethod(IMethodSymbol method)

@@ -4233,7 +4233,10 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
         {
             var name = Path.GetFileNameWithoutExtension(csproj);
             var isExplicitRoot = explicitRootName is not null && name.Equals(explicitRootName, StringComparison.OrdinalIgnoreCase);
-            if (!options.IncludeTestProjects && !isExplicitRoot && (directTestProjects.Contains(name) || testSupportProjects.Contains(name)))
+            var isExcluded = directTestProjects.Contains(name) ||
+                             testSupportProjects.Contains(name) ||
+                             IsAuxiliaryProject(name, csproj, rootDir);
+            if (!options.IncludeTestProjects && !isExplicitRoot && isExcluded)
             {
                 excludedTests++;
                 continue;
@@ -4759,11 +4762,14 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
         var testSupport = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var (name, filePath) in pathByName)
         {
-            if (directTestProjects.Contains(name)) continue;
+            if (directTestProjects.Contains(name) || IsBenchmarkProjectName(name)) continue;
             var normalized = filePath.Replace('\\', '/');
             var inSrc = normalized.Contains("/src/", StringComparison.OrdinalIgnoreCase) ||
                         normalized.StartsWith("src/", StringComparison.OrdinalIgnoreCase);
-            if (!inSrc && IsTestSupportProjectName(name))
+            var hasExplicitTestsSegment =
+                name.Contains(".Tests.", StringComparison.OrdinalIgnoreCase) ||
+                name.Contains(".Test.", StringComparison.OrdinalIgnoreCase);
+            if (hasExplicitTestsSegment || (!inSrc && IsTestSupportProjectName(name)))
             {
                 testSupport.Add(name);
             }
@@ -4805,6 +4811,86 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
         return testSupport;
     }
 
+    private static bool IsBenchmarkProjectName(string name) =>
+        name.Contains(".Benchmark", StringComparison.OrdinalIgnoreCase) ||
+        name.Equals("Benchmark", StringComparison.OrdinalIgnoreCase) ||
+        name.Equals("Benchmarks", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsAuxiliaryProject(string name, string csprojPath, string? rootDir)
+    {
+        if (IsBenchmarkProjectName(name))
+        {
+            return true;
+        }
+
+        try
+        {
+            var docs = LoadCsprojDocumentsWithImportsAndDirectoryBuildProps(csprojPath);
+            var hasBenchmarkPkg = docs
+                .SelectMany(d => d.Doc.Descendants())
+                .Where(e => e.Name.LocalName == "PackageReference")
+                .Select(e => e.Attribute("Include")?.Value)
+                .Any(pkg => !string.IsNullOrWhiteSpace(pkg) &&
+                            (pkg.Equals("BenchmarkDotNet", StringComparison.OrdinalIgnoreCase) ||
+                             pkg.StartsWith("BenchmarkDotNet.", StringComparison.OrdinalIgnoreCase)));
+            if (hasBenchmarkPkg)
+            {
+                return true;
+            }
+        }
+        catch
+        {
+            // Ignore malformed csproj XML
+        }
+
+        if (string.IsNullOrWhiteSpace(csprojPath))
+        {
+            return false;
+        }
+
+        string relPath;
+        try
+        {
+            relPath = !string.IsNullOrWhiteSpace(rootDir)
+                ? Path.GetRelativePath(rootDir, csprojPath).Replace('\\', '/')
+                : csprojPath.Replace('\\', '/');
+        }
+        catch
+        {
+            relPath = csprojPath.Replace('\\', '/');
+        }
+
+        if (relPath.StartsWith("../", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        var inSrc = relPath.Contains("/src/", StringComparison.OrdinalIgnoreCase) ||
+                    relPath.StartsWith("src/", StringComparison.OrdinalIgnoreCase);
+        var segments = relPath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        for (var i = 0; i < segments.Length - 1; i++)
+        {
+            var seg = segments[i];
+            if (seg.Equals("benchmarks", StringComparison.OrdinalIgnoreCase) ||
+                seg.Equals("benchmark", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+            if (!inSrc &&
+                (seg.Equals("sandbox", StringComparison.OrdinalIgnoreCase) ||
+                 seg.Equals("sandboxes", StringComparison.OrdinalIgnoreCase) ||
+                 seg.Equals("samples", StringComparison.OrdinalIgnoreCase) ||
+                 seg.Equals("sample", StringComparison.OrdinalIgnoreCase) ||
+                 seg.Equals("tests", StringComparison.OrdinalIgnoreCase) ||
+                 seg.Equals("test", StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private static bool IsDirectTestProjectName(string name) =>
         name.EndsWith(".Tests", StringComparison.OrdinalIgnoreCase) ||
         name.EndsWith(".Test", StringComparison.OrdinalIgnoreCase) ||
@@ -4825,7 +4911,7 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
         name.EndsWith(".TestUtils", StringComparison.OrdinalIgnoreCase);
 
     private static bool IsTestProjectName(string name) =>
-        IsDirectTestProjectName(name) || IsTestSupportProjectName(name);
+        IsDirectTestProjectName(name) || IsTestSupportProjectName(name) || IsBenchmarkProjectName(name);
 
     private static bool IsTestAttributeName(string attrName) =>
         attrName is "FactAttribute" or "TheoryAttribute" or "TestAttribute" or "TestCaseAttribute" or "TestMethodAttribute" or "DataTestMethodAttribute";

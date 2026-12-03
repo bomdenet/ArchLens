@@ -87,7 +87,9 @@ internal static class GeneratedCodeClassifier
 
         var normalized = filePath.Replace('\\', '/');
         return normalized.EndsWith(".razor.g.cs", StringComparison.OrdinalIgnoreCase) ||
+               normalized.EndsWith("_razor.g.cs", StringComparison.OrdinalIgnoreCase) ||
                normalized.EndsWith(".cshtml.g.cs", StringComparison.OrdinalIgnoreCase) ||
+               normalized.EndsWith("_cshtml.g.cs", StringComparison.OrdinalIgnoreCase) ||
                normalized.Contains("RazorSourceGenerator", StringComparison.OrdinalIgnoreCase) ||
                normalized.Contains("Microsoft.NET.Sdk.Razor.SourceGenerators", StringComparison.OrdinalIgnoreCase);
     }
