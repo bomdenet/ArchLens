@@ -28,10 +28,11 @@ Create a class library targeting `net10.0` referencing `ArchLens.Model`:
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+    <EnableDynamicLoading>true</EnableDynamicLoading>
   </PropertyGroup>
 
   <ItemGroup>
-    <!-- CopyLocal=false ensures the plugin shares the host's ArchLens.Model identity -->
+    <!-- Private=false + ExcludeAssets=runtime ensures the plugin shares the host's ArchLens.Model identity -->
     <ProjectReference Include="..\path\to\ArchLens.Model\ArchLens.Model.csproj">
       <Private>false</Private>
       <ExcludeAssets>runtime</ExcludeAssets>
@@ -120,7 +121,8 @@ public sealed class BackgroundJobEntryPointDetector : IEntryPointDetector
 ## Build & Run
 
 ```bash
-dotnet build MyOrg.ArchLensPlugins.csproj -c Release -o .archlens/plugins
+# Publish into .archlens/plugins (use `dotnet publish`, not `dotnet build -o`, so ArchLens.Model.dll is not written to the output directory)
+dotnet publish MyOrg.ArchLensPlugins.csproj -c Release -o .archlens/plugins
 
 # Evaluate custom rules + custom metrics
 archlens check . --allow-plugins

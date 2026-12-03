@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Diagnostics;
 using ArchLens.Analysis;
 using ArchLens.Extraction.Roslyn;
 using ArchLens.Model;
@@ -267,7 +268,9 @@ public sealed class ArchLensTools(
                 ?? YamlRuleSetProvider.DiscoverConfigFile(snapshot.Graph.RootPath);
             if (effectiveConfigPath is not null && yamlProvider is not null)
             {
-                var loaded = yamlProvider.LoadDeadCodeAcknowledgements(effectiveConfigPath, nodeScope);
+                var loaded = yamlProvider.LoadDeadCodeAcknowledgements(
+                    effectiveConfigPath,
+                    nodeScope == NodeKind.Method ? null : nodeScope);
                 if (loaded.Count > 0) acknowledged = loaded;
                 var loadedExcludes = yamlProvider.LoadDeadCodeExcludes(effectiveConfigPath, nodeScope);
                 if (loadedExcludes.Count > 0) excludePatterns = loadedExcludes;
@@ -488,7 +491,7 @@ public sealed class ArchLensTools(
             ValidateFilterGlob(filter);
             var catList = ParseCategories(categories);
             var parsedMinSeverity = ParseSeverityFilter(minSeverity);
-            var effectiveProfile = ResolveAnalyzerProfile(profile, catList, minSeverity, elevateToWarning);
+            var effectiveProfile = ResolveAnalyzerProfile(profile);
             var effectiveMaxPerRule = maxPerRule.HasValue
                 ? (maxPerRule.Value == 0 ? (int?)null : maxPerRule.Value)
                 : (string.IsNullOrWhiteSpace(filter) ? 5 : (int?)null);
@@ -498,10 +501,12 @@ public sealed class ArchLensTools(
                 IncludeTestProjects: includeTests,
                 TargetFramework: NormalizeTfm(targetFramework),
                 IncludeAnalyzerDiagnostics: true,
-                AnalyzerCategories: catList,
+                AnalyzerCategories: catList ?? (effectiveProfile == "all" ? ["all"] : null),
                 ElevateAnalyzerSeverity: elevateToWarning,
                 Backend: "roslyn",
-                AnalyzerProfile: effectiveProfile == "architectural" ? "architectural" : null);
+                AnalyzerProfile: effectiveProfile == "architectural"
+                    ? "architectural"
+                    : effectiveProfile == "project" ? "project" : null);
             var snapshot = await sessions.GetOrLoadAsync(path, refresh, opts, cancellationToken);
             if (snapshot.Graph.LoadStatus is { Degraded: true } degAz && !includeDegraded)
             {
@@ -542,7 +547,7 @@ public sealed class ArchLensTools(
         int? incomingOffset = null,
         bool refresh = false,
         bool includeTests = false,
-        bool includeMethods = false,
+        [Description("Required only when inspecting a method symbol.")] bool includeMethods = false,
         string? targetFramework = null,
         string? backend = null,
         CancellationToken cancellationToken = default) =>
@@ -849,6 +854,20 @@ public sealed class ArchLensTools(
                     opts,
                     persistentCache,
                     cancellationToken: cancellationToken);
+                if (!string.Equals(gitBaseline.RuleConfigurationFingerprint, ruleFingerprint, StringComparison.Ordinal))
+                {
+                    var gitRuleFp = await TryResolveGitRefRuleFingerprintAsync(
+                        path,
+                        resolvedSha,
+                        ruleProviders.OfType<YamlRuleSetProvider>().FirstOrDefault(),
+                        rootNamespace,
+                        ruleFingerprint,
+                        cancellationToken);
+                    if (gitRuleFp is not null)
+                    {
+                        gitBaseline = gitBaseline with { RuleConfigurationFingerprint = gitRuleFp };
+                    }
+                }
                 baseline = gitBaseline;
                 var shortSha = resolvedSha.Length >= 8 ? resolvedSha[..8] : resolvedSha;
                 baselineSource = $"git:{gitRef!.Trim()} ({shortSha})";
@@ -939,11 +958,7 @@ public sealed class ArchLensTools(
         EnsureSourceTargetForRoslynOnlyTool(path, "diff with gitRef", "git-ref baselines require a C# source target (.slnx, .sln, .csproj, or source directory)");
     }
 
-    private static string ResolveAnalyzerProfile(
-        string? explicitProfile,
-        IReadOnlyList<string>? categories,
-        string? minSeverity,
-        bool elevateToWarning)
+    private static string ResolveAnalyzerProfile(string? explicitProfile)
     {
         if (!string.IsNullOrWhiteSpace(explicitProfile))
         {
@@ -958,12 +973,164 @@ public sealed class ArchLensTools(
             };
         }
 
-        if (categories is null && minSeverity is null && !elevateToWarning)
+        return "architectural";
+    }
+
+    internal static async Task<string?> TryResolveGitRefRuleFingerprintAsync(
+        string targetPath,
+        string resolvedSha,
+        YamlRuleSetProvider? yamlProvider,
+        string? rootNamespaceOverride,
+        string? currentRuleFingerprint = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (yamlProvider is null || string.IsNullOrWhiteSpace(resolvedSha))
         {
-            return "architectural";
+            return null;
         }
 
-        return "project";
+        try
+        {
+            var fullTarget = Path.GetFullPath(targetPath);
+            var workDir = Directory.Exists(fullTarget)
+                ? fullTarget
+                : Path.GetDirectoryName(fullTarget);
+            if (string.IsNullOrWhiteSpace(workDir) || !Directory.Exists(workDir))
+            {
+                return null;
+            }
+
+            var (rootExit, rootOut) = await RunGitStdoutAsync(["rev-parse", "--show-toplevel"], workDir, cancellationToken);
+            if (rootExit != 0 || string.IsNullOrWhiteSpace(rootOut))
+            {
+                return null;
+            }
+
+            var repoRoot = Path.GetFullPath(rootOut.Trim());
+            var startDir = ResolveTargetWorkspaceRoot(targetPath);
+            var relDir = Path.GetRelativePath(repoRoot, startDir).Replace('\\', '/');
+            if (relDir.StartsWith("..", StringComparison.Ordinal))
+            {
+                relDir = Path.GetRelativePath(repoRoot, workDir).Replace('\\', '/');
+                if (relDir.StartsWith("..", StringComparison.Ordinal))
+                {
+                    return null;
+                }
+            }
+
+            string[] candidates = [".archlens.yaml", ".archlens.yml", "archlens.yaml", "archlens.yml"];
+            var currentRel = relDir == "." ? string.Empty : relDir.Trim('/');
+            while (true)
+            {
+                foreach (var candidate in candidates)
+                {
+                    var gitRelPath = string.IsNullOrEmpty(currentRel) ? candidate : $"{currentRel}/{candidate}";
+                    var (existsExit, _) = await RunGitStdoutAsync(["cat-file", "-e", $"{resolvedSha}:{gitRelPath}"], repoRoot, cancellationToken);
+                    if (existsExit != 0)
+                    {
+                        continue;
+                    }
+
+                    var (catExit, yamlText) = await RunGitStdoutAsync(["cat-file", "--filters", $"{resolvedSha}:{gitRelPath}"], repoRoot, cancellationToken);
+                    if (catExit != 0)
+                    {
+                        (catExit, yamlText) = await RunGitStdoutAsync(["show", $"{resolvedSha}:{gitRelPath}"], repoRoot, cancellationToken);
+                    }
+                    if (catExit != 0)
+                    {
+                        return null;
+                    }
+
+                    var fp = await ComputeYamlFingerprintAsync(yamlProvider, yamlText, rootNamespaceOverride, cancellationToken);
+                    if (currentRuleFingerprint is not null && !string.Equals(fp, currentRuleFingerprint, StringComparison.Ordinal))
+                    {
+                        // Avoid false rule-diff warnings when only LF vs CRLF line endings differ between git checkout filters and the working tree.
+                        var altText = yamlText.Contains("\r\n", StringComparison.Ordinal)
+                            ? yamlText.Replace("\r\n", "\n", StringComparison.Ordinal)
+                            : yamlText.Replace("\n", "\r\n", StringComparison.Ordinal);
+                        var altFp = await ComputeYamlFingerprintAsync(yamlProvider, altText, rootNamespaceOverride, cancellationToken);
+                        if (string.Equals(altFp, currentRuleFingerprint, StringComparison.Ordinal))
+                        {
+                            return altFp;
+                        }
+                    }
+                    return fp;
+                }
+
+                if (string.IsNullOrEmpty(currentRel))
+                {
+                    break;
+                }
+
+                var slash = currentRel.LastIndexOf('/');
+                currentRel = slash > 0 ? currentRel[..slash] : string.Empty;
+            }
+
+            // No .archlens.yaml existed at this git ref; it used built-in defaults.
+            return YamlRuleSetProvider.GetConfigurationFingerprint(null, null, rootNamespaceOverride);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static async Task<string> ComputeYamlFingerprintAsync(
+        YamlRuleSetProvider yamlProvider,
+        string yamlText,
+        string? rootNamespaceOverride,
+        CancellationToken cancellationToken)
+    {
+        var tempFile = Path.Combine(Path.GetTempPath(), $"archlens-git-rules-{Guid.NewGuid():N}.yaml");
+        try
+        {
+            await File.WriteAllTextAsync(tempFile, yamlText, cancellationToken);
+            _ = yamlProvider.LoadRules(
+                tempFile,
+                rootNamespaceOverride,
+                extraPresets: null,
+                out var yamlRootNs,
+                out var fileFp,
+                out var mergedPresets);
+            var effRootNs = !string.IsNullOrWhiteSpace(rootNamespaceOverride) ? rootNamespaceOverride : yamlRootNs;
+            return YamlRuleSetProvider.GetConfigurationFingerprint(fileFp, mergedPresets, effRootNs);
+        }
+        finally
+        {
+            try { if (File.Exists(tempFile)) File.Delete(tempFile); } catch { }
+        }
+    }
+
+    private static async Task<(int ExitCode, string StdOut)> RunGitStdoutAsync(
+        IReadOnlyList<string> args,
+        string workingDirectory,
+        CancellationToken cancellationToken)
+    {
+        var psi = new ProcessStartInfo
+        {
+            FileName = "git",
+            WorkingDirectory = workingDirectory,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardOutputEncoding = System.Text.Encoding.UTF8,
+            UseShellExecute = false,
+            CreateNoWindow = true
+        };
+        foreach (var arg in args)
+        {
+            psi.ArgumentList.Add(arg);
+        }
+
+        using var proc = Process.Start(psi);
+        if (proc is null)
+        {
+            return (-1, string.Empty);
+        }
+        var stdoutTask = proc.StandardOutput.ReadToEndAsync(cancellationToken);
+        var stderrTask = proc.StandardError.ReadToEndAsync(cancellationToken);
+        await proc.WaitForExitAsync(cancellationToken);
+        _ = await stderrTask;
+        return (proc.ExitCode, await stdoutTask);
     }
 
     private static HashSet<string>? ParseRuleIdSet(string? raw)

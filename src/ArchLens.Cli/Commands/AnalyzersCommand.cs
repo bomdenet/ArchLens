@@ -57,23 +57,41 @@ internal static class AnalyzersCommand
         }
         else if (req.JsonOutput)
         {
+            object reportPayload = req.SummaryOnly
+                ? new
+                {
+                    report.AnalyzersLoaded,
+                    report.TotalDiagnostics,
+                    report.ErrorCount,
+                    report.WarningCount,
+                    report.InfoCount,
+                    report.Truncated,
+                    report.Categories,
+                    report.Note,
+                    report.HiddenBySeverityCount,
+                    report.RuleSummary,
+                    report.ByCategory,
+                    report.ByProject,
+                    report.Profile
+                }
+                : report;
             ctx.WriteOutput(JsonSerializer.Serialize(new
             {
                 snapshotId = snapshot.SnapshotId,
                 capturedAt = snapshot.CapturedAt,
                 loadStatus = snapshot.Graph.LoadStatus,
-                report
+                report = reportPayload
             }, ctx.JsonOpts), req.OutputFile);
         }
         else
         {
-            ctx.WriteTextOutput(w => RenderText(w, snapshot, report), req.OutputFile);
+            ctx.WriteTextOutput(w => RenderText(w, snapshot, report, req.SummaryOnly), req.OutputFile);
         }
 
         return report.ErrorCount > 0 ? 1 : 0;
     }
 
-    private static void RenderText(TextWriter w, ArchitectureSnapshot snapshot, AnalyzerDiagnosticsReport report)
+    internal static void RenderText(TextWriter w, ArchitectureSnapshot snapshot, AnalyzerDiagnosticsReport report, bool summaryOnly = false)
     {
         var profilePart = !string.IsNullOrWhiteSpace(report.Profile) ? $", profile={report.Profile}" : string.Empty;
         w.WriteLine($"Roslyn Analyzers [snapshot: {snapshot.SnapshotId}{profilePart}]: {report.TotalDiagnostics} diagnostics ({report.ErrorCount} errors, {report.WarningCount} warnings, {report.InfoCount} info)");
@@ -94,13 +112,46 @@ internal static class AnalyzersCommand
             }
         }
 
+        if (report.ByCategory is { Count: > 0 })
+        {
+            var catParts = report.ByCategory
+                .OrderByDescending(kv => kv.Value)
+                .ThenBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase)
+                .Select(kv => $"{kv.Key}={kv.Value}");
+            w.WriteLine($"\nBy Category: {string.Join(", ", catParts)}");
+        }
+
+        if (report.ByProject is { Count: > 0 })
+        {
+            var projParts = report.ByProject
+                .OrderByDescending(kv => kv.Value)
+                .ThenBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase)
+                .Select(kv => $"{kv.Key}={kv.Value}");
+            w.WriteLine($"By Project: {string.Join(", ", projParts)}");
+        }
+
+        if (summaryOnly)
+        {
+            return;
+        }
+
         if (report.Diagnostics.Count > 0)
         {
+            var showProjectTag = (report.ByProject is { Count: > 1 }) ||
+                report.Diagnostics
+                    .Select(d => d.ProjectName)
+                    .Where(p => !string.IsNullOrWhiteSpace(p))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .Skip(1)
+                    .Any();
             w.WriteLine("\nDiagnostics:");
             foreach (var d in report.Diagnostics)
             {
+                var projTag = showProjectTag && !string.IsNullOrWhiteSpace(d.ProjectName)
+                    ? $"[{d.ProjectName}] "
+                    : string.Empty;
                 var loc = d.Location is not null ? $" at {d.Location.ToShortString()}" : string.Empty;
-                w.WriteLine($"  [{d.Severity}] {d.Id} ({d.Category}): {d.Message}{loc}");
+                w.WriteLine($"  [{d.Severity}] {projTag}{d.Id} ({d.Category}): {d.Message}{loc}");
             }
         }
 

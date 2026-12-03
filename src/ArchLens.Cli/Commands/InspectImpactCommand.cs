@@ -17,7 +17,7 @@ internal static class InspectImpactCommand
         var topMethods = resolvedNode.Kind == NodeKind.Type
             ? MetricsEngine.GetTypeMethodSummaries(snapshot.Graph, resolvedNode.Id, maxMethods: 10)
             : [];
-        var lcom4Clusters = resolvedNode.Kind == NodeKind.Type && report.Metrics?.Lcom4 >= 2
+        var lcom4Clusters = resolvedNode.Kind == NodeKind.Type && (report.Metrics?.Lcom4 ?? resolvedNode.Lcom4) >= 2
             ? MetricsEngine.ComputeLcom4Clusters(snapshot.Graph, resolvedNode.Id)
             : [];
 

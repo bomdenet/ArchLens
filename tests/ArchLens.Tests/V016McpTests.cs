@@ -77,8 +77,8 @@ public sealed class V016McpTests
         Assert.DoesNotContain(list.Tools, t => t.Name == "give_feedback");
 
         var hotspotsProps = list.Tools.Single(t => t.Name == "hotspots").InputSchema.GetProperty("properties");
-        Assert.Equal(["type", "namespace", "method"], GetEnumStrings(hotspotsProps.GetProperty("scope")));
-        Assert.Equal(["roslyn", "il"], GetEnumStrings(hotspotsProps.GetProperty("backend")));
+        Assert.Equal(new string?[] { "type", "namespace", "method" }, GetEnumStrings(hotspotsProps.GetProperty("scope")));
+        Assert.Equal(new string?[] { "roslyn", "il", null }, GetEnumStrings(hotspotsProps.GetProperty("backend")));
         Assert.False(hotspotsProps.GetProperty("backend").TryGetProperty("default", out _));
         Assert.False(hotspotsProps.GetProperty("sortBy").TryGetProperty("enum", out _));
         Assert.False(list.Tools.Single(t => t.Name == "hotspots").InputSchema.GetProperty("additionalProperties").GetBoolean());
@@ -87,19 +87,19 @@ public sealed class V016McpTests
         Assert.False(checkProps.GetProperty("preset").TryGetProperty("enum", out _));
 
         var azProps = list.Tools.Single(t => t.Name == "analyzers").InputSchema.GetProperty("properties");
-        Assert.Equal(["architectural", "project", "all"], GetEnumStrings(azProps.GetProperty("profile")));
-        Assert.Equal(["info", "warning", "error"], GetEnumStrings(azProps.GetProperty("minSeverity")));
+        Assert.Equal(new string?[] { "architectural", "project", "all", null }, GetEnumStrings(azProps.GetProperty("profile")));
+        Assert.Equal(new string?[] { "info", "warning", "error", null }, GetEnumStrings(azProps.GetProperty("minSeverity")));
 
         var dcProps = list.Tools.Single(t => t.Name == "dead_code").InputSchema.GetProperty("properties");
-        Assert.Equal(["type", "method"], GetEnumStrings(dcProps.GetProperty("scope")));
-        Assert.Equal(["auto", "app", "lib", "strict"], GetEnumStrings(dcProps.GetProperty("profile")));
+        Assert.Equal(new string?[] { "type", "method" }, GetEnumStrings(dcProps.GetProperty("scope")));
+        Assert.Equal(new string?[] { "auto", "app", "lib", "strict", null }, GetEnumStrings(dcProps.GetProperty("profile")));
 
         var expProps = list.Tools.Single(t => t.Name == "export_diagram").InputSchema.GetProperty("properties");
-        Assert.Equal(["mermaid", "dot", "structurizr"], GetEnumStrings(expProps.GetProperty("format")));
-        Assert.Equal(["project", "namespace", "type", "method"], GetEnumStrings(expProps.GetProperty("scope")));
+        Assert.Equal(new string?[] { "mermaid", "dot", "structurizr" }, GetEnumStrings(expProps.GetProperty("format")));
+        Assert.Equal(new string?[] { "project", "namespace", "type", "method" }, GetEnumStrings(expProps.GetProperty("scope")));
 
         var diProps = list.Tools.Single(t => t.Name == "di_analysis").InputSchema.GetProperty("properties");
-        Assert.Equal(["singleton", "scoped", "transient"], GetEnumStrings(diProps.GetProperty("lifetime")));
+        Assert.Equal(new string?[] { "singleton", "scoped", "transient", null }, GetEnumStrings(diProps.GetProperty("lifetime")));
     }
 
     [Fact]
@@ -769,8 +769,8 @@ public sealed class V016McpTests
         return text[s..e];
     }
 
-    private static string[] GetEnumStrings(JsonElement prop) =>
-        prop.GetProperty("enum").EnumerateArray().Select(e => e.GetString()!).ToArray();
+    private static string?[] GetEnumStrings(JsonElement prop) =>
+        prop.GetProperty("enum").EnumerateArray().Select(e => e.ValueKind == JsonValueKind.Null ? null : e.GetString()).ToArray();
 
     private static JsonDocument ParseToolJson(CallToolResult result)
     {

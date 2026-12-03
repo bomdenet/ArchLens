@@ -57,18 +57,19 @@ internal static class HotspotsCommand
     {
         var isGodClassSort = sortBy.Trim().ToLowerInvariant() is "god_class" or "godclass";
         var isApprox = graph.LoadStatus?.Approximate == true;
+        var isMethodScope = report.Scope == NodeKind.Method;
         var loadStatus = includeLoadStatus && graph.LoadStatus is { } ls && (ls.Degraded || ls.Approximate) ? ls : null;
 
-        if (!isGodClassSort && !isApprox && !includeLoadStatus)
+        if (!isGodClassSort && !isApprox && !isMethodScope && !includeLoadStatus)
         {
             return report;
         }
 
-        object itemsPayload = isGodClassSort || isApprox
+        object itemsPayload = isGodClassSort || isApprox || isMethodScope
             ? report.Items.Select(item => new
             {
                 item.NodeId,
-                item.Name,
+                Name = item.Kind == NodeKind.Method ? CliFormatting.CompactMethodSignature(item.Name) : item.Name,
                 item.Kind,
                 item.AfferentCoupling,
                 item.EfferentCoupling,

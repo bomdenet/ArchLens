@@ -50,7 +50,7 @@ public static class ArchLensPrompts
             : $"4. **DI Container Safety**: Call `di_analysis(path: \"{safePath}\")` to detect captive dependencies (`Singleton -> Scoped`, direct or via `Transient`) and unnecessary single-implementation interfaces (`sameProjectOnly: true` to exclude cross-project DIP ports).\n5. **Dead Code Audit**: Call `dead_code(path: \"{safePath}\", scope: \"type\")` to flag unreferenced types and unreachable dead islands (test-only references are separated into `testOnlyCount` / `testOnlyCandidates` automatically).";
         var finalStepNum = isBinary ? "5" : "6";
 
-        return $"""
+        return NormalizeLf($"""
             Perform a thorough, evidence-based architectural audit of the C#/.NET target at `{displayPath}`.
             {styleNote}
 
@@ -67,7 +67,7 @@ public static class ArchLensPrompts
             - **High-ROI Refactoring Targets** (top complex/low-cohesion types with suggested splits)
             - **Cleanup Opportunities** (dead code candidates & single-implementation abstractions)
             - **Prioritized Action Plan** (ordered steps with blast-radius notes).
-            """;
+            """);
     }
 
     [McpServerPrompt(Name = "plan-layer-refactoring")]
@@ -85,7 +85,7 @@ public static class ArchLensPrompts
         var looksLikeMethod = target.Contains('(', StringComparison.Ordinal);
         var methodArg = looksLikeMethod ? ", includeMethods: true" : "";
 
-        return $"""
+        return NormalizeLf($"""
             Create a safe, step-by-step refactoring plan for `{displayTarget}` in `{displayPath}` without breaking architectural boundaries or introducing new cycles.
 
             Execute these ArchLens steps in order:
@@ -96,7 +96,7 @@ public static class ArchLensPrompts
             5. **Verification Criteria**: Specify the exact `diff` acceptance criteria (`cycleCountDelta < 0` when breaking cycles — `cycleCountDelta` tracks all configured `no_cycles` scopes, or actionable namespace cycles when no cycle rule is configured — `violationCountDelta <= 0`, `newViolations` empty) to verify after each incremental step.
 
             Present the plan as ordered, atomic refactoring steps with exact file paths, interfaces/types to extract or move, and risk level per step.
-            """;
+            """);
     }
 
     [McpServerPrompt(Name = "review-pr-architecture")]
@@ -119,7 +119,7 @@ public static class ArchLensPrompts
             ? "If `diff` returns `identicalSnapshot: true`: the extracted compiled assemblies are unchanged since the baseline (IL extraction cannot observe unbuilt `.cs` working-tree edits — rebuild the target or pass the `.slnx`/`.csproj` source path to assess unbuilt source changes)."
             : "If `diff` returns `identicalSnapshot: true`: when `baselineSource` is `\"session\"`, no code edits occurred since the session baseline was captured (verify whether a pre-change `baselineFile` was intended); when `baselineSource` is an explicit `baselineFile`, the current code is architecturally identical to that saved baseline (0 code deltas; call `check_rules` if policy YAML changed).";
 
-        return $"""
+        return NormalizeLf($"""
             Review the architectural impact of the current branch/working-tree changes in `{displayPath}`.
 
             1. Call `diff(path: "{safePath}"{baseArg})` to compare current cycles, type/edge deltas, and rule violations against the baseline.
@@ -128,7 +128,7 @@ public static class ArchLensPrompts
             {diStep}
 
             Summarize as a concise PR review verdict: **APPROVE** (verified diff against a pre-change baseline with 0 new errors/cycles/captive regressions), **REQUEST CHANGES** (listing each regression with `file:line` and concrete fix), or **INCONCLUSIVE** (no pre-change baseline available, listing current rule/DI findings).
-            """;
+            """);
     }
 
     [McpServerPrompt(Name = "investigate-dead-code")]
@@ -142,7 +142,7 @@ public static class ArchLensPrompts
         var displayPath = SanitizeInlineCode(path);
         var filterArg = string.IsNullOrWhiteSpace(filter) ? "" : $", filter: \"{EscapeArg(filter)}\"";
 
-        return $"""
+        return NormalizeLf($"""
             Conduct a safe dead-code triage in `{displayPath}`:
             1. Call `dead_code(path: "{safePath}", scope: "type"{filterArg})` and `dead_code(path: "{safePath}", scope: "method"{filterArg})`.
                - `dead_code` automatically scans test project references and splits test-only symbols out of `candidates` into `testOnlyCount` / `testOnlyCandidates`. Pass `includeTestOnly: true` if you also want to audit symbols referenced only by tests.
@@ -152,8 +152,11 @@ public static class ArchLensPrompts
                - **Verify reflection/framework usage** (public APIs, DTOs serialized via JSON/ORM, dynamically activated types)
                - **Unreachable islands** (mutually referencing dead clusters that should be removed together).
             3. For each candidate proposed for removal, double-check with `impact` (passing `includeMethods: true` for method candidates) that `totalTransitiveDependentsCount == 0` (or all dependents are inside the same dead island).
-            """;
+            """);
     }
+
+    private static string NormalizeLf(string text) =>
+        text.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
 
     private static void RequireNonEmpty(string? value, string paramName)
     {

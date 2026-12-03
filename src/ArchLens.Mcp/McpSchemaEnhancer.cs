@@ -97,6 +97,10 @@ internal static class McpSchemaEnhancer
                         {
                             arr.Add(v);
                         }
+                        if (IsNullableSchemaType(propObj))
+                        {
+                            arr.Add((JsonNode?)null);
+                        }
                         propObj["enum"] = arr;
                         modified = true;
                     }
@@ -110,6 +114,12 @@ internal static class McpSchemaEnhancer
             }
         }
     }
+
+    private static bool IsNullableSchemaType(JsonObject propObj) =>
+        propObj["type"] is JsonArray typeArr &&
+        typeArr.Any(t => t is JsonValue val &&
+                         val.TryGetValue<string>(out var s) &&
+                         string.Equals(s, "null", StringComparison.Ordinal));
 
     private static bool TryGetEnumValues(string toolName, string paramName, out string[] values)
     {

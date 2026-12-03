@@ -99,6 +99,13 @@ builder.Services
         filters.AddCallToolFilter(next => async (context, cancellationToken) =>
         {
             var toolName = context.Params?.Name ?? "tool";
+            if (feedbackOptions.Mode == FeedbackMode.Off &&
+                string.Equals(toolName, "give_feedback", StringComparison.Ordinal))
+            {
+                throw new ModelContextProtocol.McpProtocolException(
+                    $"Unknown tool '{toolName}'.",
+                    ModelContextProtocol.McpErrorCode.InvalidParams);
+            }
             if (context.Params?.Arguments is { Count: > 0 } providedArgs &&
                 toolAllowedParams.TryGetValue(toolName, out var allowedParams))
             {
