@@ -157,10 +157,11 @@ public static class ArchitectureTopologyInferrer
 
         var effectiveProdProjectCount = CountEffectiveProdProjects(prodProjects, prodTypes);
         var isSingleProject = effectiveProdProjectCount <= 1;
-        var isLibrarySolution = IsLibrarySolution(prodProjects, prodTypes, projectNodesByName, layers);
+        var (isLibrarySolution, isLibraryHeavy, hasCompanionTool) = AnalyzeLibraryTopology(
+            prodProjects, prodTypes, projectNodesByName, layers);
         var (recommendedPreset, rationale, notes, overrideIntraProjectCycles) = ChoosePreset(
             graph, metrics, prodProjects, prodTypes, rootNamespace, layers, vsaLayers,
-            distinctModules, distinctVsaSlices, isSingleProject, isLibrarySolution,
+            distinctModules, distinctVsaSlices, isSingleProject, isLibrarySolution, isLibraryHeavy, hasCompanionTool,
             excludePatterns, cognitiveThreshold, p95Cognitive);
 
         var effectiveLayers = recommendedPreset == "vertical-slice" ? vsaLayers : layers;
@@ -456,15 +457,60 @@ public static class ArchitectureTopologyInferrer
             }
         }
 
-        // Validate every emitted layer glob against actual production types so vacuous globs are never emitted.
+        // Drop Aspire infrastructure and vacuous prefixes before resolving parent/child overlaps.
+        foreach (var prefix in assignedPrefixes.Keys.ToList())
+        {
+            if (IsAspireInfrastructureName(prefix) ||
+                !prodTypes.Any(t => GlobMatcher.IsMatch(t.FullName, $"{prefix}.*")))
+            {
+                assignedPrefixes.Remove(prefix);
+            }
+        }
+
+        // Never emit a parent glob that overlaps a more-specific child glob in a different tier
+        // (e.g. Mapster.* in application alongside Mapster.Models.* in domain or Mapster.Adapters.* in infrastructure).
+        var validPrefixes = assignedPrefixes.Keys.ToList();
+        var conflictingParents = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var parent in validPrefixes)
+        {
+            var parentTier = assignedPrefixes[parent];
+            var parentDot = parent + ".";
+            if (validPrefixes.Any(child =>
+                    child.StartsWith(parentDot, StringComparison.OrdinalIgnoreCase) &&
+                    !assignedPrefixes[child].Equals(parentTier, StringComparison.OrdinalIgnoreCase)))
+            {
+                conflictingParents.Add(parent);
+            }
+        }
+        foreach (var parent in conflictingParents)
+        {
+            assignedPrefixes.Remove(parent);
+        }
+
+        // Collapse redundant child globs already covered by a surviving ancestor in the same tier.
+        var remainingPrefixes = assignedPrefixes.Keys.ToList();
+        var redundantChildren = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var parent in remainingPrefixes)
+        {
+            var parentTier = assignedPrefixes[parent];
+            var parentDot = parent + ".";
+            foreach (var child in remainingPrefixes)
+            {
+                if (child.StartsWith(parentDot, StringComparison.OrdinalIgnoreCase) &&
+                    assignedPrefixes[child].Equals(parentTier, StringComparison.OrdinalIgnoreCase))
+                {
+                    redundantChildren.Add(child);
+                }
+            }
+        }
+        foreach (var child in redundantChildren)
+        {
+            assignedPrefixes.Remove(child);
+        }
+
         foreach (var (prefix, tier) in assignedPrefixes)
         {
-            if (IsAspireInfrastructureName(prefix)) continue;
-            var pattern = $"{prefix}.*";
-            if (prodTypes.Any(t => GlobMatcher.IsMatch(t.FullName, pattern)))
-            {
-                tierPatterns[tier].Add(pattern);
-            }
+            tierPatterns[tier].Add($"{prefix}.*");
         }
 
         var result = new Dictionary<string, IReadOnlyList<string>>(StringComparer.OrdinalIgnoreCase);
@@ -642,27 +688,60 @@ public static class ArchitectureTopologyInferrer
         return null;
     }
 
-    private static bool IsLibrarySolution(
+    private static (bool IsLibrarySolution, bool IsLibraryHeavy, bool HasCompanionTool) AnalyzeLibraryTopology(
         IReadOnlyList<ProjectInfo> prodProjects,
         IReadOnlyList<CodeNode> prodTypes,
         Dictionary<string, CodeNode> projectNodesByName,
         IReadOnlyDictionary<string, IReadOnlyList<string>> layers)
     {
-        var hasExplicitOutputKind = prodProjects.Any(p =>
+        var effectiveProjects = prodProjects.Where(p => !IsAspireInfrastructureName(p.Name)).ToList();
+        if (effectiveProjects.Count == 0)
+        {
+            effectiveProjects = prodProjects.ToList();
+        }
+
+        var hasExplicitOutputKind = effectiveProjects.Any(p =>
             projectNodesByName.TryGetValue(p.Name, out var pn) &&
             pn.Metadata is not null &&
             pn.Metadata.ContainsKey("outputKind"));
 
-        var hasAnyExe = prodProjects.Any(p =>
+        var exeProjects = new List<ProjectInfo>();
+        var companionToolExeCount = 0;
+        var reusableLibCount = 0;
+
+        foreach (var p in effectiveProjects)
         {
             projectNodesByName.TryGetValue(p.Name, out var pn);
             var types = prodTypes.Where(t => t.ProjectName.Equals(p.Name, StringComparison.OrdinalIgnoreCase)).ToList();
-            return IsExecutableProject(p, pn, types);
-        });
+            if (IsExecutableProject(p, pn, types))
+            {
+                exeProjects.Add(p);
+                if (IsCompanionToolProject(p, pn))
+                {
+                    companionToolExeCount++;
+                }
+            }
+            else if (IsReusableLibraryProject(pn, types))
+            {
+                reusableLibCount++;
+            }
+        }
+
+        var hasAnyExe = exeProjects.Count > 0;
+        var allExesAreCompanionTools = hasAnyExe && companionToolExeCount == exeProjects.Count;
+        var majorityReusableLibraries = effectiveProjects.Count > 0 &&
+                                        reusableLibCount > 0 &&
+                                        reusableLibCount * 2 >= effectiveProjects.Count;
+        var isLibraryHeavy = majorityReusableLibraries || (!hasAnyExe && hasExplicitOutputKind && effectiveProjects.Count > 0);
+
+        if (majorityReusableLibraries && (!hasAnyExe || allExesAreCompanionTools))
+        {
+            return (true, true, allExesAreCompanionTools);
+        }
 
         if (hasAnyExe)
         {
-            return false;
+            return (false, isLibraryHeavy, allExesAreCompanionTools);
         }
 
         if (!hasExplicitOutputKind)
@@ -670,15 +749,33 @@ public static class ArchitectureTopologyInferrer
             // Synthetic or metadata-light graphs: only assume library when there is no presentation tier and fewer than 2 layers.
             if (layers.ContainsKey("presentation") || layers.Count >= 2)
             {
-                return false;
+                return (false, isLibraryHeavy, false);
             }
-            return prodProjects.Count >= 1 && !prodTypes.Any(t => EntryPointDetectors.HasMetadataFlag(t, "isEntryPointMain"));
+            var isLib = effectiveProjects.Count >= 1 && !prodTypes.Any(t => EntryPointDetectors.HasMetadataFlag(t, "isEntryPointMain"));
+            return (isLib, isLib || isLibraryHeavy, false);
         }
 
         // All production projects explicitly have non-EXE outputKind (ClassLibrary):
         // recommend library unless the solution clearly follows a full 3+ tier Clean Architecture layout.
-        return layers.Count < 3;
+        return (layers.Count < 3, isLibraryHeavy, false);
     }
+
+    private static bool IsCompanionToolProject(ProjectInfo proj, CodeNode? projNode)
+    {
+        if (projNode is not null && EntryPointDetectors.HasMetadataFlag(projNode, "isPackAsTool"))
+        {
+            return true;
+        }
+
+        return proj.Name.EndsWith(".Tool", StringComparison.OrdinalIgnoreCase) ||
+               proj.Name.EndsWith(".Tools", StringComparison.OrdinalIgnoreCase) ||
+               proj.Name.Equals("Tool", StringComparison.OrdinalIgnoreCase) ||
+               proj.Name.Equals("Tools", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsReusableLibraryProject(CodeNode? projNode, IReadOnlyList<CodeNode> projTypes) =>
+        (projNode is not null && EntryPointDetectors.HasMetadataFlag(projNode, "isReusableLibrary")) ||
+        projTypes.Any(t => EntryPointDetectors.HasMetadataFlag(t, "isReusableLibrary"));
 
     private static bool IsExecutableProject(ProjectInfo proj, CodeNode? projNode, IReadOnlyList<CodeNode> projTypes)
     {
@@ -821,7 +918,7 @@ public static class ArchitectureTopologyInferrer
         return canonicalTierCount >= 3;
     }
 
-    private static (bool HasActiveBoundaryRule, int ForbidViolationCount) SimulatePresetBoundaryRules(
+    private static (bool HasActiveBoundaryRule, int ForbidViolationCount, int SameProjectForbidViolationCount) SimulatePresetBoundaryRules(
         CodeGraph graph,
         IReadOnlyDictionary<string, NodeMetrics> metrics,
         string preset,
@@ -836,6 +933,7 @@ public static class ArchitectureTopologyInferrer
 
         var hasActiveBoundaryRule = false;
         var forbidViolationCount = 0;
+        var sameProjectForbidViolationCount = 0;
         foreach (var rule in rules)
         {
             switch (rule)
@@ -844,7 +942,17 @@ public static class ArchitectureTopologyInferrer
                     if (forbid.CountMatchedSourceSymbols(graph) > 0 && forbid.CountMatchedTargetSymbols(graph) > 0)
                     {
                         hasActiveBoundaryRule = true;
-                        forbidViolationCount += forbid.Evaluate(graph, metrics).Count();
+                        foreach (var v in forbid.Evaluate(graph, metrics))
+                        {
+                            forbidViolationCount++;
+                            var srcNode = v.NodeId is not null ? graph.FindNode(v.NodeId) : null;
+                            var tgtNode = v.TargetNodeId is not null ? graph.FindNode(v.TargetNodeId) : null;
+                            if (!string.IsNullOrWhiteSpace(srcNode?.ProjectName) &&
+                                string.Equals(srcNode.ProjectName, tgtNode?.ProjectName, StringComparison.OrdinalIgnoreCase))
+                            {
+                                sameProjectForbidViolationCount++;
+                            }
+                        }
                     }
                     break;
                 case AllowOnlyDependenciesRule allowOnly:
@@ -862,7 +970,7 @@ public static class ArchitectureTopologyInferrer
             }
         }
 
-        return (hasActiveBoundaryRule, forbidViolationCount);
+        return (hasActiveBoundaryRule, forbidViolationCount, sameProjectForbidViolationCount);
     }
 
     private static (string Preset, string Rationale, List<string> Notes, bool OverrideIntraProjectCycles) ChoosePreset(
@@ -877,6 +985,8 @@ public static class ArchitectureTopologyInferrer
         int distinctVsaSlices,
         bool isSingleProject,
         bool isLibrarySolution,
+        bool isLibraryHeavy,
+        bool hasCompanionTool,
         IReadOnlyList<string> excludePatterns,
         int cognitiveThreshold,
         int p95Cognitive)
@@ -893,7 +1003,7 @@ public static class ArchitectureTopologyInferrer
 
         if (distinctModules >= 2)
         {
-            var (hasActive, _) = SimulatePresetBoundaryRules(graph, metrics, "modular-monolith", rootNamespace, layers, excludePatterns);
+            var (hasActive, _, _) = SimulatePresetBoundaryRules(graph, metrics, "modular-monolith", rootNamespace, layers, excludePatterns);
             if (hasActive)
             {
                 return (
@@ -909,7 +1019,7 @@ public static class ArchitectureTopologyInferrer
             HasMultiProjectCleanStack(prodTypes, layers, isSingleProject);
         if (distinctVsaSlices >= 2 && !hasFullCleanStack)
         {
-            var (hasActive, _) = SimulatePresetBoundaryRules(graph, metrics, "vertical-slice", rootNamespace, vsaLayers, excludePatterns);
+            var (hasActive, _, _) = SimulatePresetBoundaryRules(graph, metrics, "vertical-slice", rootNamespace, vsaLayers, excludePatterns);
             if (hasActive)
             {
                 return (
@@ -922,10 +1032,14 @@ public static class ArchitectureTopologyInferrer
 
         if (isLibrarySolution)
         {
-            notes.Add("All production projects are reusable class libraries (no production executable host); omitting app-layer boundary rules to avoid vacuous rules.");
+            notes.Add(hasCompanionTool
+                ? "Production projects are predominantly reusable NuGet class libraries with companion CLI tool(s); omitting app-layer boundary rules to avoid false-positive layer violations."
+                : "All production projects are reusable class libraries (no production executable host); omitting app-layer boundary rules to avoid vacuous rules.");
             return (
                 "library",
-                $"Detected reusable class library/SDK topology ({Math.Max(1, prodProjects.Count)} project(s), {prodTypes.Count} type(s), no app host EXE); recommending 'library' preset (cycles, calibrated complexity, god-class, LCOM4, I* naming).",
+                hasCompanionTool
+                    ? $"Detected multi-package reusable library suite with companion tool(s) ({Math.Max(1, prodProjects.Count)} project(s), {prodTypes.Count} type(s)); recommending 'library' preset (cycles, calibrated complexity, god-class, LCOM4, I* naming)."
+                    : $"Detected reusable class library/SDK topology ({Math.Max(1, prodProjects.Count)} project(s), {prodTypes.Count} type(s), no app host EXE); recommending 'library' preset (cycles, calibrated complexity, god-class, LCOM4, I* naming).",
                 notes,
                 false);
         }
@@ -933,7 +1047,7 @@ public static class ArchitectureTopologyInferrer
         if (layers.Count >= 2)
         {
             var hasCanonicalStack = HasThreeOrMoreCanonicalCleanLayers(layers);
-            var (hasActiveBoundary, forbidViolations) = SimulatePresetBoundaryRules(
+            var (hasActiveBoundary, forbidViolations, sameProjectForbidViolations) = SimulatePresetBoundaryRules(
                 graph, metrics, "clean-architecture", rootNamespace, layers, excludePatterns);
 
             if (isSingleProject)
@@ -960,11 +1074,9 @@ public static class ArchitectureTopologyInferrer
                     false);
             }
 
-            var hasViolationStorm = !hasCanonicalStack &&
-                forbidViolations >= 15 &&
-                forbidViolations >= Math.Max(15, (int)Math.Ceiling(prodTypes.Count * 0.25));
+            var hasBrokenCleanRules = sameProjectForbidViolations > 0 || forbidViolations >= 5;
 
-            if (hasActiveBoundary && !hasViolationStorm)
+            if (hasActiveBoundary && !hasBrokenCleanRules)
             {
                 var layerList = string.Join(", ", layers.Keys);
                 return (
@@ -974,9 +1086,20 @@ public static class ArchitectureTopologyInferrer
                     false);
             }
 
-            if (hasViolationStorm)
+            if (hasBrokenCleanRules)
             {
-                notes.Add($"Heuristic Clean Architecture layer mapping triggered {forbidViolations} immediate dependency violation(s); falling back to 'minimal' until custom layers are configured.");
+                var fallbackPreset = isLibraryHeavy ? "library" : "minimal";
+                var reasonDetail = sameProjectForbidViolations > 0
+                    ? $"{forbidViolations} immediate dependency violation(s) ({sameProjectForbidViolations} within the same project)"
+                    : $"{forbidViolations} immediate dependency violation(s)";
+                notes.Add($"Heuristic Clean Architecture layer mapping triggered {reasonDetail}; falling back to '{fallbackPreset}' until custom layers are configured.");
+                return (
+                    fallbackPreset,
+                    fallbackPreset == "library"
+                        ? $"Detected a library-heavy multi-project repository ({Math.Max(1, prodProjects.Count)} project(s), {prodTypes.Count} type(s)) whose namespaces do not match strict Clean Architecture layers; recommending 'library' preset."
+                        : $"Detected a multi-project application ({Math.Max(1, prodProjects.Count)} project(s), {prodTypes.Count} type(s)) whose namespaces do not match strict Clean Architecture layers; recommending 'minimal' preset.",
+                    notes,
+                    false);
             }
         }
 

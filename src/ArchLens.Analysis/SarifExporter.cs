@@ -246,6 +246,14 @@ public static class SarifExporter
         @"(?<![A-Za-z0-9_.:-])(?:file://)?/(?:home|Users)/[^/\s\r\n'""\):;,]+",
         RegexOptions.Compiled);
 
+    private static readonly Regex RedactedQuotedPathRegex = new(
+        @"(?<quote>['""])<user-home>/(?<rest>[^'""\r\n]+)\k<quote>",
+        RegexOptions.Compiled);
+
+    private static readonly Regex RedactedUnquotedPathRegex = new(
+        @"<user-home>/(?<rest>[^\s'""\r\n]+)",
+        RegexOptions.Compiled);
+
     private static string SanitizeNotificationMessage(string message)
     {
         var sanitized = WindowsUserHomeWithSepRegex.Replace(message, "<user-home>/");
@@ -266,6 +274,16 @@ public static class SarifExporter
             sanitized = sanitized.Replace(fwdHome + "/", "<user-home>/", cmp);
             sanitized = sanitized.Replace(trimmedHome, "<user-home>", cmp);
             sanitized = sanitized.Replace(fwdHome, "<user-home>", cmp);
+        }
+
+        if (sanitized.Contains("<user-home>/", StringComparison.Ordinal))
+        {
+            sanitized = RedactedQuotedPathRegex.Replace(
+                sanitized,
+                m => $"{m.Groups["quote"].Value}<user-home>/{m.Groups["rest"].Value.Replace('\\', '/')}{m.Groups["quote"].Value}");
+            sanitized = RedactedUnquotedPathRegex.Replace(
+                sanitized,
+                m => $"<user-home>/{m.Groups["rest"].Value.Replace('\\', '/')}");
         }
 
         return sanitized;

@@ -1082,22 +1082,16 @@ public sealed class ArchitectureAnalyzerService
                         MatchesTypeOrNamespaceInFile(d))
             .ToList();
 
-        var afterSeverity = matchingScope
-            .Where(d => !minSeverity.HasValue || d.Severity >= minSeverity.Value)
-            .ToList();
-
-        var hiddenBySeverity = matchingScope.Count - afterSeverity.Count;
-
         var afterExcludes = excludeRuleSet is { Count: > 0 }
-            ? afterSeverity.Where(d => !excludeRuleSet.Contains(d.Id)).ToList()
-            : afterSeverity;
+            ? matchingScope.Where(d => !excludeRuleSet.Contains(d.Id)).ToList()
+            : matchingScope;
 
         var filteredOutByProfile = 0;
-        List<AnalyzerDiagnostic> afterProfile;
+        List<AnalyzerDiagnostic> matchingProfile;
         if (normalizedProfile == "architectural")
         {
             var trimmedFilter = filterPattern?.Trim();
-            afterProfile = new List<AnalyzerDiagnostic>(afterExcludes.Count);
+            matchingProfile = new List<AnalyzerDiagnostic>(afterExcludes.Count);
             foreach (var d in afterExcludes)
             {
                 var isExplicitlyRequested = !string.IsNullOrWhiteSpace(trimmedFilter) &&
@@ -1115,7 +1109,7 @@ public sealed class ArchitectureAnalyzerService
 
                 if (isExplicitlyRequested || isCurated || d.Severity == RuleSeverity.Error || !isBuiltInMicrosoftRule)
                 {
-                    afterProfile.Add(d);
+                    matchingProfile.Add(d);
                 }
                 else
                 {
@@ -1125,17 +1119,23 @@ public sealed class ArchitectureAnalyzerService
         }
         else
         {
-            afterProfile = afterExcludes;
+            matchingProfile = afterExcludes;
         }
 
+        var afterSeverity = matchingProfile
+            .Where(d => !minSeverity.HasValue || d.Severity >= minSeverity.Value)
+            .ToList();
+
+        var hiddenBySeverity = matchingProfile.Count - afterSeverity.Count;
+
         var filtered = normalizedProfile == "architectural"
-            ? afterProfile
+            ? afterSeverity
                 .OrderByDescending(d => d.Severity)
                 .ThenByDescending(d => ArchitecturalCuratedRules.Contains(d.Id))
                 .ThenBy(d => d.Id, StringComparer.Ordinal)
                 .ThenBy(d => d.Location?.FilePath, StringComparer.Ordinal)
                 .ToList()
-            : afterProfile
+            : afterSeverity
                 .OrderByDescending(d => d.Severity)
                 .ThenBy(d => d.Id, StringComparer.Ordinal)
                 .ThenBy(d => d.Location?.FilePath, StringComparer.Ordinal)
@@ -1158,7 +1158,7 @@ public sealed class ArchitectureAnalyzerService
         {
             note = $"0 diagnostics matched filter '{filterPattern}' (out of {inScopeBeforeFilter.Count} in scope; filter matches rule ID, project name, file path, or owning type/namespace).";
         }
-        else if (filtered.Count == 0 && filteredOutByProfile > 0)
+        else if (filtered.Count == 0 && matchingProfile.Count == 0 && filteredOutByProfile > 0)
         {
             note = $"0 diagnostics matched profile='architectural' ({filteredOutByProfile} noisy or non-architectural diagnostic(s) filtered out). Pass profile='all' to inspect all diagnostics.";
         }

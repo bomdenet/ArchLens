@@ -1042,13 +1042,24 @@ public sealed class DeadCodeAnalyzer
         // "auto": treat a solution as "app" when it has a production executable project (excluding
         // test/playground/sample/benchmark harnesses that live alongside reusable class libraries),
         // while still exempting public APIs of reusable libraries inside hybrid solutions.
+        // Multi-package reusable library suites whose only EXE(s) are companion CLI tools
+        // (<PackAsTool>true</PackAsTool> or *.Tool/*.Tools) resolve to "lib" (PublicLibraryApi still
+        // skips ConsoleApplication EXEs, so dead code in the companion tool itself is still detected).
         var projectNodes = graph.GetNodes(NodeKind.Project).ToList();
-        var hasExecutableProject = projectNodes.Any(p =>
-            !IsAuxiliaryExecutableProject(p) &&
-            p.Metadata is not null &&
-            p.Metadata.TryGetValue("outputKind", out var ok) &&
-            (ok.Equals("ConsoleApplication", StringComparison.OrdinalIgnoreCase) ||
-             ok.Equals("WindowsApplication", StringComparison.OrdinalIgnoreCase)));
+        var nonAuxProjects = projectNodes.Where(p => !IsAuxiliaryExecutableProject(p)).ToList();
+        var exeProjects = nonAuxProjects.Where(IsExecutableProjectNode).ToList();
+        var hasExecutableProject = exeProjects.Count > 0;
+
+        if (hasExecutableProject && exeProjects.All(IsCompanionToolProjectNode))
+        {
+            var reusableLibCount = nonAuxProjects.Count(p =>
+                !IsExecutableProjectNode(p) &&
+                EntryPointDetectors.HasMetadataFlag(p, "isReusableLibrary"));
+            if (reusableLibCount > 0 && reusableLibCount * 2 >= nonAuxProjects.Count)
+            {
+                return ("lib", true, true, false);
+            }
+        }
 
         if (!hasExecutableProject && projectNodes.Count == 0)
         {
@@ -1064,6 +1075,19 @@ public sealed class DeadCodeAnalyzer
             ? ("app", false, true, true)
             : ("lib", true, true, false);
     }
+
+    private static bool IsExecutableProjectNode(CodeNode projectNode) =>
+        projectNode.Metadata is not null &&
+        projectNode.Metadata.TryGetValue("outputKind", out var ok) &&
+        (ok.Equals("ConsoleApplication", StringComparison.OrdinalIgnoreCase) ||
+         ok.Equals("WindowsApplication", StringComparison.OrdinalIgnoreCase));
+
+    private static bool IsCompanionToolProjectNode(CodeNode projectNode) =>
+        EntryPointDetectors.HasMetadataFlag(projectNode, "isPackAsTool") ||
+        projectNode.Name.EndsWith(".Tool", StringComparison.OrdinalIgnoreCase) ||
+        projectNode.Name.EndsWith(".Tools", StringComparison.OrdinalIgnoreCase) ||
+        projectNode.Name.Equals("Tool", StringComparison.OrdinalIgnoreCase) ||
+        projectNode.Name.Equals("Tools", StringComparison.OrdinalIgnoreCase);
 
     private static bool IsAuxiliaryExecutableProject(CodeNode projectNode)
     {
@@ -1096,11 +1120,19 @@ public sealed class DeadCodeAnalyzer
                name.Equals("Benchmark", StringComparison.OrdinalIgnoreCase) ||
                name.Equals("Samples", StringComparison.OrdinalIgnoreCase) ||
                name.Equals("Sample", StringComparison.OrdinalIgnoreCase) ||
+               name.Equals("Examples", StringComparison.OrdinalIgnoreCase) ||
+               name.Equals("Example", StringComparison.OrdinalIgnoreCase) ||
                name.Equals("Playground", StringComparison.OrdinalIgnoreCase) ||
+               name.StartsWith("Sample.", StringComparison.OrdinalIgnoreCase) ||
+               name.StartsWith("Samples.", StringComparison.OrdinalIgnoreCase) ||
+               name.StartsWith("Example.", StringComparison.OrdinalIgnoreCase) ||
+               name.StartsWith("Examples.", StringComparison.OrdinalIgnoreCase) ||
                name.EndsWith(".Playground", StringComparison.OrdinalIgnoreCase) ||
                name.EndsWith(".Demo", StringComparison.OrdinalIgnoreCase) ||
                name.EndsWith(".Sample", StringComparison.OrdinalIgnoreCase) ||
                name.EndsWith(".Samples", StringComparison.OrdinalIgnoreCase) ||
+               name.EndsWith(".Example", StringComparison.OrdinalIgnoreCase) ||
+               name.EndsWith(".Examples", StringComparison.OrdinalIgnoreCase) ||
                name.EndsWith(".Benchmark", StringComparison.OrdinalIgnoreCase) ||
                name.EndsWith(".Benchmarks", StringComparison.OrdinalIgnoreCase);
     }

@@ -646,7 +646,8 @@ public sealed class PublicApiEntryPointDetector(bool reusableLibrariesOnly = fal
             return false;
         }
 
-        var outputKind = node.Metadata?.GetValueOrDefault("outputKind");
+        var outputKind = node.Metadata?.GetValueOrDefault("outputKind")
+            ?? FindProjectNode(node.ProjectName, graph)?.Metadata?.GetValueOrDefault("outputKind");
         if (string.Equals(outputKind, "ConsoleApplication", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(outputKind, "WindowsApplication", StringComparison.OrdinalIgnoreCase))
         {
@@ -687,19 +688,56 @@ public sealed class PublicApiEntryPointDetector(bool reusableLibrariesOnly = fal
             return true;
         }
 
-        if (!string.IsNullOrWhiteSpace(node.ProjectName))
+        var projNode = FindProjectNode(node.ProjectName, graph);
+        if (projNode is not null && EntryPointDetectors.HasMetadataFlag(projNode, "isReusableLibrary"))
         {
-            foreach (var proj in graph.GetNodes(NodeKind.Project))
+            return true;
+        }
+
+        var parentId = node.ContainingTypeId;
+        var guard = 0;
+        while (parentId is not null && guard++ < 16)
+        {
+            var parent = graph.FindNode(parentId);
+            if (parent is null)
             {
-                if (string.Equals(proj.Name, node.ProjectName, StringComparison.Ordinal) &&
-                    EntryPointDetectors.HasMetadataFlag(proj, "isReusableLibrary"))
-                {
-                    return true;
-                }
+                break;
             }
+
+            if (EntryPointDetectors.HasMetadataFlag(parent, "isReusableLibrary"))
+            {
+                return true;
+            }
+
+            parentId = parent.ContainingTypeId;
         }
 
         return false;
+    }
+
+    private static CodeNode? FindProjectNode(string projectName, CodeGraph graph)
+    {
+        if (string.IsNullOrWhiteSpace(projectName))
+        {
+            return null;
+        }
+
+        var direct = graph.FindNode($"project:{projectName}") ?? graph.FindNode($"proj:{projectName}");
+        if (direct is { Kind: NodeKind.Project })
+        {
+            return direct;
+        }
+
+        foreach (var proj in graph.GetNodes(NodeKind.Project))
+        {
+            if (string.Equals(proj.ProjectName, projectName, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(proj.Name, projectName, StringComparison.OrdinalIgnoreCase))
+            {
+                return proj;
+            }
+        }
+
+        return null;
     }
 
     private static bool IsExternallyVisible(AccessibilityKind accessibility) =>
