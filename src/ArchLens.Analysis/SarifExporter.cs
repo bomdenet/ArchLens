@@ -4,6 +4,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 using ArchLens.Model;
 
 namespace ArchLens.Analysis;
@@ -183,14 +184,20 @@ public static class SarifExporter
         var notifications = new List<SarifNotification>();
         if (toolErrors is not null)
         {
-            foreach (var err in toolErrors.Where(e => !string.IsNullOrWhiteSpace(e)).Distinct(StringComparer.Ordinal))
+            foreach (var err in toolErrors
+                .Where(e => !string.IsNullOrWhiteSpace(e))
+                .Select(SanitizeNotificationMessage)
+                .Distinct(StringComparer.Ordinal))
             {
                 notifications.Add(new SarifNotification(Level: "error", Message: new SarifMessage(err)));
             }
         }
         if (toolWarnings is not null)
         {
-            foreach (var warn in toolWarnings.Where(w => !string.IsNullOrWhiteSpace(w)).Distinct(StringComparer.Ordinal))
+            foreach (var warn in toolWarnings
+                .Where(w => !string.IsNullOrWhiteSpace(w))
+                .Select(SanitizeNotificationMessage)
+                .Distinct(StringComparer.Ordinal))
             {
                 notifications.Add(new SarifNotification(Level: "warning", Message: new SarifMessage(warn)));
             }
@@ -221,6 +228,47 @@ public static class SarifExporter
             ]);
 
         return JsonSerializer.Serialize(log, JsonOptions);
+    }
+
+    private static readonly Regex WindowsUserHomeWithSepRegex = new(
+        @"(?:file:///)?[A-Za-z]:[\\/]Users[\\/][^\\/\r\n'""]+?[\\/]",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex WindowsUserHomeBareRegex = new(
+        @"(?:file:///)?[A-Za-z]:[\\/]Users[\\/][^\\/\s\r\n'""\):;,]+",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex PosixUserHomeWithSepRegex = new(
+        @"(?<![A-Za-z0-9_.:-])(?:file://)?/(?:home|Users)/[^/\r\n'""]+?/",
+        RegexOptions.Compiled);
+
+    private static readonly Regex PosixUserHomeBareRegex = new(
+        @"(?<![A-Za-z0-9_.:-])(?:file://)?/(?:home|Users)/[^/\s\r\n'""\):;,]+",
+        RegexOptions.Compiled);
+
+    private static string SanitizeNotificationMessage(string message)
+    {
+        var sanitized = WindowsUserHomeWithSepRegex.Replace(message, "<user-home>/");
+        sanitized = WindowsUserHomeBareRegex.Replace(sanitized, "<user-home>");
+        sanitized = PosixUserHomeWithSepRegex.Replace(sanitized, "<user-home>/");
+        sanitized = PosixUserHomeBareRegex.Replace(sanitized, "<user-home>");
+
+        var currentUserHome = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        if (!string.IsNullOrWhiteSpace(currentUserHome) && currentUserHome.Length >= 4)
+        {
+            var trimmedHome = currentUserHome.TrimEnd('/', '\\');
+            var fwdHome = trimmedHome.Replace('\\', '/');
+            var cmp = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal;
+            sanitized = sanitized.Replace(trimmedHome + "\\", "<user-home>/", cmp);
+            sanitized = sanitized.Replace(trimmedHome + "/", "<user-home>/", cmp);
+            sanitized = sanitized.Replace(fwdHome + "/", "<user-home>/", cmp);
+            sanitized = sanitized.Replace(trimmedHome, "<user-home>", cmp);
+            sanitized = sanitized.Replace(fwdHome, "<user-home>", cmp);
+        }
+
+        return sanitized;
     }
 
     private static string? ExtractViolationProjectName(RuleViolation v, bool isAnalyzerBridge)

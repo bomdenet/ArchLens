@@ -17,10 +17,10 @@ public static class ArchitecturePresets
     private static readonly IReadOnlyDictionary<string, IReadOnlyList<string>> DefaultLayerAliases =
         new Dictionary<string, IReadOnlyList<string>>(StringComparer.OrdinalIgnoreCase)
         {
-            ["Domain"] = ["Domain", "Core", "Model", "Models", "Entities"],
+            ["Domain"] = ["Domain", "Core", "ApplicationCore", "Model", "Models", "Entities"],
             ["Application"] = ["Application", "UseCases", "AppServices"],
             ["Infrastructure"] = ["Infrastructure", "Persistence", "Data", "Storage", "Adapters", "Clients", "External"],
-            ["Presentation"] = ["Presentation", "Web", "Api", "App", "Ui", "Shell", "Cli", "Host", "Server", "Bot", "Endpoints", "Pages", "Mcp"],
+            ["Presentation"] = ["Presentation", "Web", "Api", "PublicApi", "WebApi", "App", "Ui", "Shell", "Cli", "Host", "Server", "Bot", "Endpoints", "Pages", "Mcp"],
             ["Features"] = ["Features", "Pages", "Endpoints"]
         };
 
@@ -180,84 +180,129 @@ public static class ArchitecturePresets
         IReadOnlyDictionary<string, IReadOnlyList<string>>? layerMapping,
         IReadOnlyList<string>? excludePatterns)
     {
+        var hasExplicitLayers = layerMapping is { Count: > 0 };
+        var hasExplicitDomain = HasExplicitLayerOverride(layerMapping, "Domain");
+        var hasExplicitApp = HasExplicitLayerOverride(layerMapping, "Application");
+        var hasExplicitInfra = HasExplicitLayerOverride(layerMapping, "Infrastructure");
+        var hasExplicitPres = HasExplicitLayerOverride(layerMapping, "Presentation");
+        var hasExplicitOuter = hasExplicitInfra || hasExplicitPres;
+
+        // Omit CLEAN-002 (or CLEAN-001) when explicit layers: defines a 2/3-tier Clean Architecture
+        // that intentionally omits a separate Application (or Domain) layer, preventing vacuous warnings.
+        var includeClean001 = !(hasExplicitLayers && hasExplicitApp && hasExplicitOuter && !hasExplicitDomain);
+        var includeClean002 = !(hasExplicitLayers && hasExplicitDomain && hasExplicitOuter && !hasExplicitApp);
+
         var domainPatterns = LayerPatterns(root, layerMapping, "Domain");
         var appPatterns = LayerPatterns(root, layerMapping, "Application");
-        var outerFromDomain = LayerPatterns(root, layerMapping, "Application", "Infrastructure", "Presentation");
-        var outerFromApp = LayerPatterns(root, layerMapping, "Infrastructure", "Presentation");
+
+        var outerFromDomainLayers = new List<string>(3);
+        if (!hasExplicitLayers || hasExplicitApp || !hasExplicitOuter) outerFromDomainLayers.Add("Application");
+        if (!hasExplicitLayers || hasExplicitInfra || !hasExplicitPres) outerFromDomainLayers.Add("Infrastructure");
+        if (!hasExplicitLayers || hasExplicitPres || !hasExplicitInfra) outerFromDomainLayers.Add("Presentation");
+        var outerFromDomain = LayerPatterns(root, layerMapping, [.. outerFromDomainLayers]);
+
+        var outerFromAppLayers = new List<string>(2);
+        if (!hasExplicitLayers || hasExplicitInfra || !hasExplicitPres) outerFromAppLayers.Add("Infrastructure");
+        if (!hasExplicitLayers || hasExplicitPres || !hasExplicitInfra) outerFromAppLayers.Add("Presentation");
+        var outerFromApp = LayerPatterns(root, layerMapping, [.. outerFromAppLayers]);
 
         // Avoid misclassifying nested Models/Entities subfolders inside outer layers (e.g. Application.Common.Models) as Domain
         // unless the user explicitly mapped 'domain' in layers:.
-        var domainHasExplicitOverride = HasExplicitLayerOverride(layerMapping, "Domain");
-        var clean001Excludes = domainHasExplicitOverride
+        var clean001Excludes = hasExplicitDomain
             ? excludePatterns
             : MergePatterns(excludePatterns, BuildOuterLayerSubfolderExclusions(root));
 
         // Avoid misclassifying root-prefixed Domain namespaces (e.g. App.Domain.*) as Presentation ('App.*') in CLEAN-002.
-        var outerHasExplicitOverride = HasExplicitLayerOverride(layerMapping, "Infrastructure") ||
-                                       HasExplicitLayerOverride(layerMapping, "Presentation");
-        var clean002ExcludeTo = outerHasExplicitOverride ? null : domainPatterns;
+        var clean002ExcludeTo = hasExplicitOuter ? null : domainPatterns;
 
-        return
-        [
-            new ForbidDependencyRule(
+        var rules = new List<IArchitectureRule>(7);
+        if (includeClean001)
+        {
+            rules.Add(new ForbidDependencyRule(
                 "CLEAN-001", "Domain must not depend on outer layers",
                 "Domain layer must remain pure with zero references to Application, Infrastructure, Persistence, Web, or Api.",
                 RuleSeverity.Error,
                 domainPatterns,
                 outerFromDomain,
-                excludeFromPatterns: clean001Excludes),
+                excludeFromPatterns: clean001Excludes));
+        }
 
-            new ForbidDependencyRule(
+        if (includeClean002)
+        {
+            rules.Add(new ForbidDependencyRule(
                 "CLEAN-002", "Application must not depend on Infrastructure or Presentation",
                 "Application use cases should depend only on Domain abstractions, never concrete Infrastructure or Web/UI layers.",
                 RuleSeverity.Error,
                 appPatterns,
                 outerFromApp,
                 excludeFromPatterns: excludePatterns,
-                excludeToPatterns: clean002ExcludeTo),
+                excludeToPatterns: clean002ExcludeTo));
+        }
 
-            new NoCyclesRule("CLEAN-003", "No project dependency cycles", "Projects must form a DAG.", RuleSeverity.Error, NodeKind.Project),
-            new NoCyclesRule("CLEAN-004", "No cross-project namespace dependency cycles", "Cross-project namespaces must form a DAG (excludes EF migrations and parent-child hierarchies).", RuleSeverity.Warning, NodeKind.Namespace, GlobalTargetPattern(root), excludeMigrations: true, crossProjectOnly: true, excludeParentChild: true),
-            new NoCaptiveDependenciesRule("CLEAN-005", "No captive DI dependencies", "Singletons must not capture Scoped dependencies.", RuleSeverity.Error),
-            new MaxMetricRule("CLEAN-006", "Keep cognitive complexity readable", "Methods should keep cognitive complexity <= 30.", RuleSeverity.Warning, "max_method_cognitive_complexity", 30, GlobalTargetPattern(root), excludePatterns: excludePatterns),
-            new MaxMetricRule("CLEAN-007", "Prevent low-cohesion classes", "Classes should keep LCOM4 <= 3 (excludes EF DbContext/Migrations).", RuleSeverity.Warning, "lcom4", 3, GlobalTargetPattern(root), excludePatterns: excludePatterns)
-        ];
+        rules.Add(new NoCyclesRule("CLEAN-003", "No project dependency cycles", "Projects must form a DAG.", RuleSeverity.Error, NodeKind.Project));
+        rules.Add(new NoCyclesRule("CLEAN-004", "No cross-project namespace dependency cycles", "Cross-project namespaces must form a DAG (excludes EF migrations and parent-child hierarchies).", RuleSeverity.Warning, NodeKind.Namespace, GlobalTargetPattern(root), excludeMigrations: true, crossProjectOnly: true, excludeParentChild: true));
+        rules.Add(new NoCaptiveDependenciesRule("CLEAN-005", "No captive DI dependencies", "Singletons must not capture Scoped dependencies.", RuleSeverity.Error));
+        rules.Add(new MaxMetricRule("CLEAN-006", "Keep cognitive complexity readable", "Methods should keep cognitive complexity <= 30.", RuleSeverity.Warning, "max_method_cognitive_complexity", 30, GlobalTargetPattern(root), excludePatterns: excludePatterns));
+        rules.Add(new MaxMetricRule("CLEAN-007", "Prevent low-cohesion classes", "Classes should keep LCOM4 <= 3 (excludes EF DbContext/Migrations).", RuleSeverity.Warning, "lcom4", 3, GlobalTargetPattern(root), excludePatterns: excludePatterns));
+        return rules;
     }
 
     private static IReadOnlyList<IArchitectureRule> CreateVerticalSliceRules(
         string? root,
         IReadOnlyDictionary<string, IReadOnlyList<string>>? layerMapping,
-        IReadOnlyList<string>? excludePatterns) =>
-    [
-        new SliceIsolationRule(
-            "VSA-001", "Vertical slices must remain isolated",
-            "Types in *.Features/Pages/Endpoints.<SliceA>.* must not directly depend on peer slice internals (only .Contracts/.Shared/.Public).",
-            RuleSeverity.Error,
-            segmentMarkers: ["Features", "Pages", "Endpoints"],
-            allowedPublicSubNamespaces: ["Contracts", "Public", "Shared", "Events", "Abstractions"],
-            rootNamespace: root,
-            excludePatterns: excludePatterns),
+        IReadOnlyList<string>? excludePatterns)
+    {
+        var featurePatterns = VsaFeaturePatterns(root, layerMapping);
+        var sliceMarkers = VsaSliceMarkers(layerMapping);
 
-        new ForbidDependencyRule(
-            "VSA-002", "Shared/Common kernel must not depend on Features",
-            "Shared kernel code cannot reference individual feature slices.",
-            RuleSeverity.Error,
-            LayerPatterns(root, layerMapping, "Shared"),
-            LayerPatterns(root, layerMapping, "Features"),
-            excludeFromPatterns: excludePatterns),
+        var hasExplicitVsaLayers = layerMapping is { Count: > 0 } &&
+            (HasExplicitLayerOverride(layerMapping, "Features") ||
+             HasExplicitLayerOverride(layerMapping, "Pages") ||
+             HasExplicitLayerOverride(layerMapping, "Presentation") ||
+             HasExplicitLayerOverride(layerMapping, "Shared") ||
+             HasExplicitLayerOverride(layerMapping, "Common"));
+        var includeVsa002 = !hasExplicitVsaLayers || HasExplicitLayerOverride(layerMapping, "Shared");
+        var includeVsa003 = !hasExplicitVsaLayers || HasExplicitLayerOverride(layerMapping, "Common");
 
-        new ForbidDependencyRule(
-            "VSA-003", "Common kernel must not depend on Features",
-            "Common infrastructure cannot reference individual feature slices.",
-            RuleSeverity.Error,
-            LayerPatterns(root, layerMapping, "Common"),
-            LayerPatterns(root, layerMapping, "Features"),
-            excludeFromPatterns: excludePatterns),
+        var rules = new List<IArchitectureRule>(6)
+        {
+            new SliceIsolationRule(
+                "VSA-001", "Vertical slices must remain isolated",
+                "Types in *.Features/Pages/Endpoints.<SliceA>.* must not directly depend on peer slice internals (only .Contracts/.Shared/.Public).",
+                RuleSeverity.Error,
+                segmentMarkers: sliceMarkers,
+                allowedPublicSubNamespaces: ["Contracts", "Public", "Shared", "Events", "Abstractions"],
+                rootNamespace: root,
+                excludePatterns: excludePatterns)
+        };
 
-        new NoCyclesRule("VSA-004", "No namespace dependency cycles", "Namespaces must form a DAG (excludes EF migrations and parent-child hierarchies).", RuleSeverity.Warning, NodeKind.Namespace, GlobalTargetPattern(root), excludeMigrations: true, crossProjectOnly: false, excludeParentChild: true),
-        new NoCaptiveDependenciesRule("VSA-005", "No captive DI dependencies", "Singletons must not capture Scoped dependencies.", RuleSeverity.Error),
-        new MaxMetricRule("VSA-006", "Keep feature handlers concise", "Feature handlers/endpoints should keep cognitive complexity <= 30.", RuleSeverity.Warning, "max_method_cognitive_complexity", 30, VsaHandlerTargetPatterns(root, layerMapping), excludePatterns: excludePatterns)
-    ];
+        if (includeVsa002)
+        {
+            rules.Add(new ForbidDependencyRule(
+                "VSA-002", "Shared/Common kernel must not depend on Features",
+                "Shared kernel code cannot reference individual feature slices.",
+                RuleSeverity.Error,
+                LayerPatterns(root, layerMapping, "Shared"),
+                featurePatterns,
+                excludeFromPatterns: excludePatterns));
+        }
+
+        if (includeVsa003)
+        {
+            rules.Add(new ForbidDependencyRule(
+                "VSA-003", "Common kernel must not depend on Features",
+                "Common infrastructure cannot reference individual feature slices.",
+                RuleSeverity.Error,
+                LayerPatterns(root, layerMapping, "Common"),
+                featurePatterns,
+                excludeFromPatterns: excludePatterns));
+        }
+
+        rules.Add(new NoCyclesRule("VSA-004", "No namespace dependency cycles", "Namespaces must form a DAG (excludes EF migrations and parent-child hierarchies).", RuleSeverity.Warning, NodeKind.Namespace, GlobalTargetPattern(root), excludeMigrations: true, crossProjectOnly: false, excludeParentChild: true));
+        rules.Add(new NoCaptiveDependenciesRule("VSA-005", "No captive DI dependencies", "Singletons must not capture Scoped dependencies.", RuleSeverity.Error));
+        rules.Add(new MaxMetricRule("VSA-006", "Keep feature handlers concise", "Feature handlers/endpoints should keep cognitive complexity <= 30.", RuleSeverity.Warning, "max_method_cognitive_complexity", 30, VsaHandlerTargetPatterns(root, layerMapping), excludePatterns: excludePatterns));
+        return rules;
+    }
 
     private static IReadOnlyList<IArchitectureRule> CreateModularMonolithRules(
         string? root,
@@ -364,11 +409,71 @@ public static class ArchitecturePresets
     private static string GlobalTargetPattern(string? root) =>
         root is null ? "*" : $"{root}.*";
 
+    private static IReadOnlyList<string> VsaFeaturePatterns(
+        string? root,
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? layerMapping)
+    {
+        if (HasExplicitLayerOverride(layerMapping, "Features"))
+        {
+            return LayerPatterns(root, layerMapping, "Features");
+        }
+        if (HasExplicitLayerOverride(layerMapping, "Pages"))
+        {
+            return LayerPatterns(root, layerMapping, "Pages");
+        }
+        if (HasExplicitLayerOverride(layerMapping, "Presentation"))
+        {
+            return LayerPatterns(root, layerMapping, "Presentation");
+        }
+        return LayerPatterns(root, layerMapping, "Features");
+    }
+
+    private static IReadOnlyList<string> VsaSliceMarkers(
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? layerMapping)
+    {
+        IReadOnlyList<string>? explicitPatterns = null;
+        if (HasExplicitLayerOverride(layerMapping, "Features"))
+        {
+            explicitPatterns = LayerPatterns(null, layerMapping, "Features");
+        }
+        else if (HasExplicitLayerOverride(layerMapping, "Pages"))
+        {
+            explicitPatterns = LayerPatterns(null, layerMapping, "Pages");
+        }
+        else if (HasExplicitLayerOverride(layerMapping, "Presentation"))
+        {
+            explicitPatterns = LayerPatterns(null, layerMapping, "Presentation");
+        }
+
+        if (explicitPatterns is { Count: > 0 })
+        {
+            var markers = new List<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var pattern in explicitPatterns)
+            {
+                var trimmed = pattern.Trim().TrimEnd('*', '.');
+                var lastDot = trimmed.LastIndexOf('.');
+                var seg = lastDot >= 0 ? trimmed[(lastDot + 1)..] : trimmed;
+                if (!string.IsNullOrWhiteSpace(seg) && !seg.Contains('*') && !seg.Contains('?') && seen.Add(seg))
+                {
+                    markers.Add(seg);
+                }
+            }
+
+            if (markers.Count > 0)
+            {
+                return markers;
+            }
+        }
+
+        return ["Features", "Pages", "Endpoints"];
+    }
+
     private static IReadOnlyList<string> VsaHandlerTargetPatterns(
         string? root,
         IReadOnlyDictionary<string, IReadOnlyList<string>>? layerMapping)
     {
-        var patterns = new List<string>(LayerPatterns(root, layerMapping, "Features"));
+        var patterns = new List<string>(VsaFeaturePatterns(root, layerMapping));
         var seen = new HashSet<string>(patterns, StringComparer.OrdinalIgnoreCase);
 
         void Add(string pattern)
