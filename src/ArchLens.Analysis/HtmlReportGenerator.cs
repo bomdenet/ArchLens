@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Net;
 using System.Text;
+using System.Text.RegularExpressions;
 using ArchLens.Model;
 
 namespace ArchLens.Analysis;
@@ -525,6 +526,35 @@ public static class HtmlReportGenerator
         sb.AppendLine("  </section>");
     }
 
+    private static readonly Regex MinSeverityPrefixRegex = new(
+        @"\bby minSeverity=([A-Za-z]+)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex MinSeverityCliHintRegex = new(
+        @"(?:Pass|Lower)\s+--min-severity\s+\S+(?:\s*\(MCP:\s*minSeverity\s*=\s*[^)]+\))?\s+to include them",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex StandaloneMinSeverityFlagRegex = new(
+        @"(?:Pass|Lower)\s+--min-severity(?:\s+\S+)?(?:\s*\(MCP:\s*minSeverity[^)]*\))?",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex ElevateWarningsMcpHintRegex = new(
+        @"--elevate-warnings\s*\(MCP:\s*elevateToWarning:\s*true\)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static string SanitizeAnalyzerNoteForHtml(string note)
+    {
+        var sanitized = MinSeverityPrefixRegex.Replace(note, "by minimum severity threshold ($1)");
+        sanitized = MinSeverityCliHintRegex.Replace(
+            sanitized,
+            "Run 'archlens analyzers --min-severity info' to inspect lower-severity diagnostics");
+        sanitized = StandaloneMinSeverityFlagRegex.Replace(
+            sanitized,
+            "Run 'archlens analyzers --min-severity info' to inspect lower-severity diagnostics");
+        sanitized = ElevateWarningsMcpHintRegex.Replace(sanitized, "--elevate-warnings");
+        return sanitized;
+    }
+
     private static void AppendAnalyzersSection(StringBuilder sb, AnalyzerDiagnosticsReport report)
     {
         sb.AppendLine("  <section class=\"card\">");
@@ -532,7 +562,7 @@ public static class HtmlReportGenerator
         sb.AppendLine($"    <h2>Roslyn Analyzers ({report.TotalDiagnostics} diagnostics: {report.ErrorCount} errors, {report.WarningCount} warnings, {report.InfoCount} info{profilePart})</h2>");
         if (!string.IsNullOrWhiteSpace(report.Note))
         {
-            sb.AppendLine($"    <p class=\"note-banner\">{Esc(report.Note)}</p>");
+            sb.AppendLine($"    <p class=\"note-banner\">{Esc(SanitizeAnalyzerNoteForHtml(report.Note))}</p>");
         }
 
         if (report.RuleSummary is { Count: > 0 })
