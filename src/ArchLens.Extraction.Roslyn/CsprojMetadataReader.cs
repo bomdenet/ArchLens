@@ -15,7 +15,10 @@ internal sealed record CsprojMetadata(
     bool GeneratePackageOnBuild = false,
     string? PackageId = null,
     string? PackageTags = null,
-    bool IsBuildAutomationProject = false);
+    bool IsBuildAutomationProject = false,
+    bool PackAsTool = false,
+    bool LocalGeneratePackageOnBuild = false,
+    bool? LocalIsPackable = null);
 
 internal static class CsprojMetadataReader
 {
@@ -118,12 +121,37 @@ internal static class CsprojMetadataReader
                     ? false
                     : null;
 
+            var localIsPackableProp = docs
+                .SelectMany(d => d.Descendants())
+                .Where(e => e.Name.LocalName == "IsPackable" && MatchesTargetFrameworkConditions(e, selectedTargetFramework))
+                .Select(e => e.Value?.Trim())
+                .LastOrDefault(v => !string.IsNullOrWhiteSpace(v));
+            bool? localIsPackable = string.Equals(localIsPackableProp, "true", StringComparison.OrdinalIgnoreCase)
+                ? true
+                : string.Equals(localIsPackableProp, "false", StringComparison.OrdinalIgnoreCase)
+                    ? false
+                    : null;
+
             var genPkgProp = allDocs
                 .SelectMany(d => d.Descendants())
                 .Where(e => e.Name.LocalName == "GeneratePackageOnBuild" && MatchesTargetFrameworkConditions(e, selectedTargetFramework))
                 .Select(e => e.Value?.Trim())
                 .LastOrDefault(v => !string.IsNullOrWhiteSpace(v));
             var generatePackageOnBuild = string.Equals(genPkgProp, "true", StringComparison.OrdinalIgnoreCase);
+
+            var localGenPkgProp = docs
+                .SelectMany(d => d.Descendants())
+                .Where(e => e.Name.LocalName == "GeneratePackageOnBuild" && MatchesTargetFrameworkConditions(e, selectedTargetFramework))
+                .Select(e => e.Value?.Trim())
+                .LastOrDefault(v => !string.IsNullOrWhiteSpace(v));
+            var localGeneratePackageOnBuild = string.Equals(localGenPkgProp, "true", StringComparison.OrdinalIgnoreCase);
+
+            var packAsToolProp = allDocs
+                .SelectMany(d => d.Descendants())
+                .Where(e => e.Name.LocalName == "PackAsTool" && MatchesTargetFrameworkConditions(e, selectedTargetFramework))
+                .Select(e => e.Value?.Trim())
+                .LastOrDefault(v => !string.IsNullOrWhiteSpace(v));
+            var packAsTool = string.Equals(packAsToolProp, "true", StringComparison.OrdinalIgnoreCase);
 
             var packageId = allDocs
                 .SelectMany(d => d.Descendants())
@@ -146,7 +174,8 @@ internal static class CsprojMetadataReader
 
             return new CsprojMetadata(
                 tfms.FirstOrDefault(), tfms, packages, projRefs, rootNs, isTestProject, assemblyName,
-                isPackable, generatePackageOnBuild, packageId, packageTags, isBuildAutomationProject);
+                isPackable, generatePackageOnBuild, packageId, packageTags, isBuildAutomationProject,
+                packAsTool, localGeneratePackageOnBuild, localIsPackable);
         }
         catch
         {
@@ -946,6 +975,20 @@ internal static class CsprojMetadataReader
         normalizedProjectName.Equals("Benchmark", StringComparison.OrdinalIgnoreCase) ||
         normalizedProjectName.Equals("Benchmarks", StringComparison.OrdinalIgnoreCase);
 
+    public static bool IsSampleOrExampleProjectName(string normalizedProjectName) =>
+        normalizedProjectName.StartsWith("Sample.", StringComparison.OrdinalIgnoreCase) ||
+        normalizedProjectName.StartsWith("Samples.", StringComparison.OrdinalIgnoreCase) ||
+        normalizedProjectName.StartsWith("Example.", StringComparison.OrdinalIgnoreCase) ||
+        normalizedProjectName.StartsWith("Examples.", StringComparison.OrdinalIgnoreCase) ||
+        normalizedProjectName.EndsWith(".Sample", StringComparison.OrdinalIgnoreCase) ||
+        normalizedProjectName.EndsWith(".Samples", StringComparison.OrdinalIgnoreCase) ||
+        normalizedProjectName.EndsWith(".Example", StringComparison.OrdinalIgnoreCase) ||
+        normalizedProjectName.EndsWith(".Examples", StringComparison.OrdinalIgnoreCase) ||
+        normalizedProjectName.Equals("Sample", StringComparison.OrdinalIgnoreCase) ||
+        normalizedProjectName.Equals("Samples", StringComparison.OrdinalIgnoreCase) ||
+        normalizedProjectName.Equals("Example", StringComparison.OrdinalIgnoreCase) ||
+        normalizedProjectName.Equals("Examples", StringComparison.OrdinalIgnoreCase);
+
     public static bool HasBenchmarkPackageReference(CsprojMetadata? meta) =>
         meta?.PackageReferences.Any(pkg =>
             pkg.Equals("BenchmarkDotNet", StringComparison.OrdinalIgnoreCase) ||
@@ -998,7 +1041,9 @@ internal static class CsprojMetadataReader
 
         foreach (var proj in allProjects)
         {
-            if (directTestProjects.Contains(proj.NormalizedName) || IsBenchmarkProjectName(proj.NormalizedName))
+            if (directTestProjects.Contains(proj.NormalizedName) ||
+                IsBenchmarkProjectName(proj.NormalizedName) ||
+                IsSampleOrExampleProjectName(proj.NormalizedName))
             {
                 continue;
             }
@@ -1063,13 +1108,23 @@ internal static class CsprojMetadataReader
             return false;
         }
 
-        if (meta is not null && meta.IsPackable != false &&
-            (meta.IsPackable == true ||
-             meta.GeneratePackageOnBuild ||
-             !string.IsNullOrWhiteSpace(meta.PackageId) ||
-             !string.IsNullOrWhiteSpace(meta.PackageTags)))
+        if (meta is not null)
         {
-            return true;
+            // An explicit per-project <GeneratePackageOnBuild>true</GeneratePackageOnBuild> opts the library
+            // into NuGet packaging even when an ancestor Directory.Build.props defaults <IsPackable>false</IsPackable>.
+            if (meta.LocalGeneratePackageOnBuild && meta.LocalIsPackable != false)
+            {
+                return true;
+            }
+
+            if (meta.IsPackable != false &&
+                (meta.IsPackable == true ||
+                 meta.GeneratePackageOnBuild ||
+                 !string.IsNullOrWhiteSpace(meta.PackageId) ||
+                 !string.IsNullOrWhiteSpace(meta.PackageTags)))
+            {
+                return true;
+            }
         }
 
         if (!string.IsNullOrWhiteSpace(relativeProjectPath))
@@ -1095,7 +1150,9 @@ internal static class CsprojMetadataReader
         string? rootDir,
         Dictionary<string, CsprojMetadata>? metadataByPath = null)
     {
-        if (IsBenchmarkProjectName(normalizedProjectName) || IsBuildAutomationProjectName(normalizedProjectName))
+        if (IsBenchmarkProjectName(normalizedProjectName) ||
+            IsBuildAutomationProjectName(normalizedProjectName) ||
+            IsSampleOrExampleProjectName(normalizedProjectName))
         {
             return true;
         }

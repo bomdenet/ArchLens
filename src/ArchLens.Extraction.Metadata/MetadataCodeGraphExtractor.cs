@@ -449,8 +449,10 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
         ctx.CurrentProjectName = projectName;
         ctx.CurrentInternalRefs = internalRefs;
 
-        var relProjectPath = ctx.ProjectFilePathsByName is not null &&
-                             ctx.ProjectFilePathsByName.TryGetValue(projectName, out var csprojFilePath)
+        string? csprojFilePath = null;
+        var hasCsprojPath = ctx.ProjectFilePathsByName is not null &&
+                            ctx.ProjectFilePathsByName.TryGetValue(projectName, out csprojFilePath);
+        var relProjectPath = hasCsprojPath && csprojFilePath is not null
             ? MakeRelativePath(ctx.RootDir, csprojFilePath)
             : MakeRelativePath(ctx.RootDir, asm.FilePath);
         // Modern .NET executables are .dlls with a non-zero CorHeader entry point token!
@@ -503,6 +505,18 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
             TypeCount: emittedTypeCount,
             DocumentCount: sourceDocuments.Count));
 
+        var projMetadata = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["outputKind"] = outputKind,
+            ["extractor"] = "IL"
+        };
+        if (hasCsprojPath && !string.IsNullOrWhiteSpace(csprojFilePath))
+        {
+            var (isReusableLib, isPackAsTool) = ReadIlPackagingMetadata(projectName, relProjectPath, outputKind, csprojFilePath, tfm);
+            if (isReusableLib) projMetadata["isReusableLibrary"] = "true";
+            if (isPackAsTool) projMetadata["isPackAsTool"] = "true";
+        }
+
         ctx.Nodes.Add(new CodeNode(
             Id: $"project:{projectName}",
             Name: projectName,
@@ -510,11 +524,7 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
             Kind: NodeKind.Project,
             ProjectName: projectName,
             Location: new SourceLocation(relProjectPath, 1, 1),
-            Metadata: new Dictionary<string, string>(StringComparer.Ordinal)
-            {
-                ["outputKind"] = outputKind,
-                ["extractor"] = "IL"
-            }));
+            Metadata: projMetadata));
 
         foreach (var refName in internalRefs)
         {
@@ -4825,7 +4835,7 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
         var testSupport = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var (name, filePath) in pathByName)
         {
-            if (directTestProjects.Contains(name) || IsBenchmarkProjectName(name)) continue;
+            if (directTestProjects.Contains(name) || IsBenchmarkProjectName(name) || IsSampleOrExampleProjectName(name)) continue;
             var normalized = filePath.Replace('\\', '/');
             var inSrc = normalized.Contains("/src/", StringComparison.OrdinalIgnoreCase) ||
                         normalized.StartsWith("src/", StringComparison.OrdinalIgnoreCase);
@@ -4879,6 +4889,104 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
         name.Equals("Benchmark", StringComparison.OrdinalIgnoreCase) ||
         name.Equals("Benchmarks", StringComparison.OrdinalIgnoreCase);
 
+    private static bool IsSampleOrExampleProjectName(string name) =>
+        name.StartsWith("Sample.", StringComparison.OrdinalIgnoreCase) ||
+        name.StartsWith("Samples.", StringComparison.OrdinalIgnoreCase) ||
+        name.StartsWith("Example.", StringComparison.OrdinalIgnoreCase) ||
+        name.StartsWith("Examples.", StringComparison.OrdinalIgnoreCase) ||
+        name.EndsWith(".Sample", StringComparison.OrdinalIgnoreCase) ||
+        name.EndsWith(".Samples", StringComparison.OrdinalIgnoreCase) ||
+        name.EndsWith(".Example", StringComparison.OrdinalIgnoreCase) ||
+        name.EndsWith(".Examples", StringComparison.OrdinalIgnoreCase) ||
+        name.Equals("Sample", StringComparison.OrdinalIgnoreCase) ||
+        name.Equals("Samples", StringComparison.OrdinalIgnoreCase) ||
+        name.Equals("Example", StringComparison.OrdinalIgnoreCase) ||
+        name.Equals("Examples", StringComparison.OrdinalIgnoreCase);
+
+    private static (bool IsReusableLibrary, bool IsPackAsTool) ReadIlPackagingMetadata(
+        string projectName,
+        string relProjectPath,
+        string outputKind,
+        string csprojPath,
+        string? selectedTfm)
+    {
+        bool? effectiveIsPackable = null;
+        bool? localIsPackable = null;
+        var effectiveGenPkg = false;
+        var localGenPkg = false;
+        var packAsTool = false;
+        string? packageId = null;
+        string? packageTags = null;
+
+        try
+        {
+            var localDocs = LoadCsprojDocumentsWithImports(csprojPath);
+            var combined = LoadCsprojDocumentsWithImportsAndDirectoryBuildProps(csprojPath);
+            // combined places localDocs first followed by nearest->outermost Directory.Build.props;
+            // reverse ancestor props so MSBuild last-wins evaluation lets .csproj override Directory.Build.props.
+            var ancestorDocs = combined.Skip(localDocs.Count).Reverse().ToList();
+            var orderedAll = new List<(string FilePath, XDocument Doc)>(combined.Count);
+            orderedAll.AddRange(ancestorDocs);
+            orderedAll.AddRange(localDocs);
+
+            string? ReadLastProp(IEnumerable<(string FilePath, XDocument Doc)> docs, string propName) =>
+                docs.SelectMany(d => d.Doc.Descendants())
+                    .Where(e => e.Name.LocalName == propName && MatchesTargetFrameworkConditions(e, selectedTfm))
+                    .Select(e => e.Value?.Trim())
+                    .LastOrDefault(v => !string.IsNullOrWhiteSpace(v));
+
+            static bool? ParseNullableBool(string? raw) =>
+                string.Equals(raw, "true", StringComparison.OrdinalIgnoreCase)
+                    ? true
+                    : string.Equals(raw, "false", StringComparison.OrdinalIgnoreCase)
+                        ? false
+                        : null;
+
+            effectiveIsPackable = ParseNullableBool(ReadLastProp(orderedAll, "IsPackable"));
+            localIsPackable = ParseNullableBool(ReadLastProp(localDocs, "IsPackable"));
+            effectiveGenPkg = string.Equals(ReadLastProp(orderedAll, "GeneratePackageOnBuild"), "true", StringComparison.OrdinalIgnoreCase);
+            localGenPkg = string.Equals(ReadLastProp(localDocs, "GeneratePackageOnBuild"), "true", StringComparison.OrdinalIgnoreCase);
+            packAsTool = string.Equals(ReadLastProp(orderedAll, "PackAsTool"), "true", StringComparison.OrdinalIgnoreCase);
+            packageId = ReadLastProp(orderedAll, "PackageId");
+            packageTags = ReadLastProp(orderedAll, "PackageTags");
+        }
+        catch
+        {
+            // Ignore malformed csproj XML
+        }
+
+        var isReusable = false;
+        if (string.Equals(outputKind, "DynamicallyLinkedLibrary", StringComparison.OrdinalIgnoreCase))
+        {
+            if (localGenPkg && localIsPackable != false)
+            {
+                isReusable = true;
+            }
+            else if (effectiveIsPackable != false &&
+                     (effectiveIsPackable == true ||
+                      effectiveGenPkg ||
+                      !string.IsNullOrWhiteSpace(packageId) ||
+                      !string.IsNullOrWhiteSpace(packageTags)))
+            {
+                isReusable = true;
+            }
+            else
+            {
+                var normRel = relProjectPath.Replace('\\', '/');
+                isReusable =
+                    normRel.StartsWith("../", StringComparison.Ordinal) ||
+                    normRel.StartsWith("vendor/", StringComparison.OrdinalIgnoreCase) ||
+                    normRel.Contains("/vendor/", StringComparison.OrdinalIgnoreCase) ||
+                    projectName.EndsWith(".Abstractions", StringComparison.OrdinalIgnoreCase) ||
+                    projectName.EndsWith(".Contracts", StringComparison.OrdinalIgnoreCase) ||
+                    projectName.EndsWith(".Sdk", StringComparison.OrdinalIgnoreCase) ||
+                    projectName.EndsWith(".Primitives", StringComparison.OrdinalIgnoreCase);
+            }
+        }
+
+        return (isReusable, packAsTool);
+    }
+
     private static bool IsBuildAutomationProjectName(string name) =>
         name.Equals("_build", StringComparison.OrdinalIgnoreCase);
 
@@ -4892,7 +5000,9 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
 
     private static bool IsAuxiliaryProject(string name, string csprojPath, string? rootDir)
     {
-        if (IsBenchmarkProjectName(name) || IsBuildAutomationProjectName(name))
+        if (IsBenchmarkProjectName(name) ||
+            IsBuildAutomationProjectName(name) ||
+            IsSampleOrExampleProjectName(name))
         {
             return true;
         }
@@ -5000,7 +5110,7 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
         name.EndsWith(".TestUtils", StringComparison.OrdinalIgnoreCase);
 
     private static bool IsTestProjectName(string name) =>
-        IsDirectTestProjectName(name) || IsTestSupportProjectName(name) || IsBenchmarkProjectName(name);
+        IsDirectTestProjectName(name) || IsTestSupportProjectName(name) || IsBenchmarkProjectName(name) || IsSampleOrExampleProjectName(name);
 
     private static bool IsTestAttributeName(string attrName) =>
         attrName is "FactAttribute" or "TheoryAttribute" or "TestAttribute" or "TestCaseAttribute" or "TestMethodAttribute" or "DataTestMethodAttribute";

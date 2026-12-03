@@ -68,10 +68,9 @@ public sealed class WorkspaceSessionManager : IDisposable
                     }
 
                     // Fast path (<5ms): filter cached raw analyzer diagnostics without recompiling Roslyn analyzers!
-                    if (RoslynAnalyzerRunner.TryGetRawBundle(existing.Snapshot.Graph, out var rawBundle) &&
-                        rawBundle is not null)
+                    if (RoslynAnalyzerRunner.TryReprojectFromCachedBundle(existing.Snapshot, opt, out var inMemoryProjected))
                     {
-                        return ProjectAnalyzerSnapshot(existing.Snapshot, rawBundle, opt);
+                        return inMemoryProjected;
                     }
 
                     if (string.Equals(existing.AnalyzerFilterSignature, requestedAnalyzerFilterSig, StringComparison.Ordinal))
@@ -94,6 +93,11 @@ public sealed class WorkspaceSessionManager : IDisposable
                         var updated = await incremental.ExtractIncrementalAsync(
                             targetPath, existing.Snapshot, changedFiles, options, cancellationToken);
                         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+                        if (opt.IncludeAnalyzerDiagnostics &&
+                            RoslynAnalyzerRunner.TryReprojectFromCachedBundle(updated, opt, out var reprojected))
+                        {
+                            updated = reprojected;
+                        }
                         existing.Snapshot = updated;
                         existing.AnalyzerFilterSignature = requestedAnalyzerFilterSig;
                         PersistToCache(diskKey, existing.Tracker, updated);
@@ -189,27 +193,39 @@ public sealed class WorkspaceSessionManager : IDisposable
 
                 if (hit && diskCached is not null)
                 {
-                    if (!isSingleBinaryTarget &&
-                        (cachedRoots.Count > 0 || cachedExtras.Count > 0) &&
-                        NeedsExpandedTracker(tracker, cachedRoots.ToList(), cachedExtras.ToList()))
+                    ArchitectureSnapshot? resolvedDiskSnapshot = null;
+                    if (opt.IncludeAnalyzerDiagnostics)
                     {
-                        tracker.Dispose();
-                        tracker = new FileChangeTracker(cachedRoots, cachedExtras, watchBinaries);
+                        // Always re-project analyzer diagnostics from the cached raw bundle for the caller's profile/categories/elevation.
+                        // If a persistent cache entry has no raw bundle attached, fall through to fresh extraction instead of serving
+                        // diagnostics projected for a different profile.
+                        if (RoslynAnalyzerRunner.TryReprojectFromCachedBundle(diskCached, opt, out var projected))
+                        {
+                            resolvedDiskSnapshot = projected;
+                        }
                     }
-                    else if (!isSingleBinaryTarget)
+                    else
                     {
-                        tracker = ExpandTrackerIfNeeded(initialWatchRoot, diskCached, tracker, watchBinaries);
+                        resolvedDiskSnapshot = diskCached;
                     }
-                    if (opt.IncludeAnalyzerDiagnostics &&
-                        RoslynAnalyzerRunner.TryGetRawBundle(diskCached.Graph, out var diskRawBundle) &&
-                        diskRawBundle is not null)
+
+                    if (resolvedDiskSnapshot is not null)
                     {
-                        var projected = ProjectAnalyzerSnapshot(diskCached, diskRawBundle, opt);
-                        StoreEntry(key, projected, tracker, extractor, requestedAnalyzerFilterSig);
-                        return projected;
+                        if (!isSingleBinaryTarget &&
+                            (cachedRoots.Count > 0 || cachedExtras.Count > 0) &&
+                            NeedsExpandedTracker(tracker, cachedRoots.ToList(), cachedExtras.ToList()))
+                        {
+                            tracker.Dispose();
+                            tracker = new FileChangeTracker(cachedRoots, cachedExtras, watchBinaries);
+                        }
+                        else if (!isSingleBinaryTarget)
+                        {
+                            tracker = ExpandTrackerIfNeeded(initialWatchRoot, resolvedDiskSnapshot, tracker, watchBinaries);
+                        }
+
+                        StoreEntry(key, resolvedDiskSnapshot, tracker, extractor, requestedAnalyzerFilterSig);
+                        return resolvedDiskSnapshot;
                     }
-                    StoreEntry(key, diskCached, tracker, extractor, requestedAnalyzerFilterSig);
-                    return diskCached;
                 }
             }
 
@@ -641,36 +657,6 @@ public sealed class WorkspaceSessionManager : IDisposable
         {
             return Path.TrimEndingDirectorySeparator(Path.GetFullPath(targetPath));
         }
-    }
-
-    private static ArchitectureSnapshot ProjectAnalyzerSnapshot(
-        ArchitectureSnapshot baseSnapshot,
-        CachedRawAnalyzerBundle bundle,
-        ExtractionOptions options)
-    {
-        var filtered = RoslynAnalyzerRunner.FilterDiagnostics(
-            bundle.RawDiagnostics,
-            options.AnalyzerCategories,
-            options.ElevateAnalyzerSeverity,
-            options.AnalyzerProfile,
-            bundle.AvailableCategories);
-
-        var src = baseSnapshot.Graph;
-        var projectedGraph = new CodeGraph(
-            rootPath: src.RootPath,
-            nodes: src.Nodes,
-            edges: src.Edges,
-            projects: src.Projects,
-            diagnostics: src.Diagnostics,
-            diRegistrations: src.DiRegistrations,
-            analyzerDiagnostics: filtered,
-            loadStatus: src.LoadStatus,
-            excludedTestProjectCount: src.ExcludedTestProjectCount,
-            methodsIncluded: src.MethodsIncluded,
-            analyzersLoadedCount: src.AnalyzersLoadedCount ?? bundle.LoadedAnalyzerCount,
-            availableAnalyzerCategories: src.AvailableAnalyzerCategories ?? bundle.AvailableCategories);
-        RoslynAnalyzerRunner.AttachRawBundle(projectedGraph, bundle);
-        return baseSnapshot with { Graph = projectedGraph };
     }
 
     private static string BuildAnalyzerFilterSignature(ExtractionOptions opt)

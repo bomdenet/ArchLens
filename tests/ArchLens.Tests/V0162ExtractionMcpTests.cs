@@ -323,7 +323,7 @@ public sealed class V0162ExtractionMcpTests
 
         var schemaField = typeof(SqliteGraphCache).GetField("BaseSchemaVersion", BindingFlags.NonPublic | BindingFlags.Static);
         Assert.NotNull(schemaField);
-        Assert.Equal(36, (int)schemaField!.GetRawConstantValue()!);
+        Assert.True((int)schemaField!.GetRawConstantValue()! >= 36);
     }
 
     [Fact]

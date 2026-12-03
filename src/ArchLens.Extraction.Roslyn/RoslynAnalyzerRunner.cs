@@ -103,6 +103,51 @@ internal static class RoslynAnalyzerRunner
     public static bool TryGetRawBundle(CodeGraph graph, out CachedRawAnalyzerBundle? bundle) =>
         RawBundles.TryGetValue(graph, out bundle);
 
+    public static bool TryReprojectFromCachedBundle(
+        ArchitectureSnapshot baseSnapshot,
+        ExtractionOptions options,
+        out ArchitectureSnapshot projected)
+    {
+        if (TryGetRawBundle(baseSnapshot.Graph, out var bundle) && bundle is not null)
+        {
+            projected = ReprojectFromCachedBundle(baseSnapshot, bundle, options);
+            return true;
+        }
+
+        projected = baseSnapshot;
+        return false;
+    }
+
+    public static ArchitectureSnapshot ReprojectFromCachedBundle(
+        ArchitectureSnapshot baseSnapshot,
+        CachedRawAnalyzerBundle bundle,
+        ExtractionOptions options)
+    {
+        var filtered = FilterDiagnostics(
+            bundle.RawDiagnostics,
+            options.AnalyzerCategories,
+            options.ElevateAnalyzerSeverity,
+            options.AnalyzerProfile,
+            bundle.AvailableCategories);
+
+        var src = baseSnapshot.Graph;
+        var projectedGraph = new CodeGraph(
+            rootPath: src.RootPath,
+            nodes: src.Nodes,
+            edges: src.Edges,
+            projects: src.Projects,
+            diagnostics: src.Diagnostics,
+            diRegistrations: src.DiRegistrations,
+            analyzerDiagnostics: filtered,
+            loadStatus: src.LoadStatus,
+            excludedTestProjectCount: src.ExcludedTestProjectCount,
+            methodsIncluded: src.MethodsIncluded,
+            analyzersLoadedCount: src.AnalyzersLoadedCount ?? bundle.LoadedAnalyzerCount,
+            availableAnalyzerCategories: src.AvailableAnalyzerCategories ?? bundle.AvailableCategories);
+        AttachRawBundle(projectedGraph, bundle);
+        return baseSnapshot with { Graph = projectedGraph };
+    }
+
     public static void ValidateRequestedCategories(
         IEnumerable<Project> projects,
         IReadOnlyList<string>? requestedCategories)

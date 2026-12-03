@@ -2286,6 +2286,7 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
             if (isTestProject) projMetadata["isTestProject"] = "true";
             if (isTestSupportProject) projMetadata["isTestSupportProject"] = "true";
             if (isReusableLibrary) projMetadata["isReusableLibrary"] = "true";
+            if (meta.PackAsTool) projMetadata["isPackAsTool"] = "true";
             if (options.ScanTestReferences && !options.IncludeTestProjects) projMetadata["testReferencesScanned"] = "true";
 
             nodes.Add(new CodeNode(
