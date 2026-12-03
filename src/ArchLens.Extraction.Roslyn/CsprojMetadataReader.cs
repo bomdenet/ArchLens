@@ -14,7 +14,8 @@ internal sealed record CsprojMetadata(
     bool? IsPackable = null,
     bool GeneratePackageOnBuild = false,
     string? PackageId = null,
-    string? PackageTags = null);
+    string? PackageTags = null,
+    bool IsBuildAutomationProject = false);
 
 internal static class CsprojMetadataReader
 {
@@ -136,9 +137,16 @@ internal static class CsprojMetadataReader
                 .Select(e => e.Value?.Trim())
                 .LastOrDefault(v => !string.IsNullOrWhiteSpace(v));
 
+            var hasNukeRootDir = docs
+                .SelectMany(d => d.Descendants())
+                .Any(e => e.Name.LocalName == "NukeRootDirectory" &&
+                          !string.IsNullOrWhiteSpace(e.Value));
+            var hasBuildAutomationPkg = packages.Any(IsBuildAutomationPackageName);
+            var isBuildAutomationProject = hasNukeRootDir || hasBuildAutomationPkg;
+
             return new CsprojMetadata(
                 tfms.FirstOrDefault(), tfms, packages, projRefs, rootNs, isTestProject, assemblyName,
-                isPackable, generatePackageOnBuild, packageId, packageTags);
+                isPackable, generatePackageOnBuild, packageId, packageTags, isBuildAutomationProject);
         }
         catch
         {
@@ -943,6 +951,21 @@ internal static class CsprojMetadataReader
             pkg.Equals("BenchmarkDotNet", StringComparison.OrdinalIgnoreCase) ||
             pkg.StartsWith("BenchmarkDotNet.", StringComparison.OrdinalIgnoreCase)) == true;
 
+    public static bool IsBuildAutomationPackageName(string packageName) =>
+        packageName.Equals("Nuke.Common", StringComparison.OrdinalIgnoreCase) ||
+        packageName.StartsWith("Nuke.Common.", StringComparison.OrdinalIgnoreCase) ||
+        packageName.Equals("Cake.Frosting", StringComparison.OrdinalIgnoreCase) ||
+        packageName.StartsWith("Cake.Frosting.", StringComparison.OrdinalIgnoreCase) ||
+        packageName.Equals("Cake.Core", StringComparison.OrdinalIgnoreCase) ||
+        packageName.StartsWith("Cake.Core.", StringComparison.OrdinalIgnoreCase);
+
+    public static bool IsBuildAutomationProjectName(string normalizedProjectName) =>
+        normalizedProjectName.Equals("_build", StringComparison.OrdinalIgnoreCase);
+
+    public static bool HasBuildAutomationMetadata(CsprojMetadata? meta) =>
+        meta is not null &&
+        (meta.IsBuildAutomationProject || meta.PackageReferences.Any(IsBuildAutomationPackageName));
+
     public static bool IsTestProjectName(string normalizedProjectName) =>
         normalizedProjectName.EndsWith(".Tests", StringComparison.OrdinalIgnoreCase) ||
         normalizedProjectName.EndsWith(".Test", StringComparison.OrdinalIgnoreCase) ||
@@ -1072,7 +1095,7 @@ internal static class CsprojMetadataReader
         string? rootDir,
         Dictionary<string, CsprojMetadata>? metadataByPath = null)
     {
-        if (IsBenchmarkProjectName(normalizedProjectName))
+        if (IsBenchmarkProjectName(normalizedProjectName) || IsBuildAutomationProjectName(normalizedProjectName))
         {
             return true;
         }
@@ -1080,7 +1103,7 @@ internal static class CsprojMetadataReader
         if (projectFilePath is not null &&
             metadataByPath is not null &&
             metadataByPath.TryGetValue(projectFilePath, out var meta) &&
-            HasBenchmarkPackageReference(meta))
+            (HasBenchmarkPackageReference(meta) || HasBuildAutomationMetadata(meta)))
         {
             return true;
         }
@@ -1115,7 +1138,8 @@ internal static class CsprojMetadataReader
         {
             var seg = segments[i];
             if (seg.Equals("benchmarks", StringComparison.OrdinalIgnoreCase) ||
-                seg.Equals("benchmark", StringComparison.OrdinalIgnoreCase))
+                seg.Equals("benchmark", StringComparison.OrdinalIgnoreCase) ||
+                seg.Equals("_build", StringComparison.OrdinalIgnoreCase))
             {
                 return true;
             }
@@ -1124,6 +1148,9 @@ internal static class CsprojMetadataReader
                  seg.Equals("sandboxes", StringComparison.OrdinalIgnoreCase) ||
                  seg.Equals("samples", StringComparison.OrdinalIgnoreCase) ||
                  seg.Equals("sample", StringComparison.OrdinalIgnoreCase) ||
+                 seg.Equals("examples", StringComparison.OrdinalIgnoreCase) ||
+                 seg.Equals("example", StringComparison.OrdinalIgnoreCase) ||
+                 seg.Equals("build", StringComparison.OrdinalIgnoreCase) ||
                  seg.Equals("tests", StringComparison.OrdinalIgnoreCase) ||
                  seg.Equals("test", StringComparison.OrdinalIgnoreCase)))
             {

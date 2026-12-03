@@ -3196,6 +3196,11 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
             var exeFiles = Directory.GetFiles(fullTarget, "*.exe", SearchOption.TopDirectoryOnly);
             if (allDlls.Length == 0 && exeFiles.Length == 0)
             {
+                if (TryFindShallowSourceSolution(fullTarget, diagnostics) is { } shallowSln)
+                {
+                    return DiscoverAssemblies(shallowSln, options, diagnostics);
+                }
+
                 var nestedSlnx = FindRecursiveSourceFiles(fullTarget, "*.slnx");
                 if (nestedSlnx.Count == 1) return DiscoverAssemblies(nestedSlnx[0], options, diagnostics);
 
@@ -4283,6 +4288,64 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
         return new AssemblyDiscoveryResult(rootDir, dlls, expected, excludedTests, missing, projectNamesByDll, FromProjectFiles: true, NativeExeCandidates: [], ProjectRefsByName: projectRefsByName, ProjectFilePathsByName: pathByName);
     }
 
+    private static string? TryFindShallowSourceSolution(string rootDir, List<ExtractionDiagnostic> diagnostics)
+    {
+        var slnxFiles = new List<string>();
+        var slnFiles = new List<string>();
+        var seenDirs = new HashSet<string>(
+            OperatingSystem.IsWindows() || OperatingSystem.IsMacOS() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+
+        try
+        {
+            foreach (var subDir in Directory.GetDirectories(rootDir))
+            {
+                var subName = Path.GetFileName(subDir);
+                if (!subName.Equals("src", StringComparison.OrdinalIgnoreCase) &&
+                    !subName.Equals("Source", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                if (!seenDirs.Add(Path.GetFullPath(subDir)))
+                {
+                    continue;
+                }
+
+                slnxFiles.AddRange(Directory.GetFiles(subDir, "*.slnx", SearchOption.TopDirectoryOnly));
+                slnFiles.AddRange(Directory.GetFiles(subDir, "*.sln", SearchOption.TopDirectoryOnly));
+            }
+        }
+        catch
+        {
+            return null;
+        }
+
+        if (slnxFiles.Count == 0 && slnFiles.Count == 0)
+        {
+            return null;
+        }
+
+        slnxFiles.Sort((a, b) => StringComparer.OrdinalIgnoreCase.Compare(Path.GetFileName(a), Path.GetFileName(b)));
+        slnFiles.Sort((a, b) => StringComparer.OrdinalIgnoreCase.Compare(Path.GetFileName(a), Path.GetFileName(b)));
+
+        var rootName = Path.GetFileName(Path.TrimEndingDirectorySeparator(rootDir));
+        var preferred = slnxFiles.Count > 0 ? slnxFiles : slnFiles;
+        var chosen = preferred.FirstOrDefault(f =>
+            Path.GetFileNameWithoutExtension(f).Equals(rootName, StringComparison.OrdinalIgnoreCase))
+            ?? preferred[0];
+        var allSolutions = slnxFiles.Concat(slnFiles).ToArray();
+        if (allSolutions.Length > 1)
+        {
+            var others = allSolutions
+                .Where(f => !string.Equals(f, chosen, StringComparison.OrdinalIgnoreCase))
+                .Select(f => Path.GetRelativePath(rootDir, f).Replace('\\', '/'));
+            diagnostics.Add(new ExtractionDiagnostic(
+                ExtractionDiagnosticSeverity.Warning,
+                $"Multiple solution files found under source directories of '{rootDir}'; selected '{Path.GetRelativePath(rootDir, chosen).Replace('\\', '/')}' (ignored: {string.Join(", ", others)}). Pass the explicit solution file path to analyze a different solution."));
+        }
+
+        return chosen;
+    }
+
     private static List<string> FindRecursiveSourceFiles(string rootDir, string pattern)
     {
         var results = new List<string>();
@@ -4816,9 +4879,20 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
         name.Equals("Benchmark", StringComparison.OrdinalIgnoreCase) ||
         name.Equals("Benchmarks", StringComparison.OrdinalIgnoreCase);
 
+    private static bool IsBuildAutomationProjectName(string name) =>
+        name.Equals("_build", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsBuildAutomationPackageName(string pkg) =>
+        pkg.Equals("Nuke.Common", StringComparison.OrdinalIgnoreCase) ||
+        pkg.StartsWith("Nuke.Common.", StringComparison.OrdinalIgnoreCase) ||
+        pkg.Equals("Cake.Frosting", StringComparison.OrdinalIgnoreCase) ||
+        pkg.StartsWith("Cake.Frosting.", StringComparison.OrdinalIgnoreCase) ||
+        pkg.Equals("Cake.Core", StringComparison.OrdinalIgnoreCase) ||
+        pkg.StartsWith("Cake.Core.", StringComparison.OrdinalIgnoreCase);
+
     private static bool IsAuxiliaryProject(string name, string csprojPath, string? rootDir)
     {
-        if (IsBenchmarkProjectName(name))
+        if (IsBenchmarkProjectName(name) || IsBuildAutomationProjectName(name))
         {
             return true;
         }
@@ -4826,14 +4900,25 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
         try
         {
             var docs = LoadCsprojDocumentsWithImportsAndDirectoryBuildProps(csprojPath);
-            var hasBenchmarkPkg = docs
+            var hasAuxiliaryPkg = docs
                 .SelectMany(d => d.Doc.Descendants())
                 .Where(e => e.Name.LocalName == "PackageReference")
                 .Select(e => e.Attribute("Include")?.Value)
                 .Any(pkg => !string.IsNullOrWhiteSpace(pkg) &&
                             (pkg.Equals("BenchmarkDotNet", StringComparison.OrdinalIgnoreCase) ||
-                             pkg.StartsWith("BenchmarkDotNet.", StringComparison.OrdinalIgnoreCase)));
-            if (hasBenchmarkPkg)
+                             pkg.StartsWith("BenchmarkDotNet.", StringComparison.OrdinalIgnoreCase) ||
+                             IsBuildAutomationPackageName(pkg)));
+            if (hasAuxiliaryPkg)
+            {
+                return true;
+            }
+
+            var hasNukeRootDir = docs
+                .Where(d => !Path.GetFileName(d.FilePath).Equals("Directory.Build.props", StringComparison.OrdinalIgnoreCase))
+                .SelectMany(d => d.Doc.Descendants())
+                .Any(e => e.Name.LocalName == "NukeRootDirectory" &&
+                          !string.IsNullOrWhiteSpace(e.Value));
+            if (hasNukeRootDir)
             {
                 return true;
             }
@@ -4872,7 +4957,8 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
         {
             var seg = segments[i];
             if (seg.Equals("benchmarks", StringComparison.OrdinalIgnoreCase) ||
-                seg.Equals("benchmark", StringComparison.OrdinalIgnoreCase))
+                seg.Equals("benchmark", StringComparison.OrdinalIgnoreCase) ||
+                seg.Equals("_build", StringComparison.OrdinalIgnoreCase))
             {
                 return true;
             }
@@ -4881,6 +4967,9 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
                  seg.Equals("sandboxes", StringComparison.OrdinalIgnoreCase) ||
                  seg.Equals("samples", StringComparison.OrdinalIgnoreCase) ||
                  seg.Equals("sample", StringComparison.OrdinalIgnoreCase) ||
+                 seg.Equals("examples", StringComparison.OrdinalIgnoreCase) ||
+                 seg.Equals("example", StringComparison.OrdinalIgnoreCase) ||
+                 seg.Equals("build", StringComparison.OrdinalIgnoreCase) ||
                  seg.Equals("tests", StringComparison.OrdinalIgnoreCase) ||
                  seg.Equals("test", StringComparison.OrdinalIgnoreCase)))
             {

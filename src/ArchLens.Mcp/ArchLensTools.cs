@@ -814,7 +814,7 @@ public sealed class ArchLensTools(
                     !string.IsNullOrWhiteSpace(baselineFile) ? baselineFile : BaselineStore.DefaultFileName,
                     current.Graph.RootPath);
                 BaselineStore.Save(savePath, current);
-                sessions.SavePersistentBaseline(path, current, opts, GitWorktreeBaselineExtractor.TryGetGitHeadSha(path));
+                sessions.SavePersistentBaseline(path, current, opts, await GitWorktreeBaselineExtractor.TryGetGitHeadShaAsync(path, cancellationToken));
                 return McpResponseFormatter.Ok(new
                 {
                     status = "baseline_saved",
@@ -828,7 +828,7 @@ public sealed class ArchLensTools(
 
             if (resetBaseline)
             {
-                sessions.SavePersistentBaseline(path, current, opts, GitWorktreeBaselineExtractor.TryGetGitHeadSha(path));
+                sessions.SavePersistentBaseline(path, current, opts, await GitWorktreeBaselineExtractor.TryGetGitHeadShaAsync(path, cancellationToken));
                 var existingDiskBaseline = BaselineStore.DiscoverBaselineFile(workspaceRoot) ?? BaselineStore.DiscoverBaselineFile(path);
                 var resetNote = existingDiskBaseline is not null
                     ? $"Session and local-cache baseline reset. Note: '{existingDiskBaseline}' still exists on disk and will be preferred after restart unless overwritten with saveBaseline: true."
@@ -904,7 +904,7 @@ public sealed class ArchLensTools(
 
             if (baseline is null)
             {
-                sessions.SavePersistentBaseline(path, current, opts, GitWorktreeBaselineExtractor.TryGetGitHeadSha(path));
+                sessions.SavePersistentBaseline(path, current, opts, await GitWorktreeBaselineExtractor.TryGetGitHeadShaAsync(path, cancellationToken));
                 return McpResponseFormatter.Ok(new
                 {
                     status = "baseline_set",
@@ -1101,6 +1101,8 @@ public sealed class ArchLensTools(
         }
     }
 
+    private static readonly TimeSpan GitHelperTimeout = TimeSpan.FromSeconds(10);
+
     private static async Task<(int ExitCode, string StdOut)> RunGitStdoutAsync(
         IReadOnlyList<string> args,
         string workingDirectory,
@@ -1110,12 +1112,14 @@ public sealed class ArchLensTools(
         {
             FileName = "git",
             WorkingDirectory = workingDirectory,
+            RedirectStandardInput = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             StandardOutputEncoding = System.Text.Encoding.UTF8,
             UseShellExecute = false,
             CreateNoWindow = true
         };
+        psi.Environment["GIT_TERMINAL_PROMPT"] = "0";
         foreach (var arg in args)
         {
             psi.ArgumentList.Add(arg);
@@ -1126,11 +1130,32 @@ public sealed class ArchLensTools(
         {
             return (-1, string.Empty);
         }
-        var stdoutTask = proc.StandardOutput.ReadToEndAsync(cancellationToken);
-        var stderrTask = proc.StandardError.ReadToEndAsync(cancellationToken);
-        await proc.WaitForExitAsync(cancellationToken);
-        _ = await stderrTask;
-        return (proc.ExitCode, await stdoutTask);
+
+        // Close redirected stdin immediately so Windows child git.exe does not inherit the MCP stdio pipe.
+        try { proc.StandardInput.Close(); } catch { }
+
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(GitHelperTimeout);
+        var ct = timeoutCts.Token;
+
+        var stdoutTask = proc.StandardOutput.ReadToEndAsync(ct);
+        var stderrTask = proc.StandardError.ReadToEndAsync(ct);
+        try
+        {
+            await proc.WaitForExitAsync(ct).ConfigureAwait(false);
+            _ = await stderrTask.ConfigureAwait(false);
+            return (proc.ExitCode, await stdoutTask.ConfigureAwait(false));
+        }
+        catch (OperationCanceledException)
+        {
+            try { proc.Kill(entireProcessTree: true); } catch { }
+            try { await Task.WhenAll(stdoutTask, stderrTask).WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false); } catch { }
+            if (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            return (-1, string.Empty);
+        }
     }
 
     private static HashSet<string>? ParseRuleIdSet(string? raw)

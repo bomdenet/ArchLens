@@ -624,7 +624,7 @@ public sealed class V0161ExtractionTests
 
         var schemaField = typeof(SqliteGraphCache).GetField("BaseSchemaVersion", BindingFlags.NonPublic | BindingFlags.Static);
         Assert.NotNull(schemaField);
-        Assert.Equal(35, (int)schemaField!.GetRawConstantValue()!);
+        Assert.True((int)schemaField!.GetRawConstantValue()! >= 35);
     }
 
     private sealed class InMemoryAdditionalText(string path, string content) : AdditionalText

@@ -14,7 +14,7 @@ namespace ArchLens.Extraction.Roslyn;
 /// </summary>
 public sealed class SqliteGraphCache : IPersistentGraphCache, IDisposable
 {
-    private const int BaseSchemaVersion = 35;
+    private const int BaseSchemaVersion = 36;
     private static readonly int CurrentSchemaVersion = ComputeEffectiveSchemaVersion();
 
     private static int ComputeEffectiveSchemaVersion()

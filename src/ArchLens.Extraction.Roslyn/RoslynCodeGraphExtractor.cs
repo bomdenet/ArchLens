@@ -911,9 +911,42 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
         return 1_000;
     }
 
-    private static bool IsUnsupportedNonLanguageProjectDiagnostic(string message) =>
-        !string.IsNullOrWhiteSpace(message) &&
-        message.Contains("is not associated with a language", StringComparison.OrdinalIgnoreCase);
+    private static readonly string[] BenignNonCSharpProjectExtensions =
+    [
+        ".dcproj",
+        ".esproj",
+        ".sqlproj",
+        ".shproj",
+        ".vdproj"
+    ];
+
+    private static bool IsUnsupportedNonLanguageProjectDiagnostic(string message)
+    {
+        if (string.IsNullOrWhiteSpace(message))
+        {
+            return false;
+        }
+
+        if (message.Contains("not associated with a language", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        // Catch localized MSBuildWorkspace open warnings for benign non-C# VS companion projects
+        // (e.g. docker-compose.dcproj, .esproj, .sqlproj, .shproj, .vdproj) without hiding real .csproj errors.
+        if (!message.Contains(".csproj", StringComparison.OrdinalIgnoreCase))
+        {
+            foreach (var ext in BenignNonCSharpProjectExtensions)
+            {
+                if (message.Contains(ext, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
 
     private static GraphLoadStatus BuildRoslynLoadStatus(
         List<SelectedProject> selectedProjects,
@@ -1004,7 +1037,8 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
                 var compiledCleanly = compiledNames.Contains(sel.NormalizedName);
                 foreach (var msbDiag in matchingMsBuildDiags)
                 {
-                    if (IsNonFatalNuGetWarningDiagnostic(msbDiag.Message, assetsState) ||
+                    if (IsNuGetAuditDiagnostic(msbDiag.Message) ||
+                        IsNonFatalNuGetWarningDiagnostic(msbDiag.Message, assetsState) ||
                         (compiledCleanly && (IsUnselectedTfmCompileTargetDiagnostic(msbDiag.Message) ||
                                              IsNonFatalBuildTaskDiagnostic(msbDiag.Message))))
                     {
@@ -3156,6 +3190,12 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
                 continue;
             }
 
+            // Filter out benign non-C# VS solution project warnings (e.g. docker-compose.dcproj, .esproj, .sqlproj)
+            if (IsUnsupportedNonLanguageProjectDiagnostic(diag.Message))
+            {
+                continue;
+            }
+
             // Filter out MSBuild diagnostics targeting excluded test/auxiliary projects
             if (ReferencesExcludedCsproj(diag.Message, selectedCsprojFileNames))
             {
@@ -3196,9 +3236,40 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
         diagnostics.AddRange(cleaned);
     }
 
-    private static bool IsNuGetAuditDiagnostic(string message) =>
-        !string.IsNullOrWhiteSpace(message) &&
-        System.Text.RegularExpressions.Regex.IsMatch(message, @"\bNU190[1-4]\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+    private static bool IsNuGetAuditDiagnostic(string message)
+    {
+        if (string.IsNullOrWhiteSpace(message))
+        {
+            return false;
+        }
+
+        if (System.Text.RegularExpressions.Regex.IsMatch(
+                message, @"\bNU190[1-4]\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+        {
+            return true;
+        }
+
+        // MSBuildWorkspace strips NU1901-NU1904 codes and replays localized text from project.assets.json.
+        if (message.Contains("https://github.com/advisories/", StringComparison.OrdinalIgnoreCase) ||
+            message.Contains("github.com/advisories/", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (message.Contains("known ", StringComparison.OrdinalIgnoreCase) &&
+            message.Contains(" vulnerability", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (message.Contains("известная уязвимость", StringComparison.OrdinalIgnoreCase) ||
+            message.Contains("уязвимост", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return false;
+    }
 
     internal static string TruncateWorkspaceDiagnosticMessage(string message)
     {
@@ -4629,6 +4700,13 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
         if (csprojs.Length == 1) return csprojs[0];
         if (csprojs.Length > 1) return fullPath;
 
+        // Check 1 level deep in standard source folders (src/, Source/) for a .slnx/.sln
+        // (e.g. Bogus/Source/Bogus.sln) before falling back to recursive scanning.
+        if (TryFindShallowSourceSolution(fullPath, diagnostics) is { } shallowSln)
+        {
+            return shallowSln;
+        }
+
         // Fall back to recursive discovery (e.g., passing 'src/' subdirectory)
         var nestedSlnx = FindRecursiveSourceFiles(fullPath, "*.slnx");
         if (nestedSlnx.Count == 1) return nestedSlnx[0];
@@ -4648,6 +4726,64 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
         }
 
         throw new FileNotFoundException($"No .slnx, .sln, or .csproj file found in directory '{fullPath}'.", fullPath);
+    }
+
+    private static string? TryFindShallowSourceSolution(string rootDir, List<ExtractionDiagnostic>? diagnostics)
+    {
+        var slnxFiles = new List<string>();
+        var slnFiles = new List<string>();
+        var seenDirs = new HashSet<string>(
+            OperatingSystem.IsWindows() || OperatingSystem.IsMacOS() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+
+        try
+        {
+            foreach (var subDir in Directory.GetDirectories(rootDir))
+            {
+                var subName = Path.GetFileName(subDir);
+                if (!subName.Equals("src", StringComparison.OrdinalIgnoreCase) &&
+                    !subName.Equals("Source", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                if (!seenDirs.Add(Path.GetFullPath(subDir)))
+                {
+                    continue;
+                }
+
+                slnxFiles.AddRange(Directory.GetFiles(subDir, "*.slnx", SearchOption.TopDirectoryOnly));
+                slnFiles.AddRange(Directory.GetFiles(subDir, "*.sln", SearchOption.TopDirectoryOnly));
+            }
+        }
+        catch
+        {
+            return null;
+        }
+
+        if (slnxFiles.Count == 0 && slnFiles.Count == 0)
+        {
+            return null;
+        }
+
+        slnxFiles.Sort((a, b) => StringComparer.OrdinalIgnoreCase.Compare(Path.GetFileName(a), Path.GetFileName(b)));
+        slnFiles.Sort((a, b) => StringComparer.OrdinalIgnoreCase.Compare(Path.GetFileName(a), Path.GetFileName(b)));
+
+        var rootName = Path.GetFileName(Path.TrimEndingDirectorySeparator(rootDir));
+        var preferred = slnxFiles.Count > 0 ? slnxFiles : slnFiles;
+        var chosen = preferred.FirstOrDefault(f =>
+            Path.GetFileNameWithoutExtension(f).Equals(rootName, StringComparison.OrdinalIgnoreCase))
+            ?? preferred[0];
+        var allSolutions = slnxFiles.Concat(slnFiles).ToArray();
+        if (allSolutions.Length > 1)
+        {
+            var others = allSolutions
+                .Where(f => !string.Equals(f, chosen, StringComparison.OrdinalIgnoreCase))
+                .Select(f => Path.GetRelativePath(rootDir, f).Replace('\\', '/'));
+            diagnostics?.Add(new ExtractionDiagnostic(
+                ExtractionDiagnosticSeverity.Warning,
+                $"Multiple solution files found under source directories of '{rootDir}'; selected '{Path.GetRelativePath(rootDir, chosen).Replace('\\', '/')}' (ignored: {string.Join(", ", others)}). Pass the explicit solution file path to analyze a different solution."));
+        }
+
+        return chosen;
     }
 
     private static bool HasSourceTargetInDirectory(string dir)

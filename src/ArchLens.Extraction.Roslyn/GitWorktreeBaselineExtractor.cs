@@ -44,14 +44,32 @@ public static partial class GitWorktreeBaselineExtractor
         }
     }
 
+    private static readonly TimeSpan FastProcessTimeout = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan WorktreeAddTimeout = TimeSpan.FromSeconds(90);
+    private static readonly TimeSpan WorktreeCleanupTimeout = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan RestoreProcessTimeout = TimeSpan.FromSeconds(120);
+
     public static string? TryGetGitHeadSha(string targetPath)
+    {
+        try
+        {
+            return Task.Run(() => TryGetGitHeadShaAsync(targetPath, CancellationToken.None))
+                .GetAwaiter().GetResult();
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public static async Task<string?> TryGetGitHeadShaAsync(string targetPath, CancellationToken cancellationToken = default)
     {
         try
         {
             var workDir = ResolveWorkingDirectory(targetPath);
             if (workDir is null) return null;
-            var (exitCode, stdout, _) = RunProcessAsync("git", ["rev-parse", "HEAD"], workDir, CancellationToken.None)
-                .GetAwaiter().GetResult();
+            var (exitCode, stdout, _) = await RunProcessAsync(
+                "git", ["rev-parse", "HEAD"], workDir, FastProcessTimeout, cancellationToken).ConfigureAwait(false);
             if (exitCode == 0)
             {
                 var sha = stdout.Trim();
@@ -61,9 +79,13 @@ public static partial class GitWorktreeBaselineExtractor
                 }
             }
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
         catch
         {
-            // Not a git repository or git unavailable
+            // Not a git repository, git unavailable, or timed out
         }
         return null;
     }
@@ -83,7 +105,7 @@ public static partial class GitWorktreeBaselineExtractor
             ?? throw new DirectoryNotFoundException($"Target path does not exist: '{fullTarget}'.");
 
         var (rootExit, rootOut, rootErr) = await RunProcessAsync(
-            "git", ["rev-parse", "--show-toplevel"], workDir, cancellationToken);
+            "git", ["rev-parse", "--show-toplevel"], workDir, FastProcessTimeout, cancellationToken).ConfigureAwait(false);
         if (rootExit != 0 || string.IsNullOrWhiteSpace(rootOut))
         {
             throw new InvalidOperationException(
@@ -92,7 +114,7 @@ public static partial class GitWorktreeBaselineExtractor
 
         var repoRoot = Path.GetFullPath(rootOut.Trim());
         var (shaExit, shaOut, shaErr) = await RunProcessAsync(
-            "git", ["rev-parse", "--verify", "--end-of-options", $"{trimmedRef}^{{commit}}"], repoRoot, cancellationToken);
+            "git", ["rev-parse", "--verify", "--end-of-options", $"{trimmedRef}^{{commit}}"], repoRoot, FastProcessTimeout, cancellationToken).ConfigureAwait(false);
         if (shaExit != 0 || string.IsNullOrWhiteSpace(shaOut))
         {
             throw new ArgumentException(
@@ -126,7 +148,7 @@ public static partial class GitWorktreeBaselineExtractor
         try
         {
             var (addExit, _, addErr) = await RunProcessAsync(
-                "git", ["worktree", "add", "--detach", "--", tempWorktreeDir, resolvedSha], repoRoot, cancellationToken);
+                "git", ["worktree", "add", "--detach", "--", tempWorktreeDir, resolvedSha], repoRoot, WorktreeAddTimeout, cancellationToken).ConfigureAwait(false);
             if (addExit != 0)
             {
                 throw new InvalidOperationException(
@@ -157,7 +179,8 @@ public static partial class GitWorktreeBaselineExtractor
                             "dotnet",
                             ["restore", restoreTarget, "--nologo", "-v", "quiet"],
                             Path.GetDirectoryName(restoreTarget) ?? tempWorktreeDir,
-                            cancellationToken);
+                            RestoreProcessTimeout,
+                            cancellationToken).ConfigureAwait(false);
                     }
                 }
                 catch
@@ -187,7 +210,7 @@ public static partial class GitWorktreeBaselineExtractor
                 try
                 {
                     await RunProcessAsync(
-                        "git", ["worktree", "remove", "--force", "--", tempWorktreeDir], repoRoot, CancellationToken.None);
+                        "git", ["worktree", "remove", "--force", "--", tempWorktreeDir], repoRoot, WorktreeCleanupTimeout, CancellationToken.None).ConfigureAwait(false);
                 }
                 catch
                 {
@@ -211,7 +234,7 @@ public static partial class GitWorktreeBaselineExtractor
             {
                 try
                 {
-                    await RunProcessAsync("git", ["worktree", "prune"], repoRoot, CancellationToken.None);
+                    await RunProcessAsync("git", ["worktree", "prune"], repoRoot, FastProcessTimeout, CancellationToken.None).ConfigureAwait(false);
                 }
                 catch
                 {
@@ -470,17 +493,23 @@ public static partial class GitWorktreeBaselineExtractor
         string fileName,
         IReadOnlyList<string> args,
         string workingDirectory,
+        TimeSpan timeout,
         CancellationToken cancellationToken)
     {
         var psi = new ProcessStartInfo
         {
             FileName = fileName,
             WorkingDirectory = workingDirectory,
+            RedirectStandardInput = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             UseShellExecute = false,
             CreateNoWindow = true
         };
+        if (fileName.Equals("git", StringComparison.OrdinalIgnoreCase))
+        {
+            psi.Environment["GIT_TERMINAL_PROMPT"] = "0";
+        }
         foreach (var arg in args)
         {
             psi.ArgumentList.Add(arg);
@@ -488,11 +517,33 @@ public static partial class GitWorktreeBaselineExtractor
 
         using var proc = Process.Start(psi)
             ?? throw new InvalidOperationException($"Failed to start '{fileName}'.");
-        var stdoutTask = proc.StandardOutput.ReadToEndAsync(cancellationToken);
-        var stderrTask = proc.StandardError.ReadToEndAsync(cancellationToken);
-        await proc.WaitForExitAsync(cancellationToken);
-        var stdout = await stdoutTask;
-        var stderr = await stderrTask;
-        return (proc.ExitCode, stdout, stderr);
+
+        // Close redirected stdin immediately so Windows child processes (e.g. MinGW git.exe)
+        // never inherit the parent MCP server's anonymous stdin pipe or stall waiting for input.
+        try { proc.StandardInput.Close(); } catch { }
+
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(timeout);
+        var ct = timeoutCts.Token;
+
+        var stdoutTask = proc.StandardOutput.ReadToEndAsync(ct);
+        var stderrTask = proc.StandardError.ReadToEndAsync(ct);
+        try
+        {
+            await proc.WaitForExitAsync(ct).ConfigureAwait(false);
+            var stdout = await stdoutTask.ConfigureAwait(false);
+            var stderr = await stderrTask.ConfigureAwait(false);
+            return (proc.ExitCode, stdout, stderr);
+        }
+        catch (OperationCanceledException)
+        {
+            try { proc.Kill(entireProcessTree: true); } catch { }
+            try { await Task.WhenAll(stdoutTask, stderrTask).WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false); } catch { }
+            if (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            throw new TimeoutException($"Process '{fileName}' timed out after {timeout.TotalSeconds:0.#}s.");
+        }
     }
 }
