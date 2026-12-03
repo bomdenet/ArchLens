@@ -411,7 +411,7 @@ internal static class CliOptionsParser
             {
                 return "architectural";
             }
-            if (normalized == "all")
+            if (normalized is "all" or "default")
             {
                 categories ??= ["all"];
                 return "all";
@@ -419,10 +419,7 @@ internal static class CliOptionsParser
             return "project";
         }
 
-        var hasExplicitOverrides = options.ContainsKey("categories") ||
-                                   options.ContainsKey("analyzer-categories") ||
-                                   options.ContainsKey("min-severity");
-        return hasExplicitOverrides ? null : "architectural";
+        return "architectural";
     }
 
     internal static string ResolveFormat(Dictionary<string, string> options)
@@ -674,7 +671,7 @@ internal static class CliOptionsValidator
             "check" => ["rules", "preset", "root-namespace", "fail-on-warning", "include-analyzers", "categories", "analyzer-categories", "include-degraded", "sarif", "summary-only", "include-methods", "elevate-warnings"],
             "dead-code" => ["scope", "profile", "filter", "public-api-entry-points", "no-public-api-entry-points", "top", "rules", "include-methods", "include-test-only"],
             "di" => ["lifetime", "project", "service-type", "only-captive", "only-unregistered", "include-registrations", "fail-on-captive", "include-degraded", "same-project-only"],
-            "analyzers" => ["categories", "analyzer-categories", "min-severity", "elevate-warnings", "filter", "include-degraded", "sarif", "top", "profile", "max-per-rule", "exclude-rules"],
+            "analyzers" => ["categories", "analyzer-categories", "min-severity", "elevate-warnings", "filter", "include-degraded", "sarif", "top", "profile", "max-per-rule", "exclude-rules", "summary-only"],
             "baseline" => ["rules", "preset", "root-namespace", "include-degraded", "include-methods"],
             "diff" => ["baseline", "baseline-file", "git-ref", "rules", "preset", "root-namespace", "sarif", "fail-on-new-errors", "fail-on-new-warnings", "include-degraded", "include-methods"],
             "query" => ["schema", "max-rows", "include-methods", "include-analyzers", "categories", "analyzer-categories", "elevate-warnings"],
@@ -738,7 +735,7 @@ internal static class CliHelp
           archlens suggest-config <path> [--output <file>] [--json]
           archlens dead-code      <path> [--scope type|method] [--profile auto|app|lib|strict] [--rules <yaml>] [--filter <glob>] [--public-api-entry-points true|false | --no-public-api-entry-points] [--include-test-only] [--top 100] [--include-tests] [--tfm <tfm>] [--json]
           archlens di             <path> [--lifetime singleton|scoped|transient] [--project <glob>] [--service-type <substr|glob>] [--only-captive] [--only-unregistered] [--same-project-only] [--include-registrations] [--fail-on-captive] [--include-degraded] [--include-tests] [--tfm <tfm>] [--json]  (Roslyn only)
-          archlens analyzers      <path> [--profile architectural|project|all] [--categories <list>] [--min-severity warning|info|error] [--elevate-warnings] [--max-per-rule <N>] [--exclude-rules <id1,id2>] [--filter <glob>] [--include-degraded] [--format text|json|sarif | --json | --sarif] [--output <file>] [--top 100] [--include-tests] [--tfm <tfm>]  (Roslyn only)
+          archlens analyzers      <path> [--profile architectural|project|all] [--categories <list>] [--min-severity warning|info|error] [--elevate-warnings] [--max-per-rule <N>] [--exclude-rules <id1,id2>] [--filter <glob>] [--summary-only] [--include-degraded] [--format text|json|sarif | --json | --sarif] [--output <file>] [--top 100] [--include-tests] [--tfm <tfm>]  (Roslyn only)
           archlens baseline       <path> [--rules <yaml>] [--preset <name>] [--root-namespace <ns>] [--output <file|dir>] [--include-degraded] [--include-tests] [--include-methods] [--tfm <tfm>] [--json]
           archlens diff           <path> [--baseline|--baseline-file .archlens-baseline.json | --git-ref <ref>] [--rules <yaml>] [--preset <name>] [--root-namespace <ns>] [--format text|json|sarif | --json | --sarif] [--output <file>] [--fail-on-new-errors] [--fail-on-new-warnings] [--include-degraded] [--include-tests] [--include-methods] [--tfm <tfm>]
           archlens inspect        <path> <symbol> [--include-methods] [--tfm <tfm>] [--json]

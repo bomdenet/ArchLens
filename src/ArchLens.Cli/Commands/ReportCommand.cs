@@ -59,7 +59,7 @@ internal static class ReportCommand
             snapshot.Graph,
             rules,
             maxViolations: 500,
-            includeAnalyzerDiagnostics: req.IncludeAnalyzers,
+            includeAnalyzerDiagnostics: false,
             extraMetricCalculators: plugins.MetricCalculators,
             extraEntryPointDetectors: extraDetectors,
             excludeDegradedProjects: !req.IncludeDegraded,
@@ -141,7 +141,9 @@ internal static class ReportCommand
                    ?? YamlRuleSetProvider.DiscoverConfigFile(snapshot.Graph.RootPath)));
         if (!string.IsNullOrWhiteSpace(reportRulesFile) && ctx.YamlProvider.CanLoad(reportRulesFile))
         {
-            reportAck.AddRange(ctx.YamlProvider.LoadDeadCodeAcknowledgements(reportRulesFile, deadScope));
+            reportAck.AddRange(ctx.YamlProvider.LoadDeadCodeAcknowledgements(
+                reportRulesFile,
+                deadScope == NodeKind.Method ? null : deadScope));
             reportExcl.AddRange(ctx.YamlProvider.LoadDeadCodeExcludes(reportRulesFile, deadScope));
         }
 

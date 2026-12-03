@@ -1,4 +1,6 @@
+using System.Diagnostics;
 using System.Globalization;
+using System.Text;
 using System.Text.Json;
 using ArchLens.Analysis;
 using ArchLens.Extraction.Roslyn;
@@ -77,7 +79,8 @@ internal static class BaselineDiffCommand
         var includeMethods = req.IncludeMethods || preloaded.RequiresMethods;
         var scanTestRefs = preloaded.HasDeadCodeRule && !req.IncludeTests;
 
-        var (resolvedBaseline, baselineErrExit) = await ResolveBaselineAsync(ctx, includeMethods, scanTestRefs);
+        var (resolvedBaseline, baselineErrExit) = await ResolveBaselineAsync(
+            ctx, includeMethods, scanTestRefs, preloaded.ConfigurationFingerprint);
         if (baselineErrExit.HasValue) return baselineErrExit.Value;
 
         var baseline = resolvedBaseline!.Snapshot;
@@ -169,7 +172,8 @@ internal static class BaselineDiffCommand
     private static async Task<(ResolvedBaseline? Baseline, int? ErrorExit)> ResolveBaselineAsync(
         CliContext ctx,
         bool includeMethods,
-        bool scanTestRefs)
+        bool scanTestRefs,
+        string? currentRuleFingerprint)
     {
         var req = ctx.Request;
 
@@ -182,6 +186,19 @@ internal static class BaselineDiffCommand
                 scanTestReferences: scanTestRefs);
             var (snap, resolvedSha) = await GitWorktreeBaselineExtractor.ExtractAsync(
                 req.TargetPath, gitRef, baselineOpts, ctx.PersistentCache);
+            if (!string.Equals(snap.RuleConfigurationFingerprint, currentRuleFingerprint, StringComparison.Ordinal))
+            {
+                var gitRuleFp = await TryResolveGitRefRuleFingerprintAsync(
+                    req.TargetPath,
+                    resolvedSha,
+                    ctx.YamlProvider,
+                    req.Options.GetValueOrDefault("root-namespace"),
+                    currentRuleFingerprint);
+                if (gitRuleFp is not null)
+                {
+                    snap = snap with { RuleConfigurationFingerprint = gitRuleFp };
+                }
+            }
             var shortSha = resolvedSha.Length >= 8 ? resolvedSha[..8] : resolvedSha;
             return (new ResolvedBaseline(snap, $"git:{gitRef.Trim()} ({shortSha})", null), null);
         }
@@ -499,6 +516,159 @@ internal static class BaselineDiffCommand
                 w.WriteLine($"  - [{v.Severity}] {v.RuleId}: {v.Message}");
             }
         }
+    }
+
+    internal static async Task<string?> TryResolveGitRefRuleFingerprintAsync(
+        string targetPath,
+        string resolvedSha,
+        YamlRuleSetProvider yamlProvider,
+        string? rootNamespaceOverride,
+        string? currentRuleFingerprint = null)
+    {
+        if (string.IsNullOrWhiteSpace(resolvedSha))
+        {
+            return null;
+        }
+
+        try
+        {
+            var fullTarget = Path.GetFullPath(targetPath);
+            var workDir = Directory.Exists(fullTarget)
+                ? fullTarget
+                : Path.GetDirectoryName(fullTarget);
+            if (string.IsNullOrWhiteSpace(workDir) || !Directory.Exists(workDir))
+            {
+                return null;
+            }
+
+            var (rootExit, rootOut) = await RunGitStdoutAsync(["rev-parse", "--show-toplevel"], workDir);
+            if (rootExit != 0 || string.IsNullOrWhiteSpace(rootOut))
+            {
+                return null;
+            }
+
+            var repoRoot = Path.GetFullPath(rootOut.Trim());
+            var startDir = CliContext.ResolveCliTargetRoot(targetPath);
+            var relDir = Path.GetRelativePath(repoRoot, startDir).Replace('\\', '/');
+            if (relDir.StartsWith("..", StringComparison.Ordinal))
+            {
+                relDir = Path.GetRelativePath(repoRoot, workDir).Replace('\\', '/');
+                if (relDir.StartsWith("..", StringComparison.Ordinal))
+                {
+                    return null;
+                }
+            }
+
+            string[] candidates = [".archlens.yaml", ".archlens.yml", "archlens.yaml", "archlens.yml"];
+            var currentRel = relDir == "." ? string.Empty : relDir.Trim('/');
+            while (true)
+            {
+                foreach (var candidate in candidates)
+                {
+                    var gitRelPath = string.IsNullOrEmpty(currentRel) ? candidate : $"{currentRel}/{candidate}";
+                    var (existsExit, _) = await RunGitStdoutAsync(["cat-file", "-e", $"{resolvedSha}:{gitRelPath}"], repoRoot);
+                    if (existsExit != 0)
+                    {
+                        continue;
+                    }
+
+                    var (catExit, yamlText) = await RunGitStdoutAsync(["cat-file", "--filters", $"{resolvedSha}:{gitRelPath}"], repoRoot);
+                    if (catExit != 0)
+                    {
+                        (catExit, yamlText) = await RunGitStdoutAsync(["show", $"{resolvedSha}:{gitRelPath}"], repoRoot);
+                    }
+                    if (catExit != 0)
+                    {
+                        return null;
+                    }
+
+                    var fp = await ComputeYamlFingerprintAsync(yamlProvider, yamlText, rootNamespaceOverride);
+                    if (currentRuleFingerprint is not null && !string.Equals(fp, currentRuleFingerprint, StringComparison.Ordinal))
+                    {
+                        // Avoid false rule-diff warnings when only LF vs CRLF line endings differ between git checkout filters and the working tree.
+                        var altText = yamlText.Contains("\r\n", StringComparison.Ordinal)
+                            ? yamlText.Replace("\r\n", "\n", StringComparison.Ordinal)
+                            : yamlText.Replace("\n", "\r\n", StringComparison.Ordinal);
+                        var altFp = await ComputeYamlFingerprintAsync(yamlProvider, altText, rootNamespaceOverride);
+                        if (string.Equals(altFp, currentRuleFingerprint, StringComparison.Ordinal))
+                        {
+                            return altFp;
+                        }
+                    }
+                    return fp;
+                }
+
+                if (string.IsNullOrEmpty(currentRel))
+                {
+                    break;
+                }
+
+                var slash = currentRel.LastIndexOf('/');
+                currentRel = slash > 0 ? currentRel[..slash] : string.Empty;
+            }
+
+            return YamlRuleSetProvider.GetConfigurationFingerprint(null, null, rootNamespaceOverride);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static async Task<string> ComputeYamlFingerprintAsync(
+        YamlRuleSetProvider yamlProvider,
+        string yamlText,
+        string? rootNamespaceOverride)
+    {
+        var tempFile = Path.Combine(Path.GetTempPath(), $"archlens-git-rules-{Guid.NewGuid():N}.yaml");
+        try
+        {
+            await File.WriteAllTextAsync(tempFile, yamlText);
+            _ = yamlProvider.LoadRules(
+                tempFile,
+                rootNamespaceOverride,
+                extraPresets: null,
+                out var yamlRootNs,
+                out var fileFp,
+                out var mergedPresets);
+            var effRootNs = !string.IsNullOrWhiteSpace(rootNamespaceOverride) ? rootNamespaceOverride : yamlRootNs;
+            return YamlRuleSetProvider.GetConfigurationFingerprint(fileFp, mergedPresets, effRootNs);
+        }
+        finally
+        {
+            try { if (File.Exists(tempFile)) File.Delete(tempFile); } catch { }
+        }
+    }
+
+    private static async Task<(int ExitCode, string StdOut)> RunGitStdoutAsync(
+        IReadOnlyList<string> args,
+        string workingDirectory)
+    {
+        var psi = new ProcessStartInfo
+        {
+            FileName = "git",
+            WorkingDirectory = workingDirectory,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            UseShellExecute = false,
+            CreateNoWindow = true
+        };
+        foreach (var arg in args)
+        {
+            psi.ArgumentList.Add(arg);
+        }
+
+        using var proc = Process.Start(psi);
+        if (proc is null)
+        {
+            return (-1, string.Empty);
+        }
+        var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+        var stderrTask = proc.StandardError.ReadToEndAsync();
+        await proc.WaitForExitAsync();
+        _ = await stderrTask;
+        return (proc.ExitCode, await stdoutTask);
     }
 
     private static string FormatDelta(int delta) => delta.ToString("+#;-#;0", CultureInfo.InvariantCulture);

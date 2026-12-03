@@ -13,8 +13,10 @@ namespace ArchLens.Mcp;
 /// </summary>
 internal static partial class McpResponseFormatter
 {
-    [GeneratedRegex(@"(?<=[\(,< \[])System\.(?:Collections\.(?:Generic|Immutable|Concurrent)\.|Threading\.(?:Tasks\.)?)?", RegexOptions.CultureInvariant)]
-    private static partial Regex VerboseSystemPrefixRegex();
+    private const int MaxCompactMethodParamListLength = 100;
+
+    [GeneratedRegex(@"(?:global::)?\b(?:[A-Za-z_][A-Za-z0-9_]*\.)+", RegexOptions.CultureInvariant)]
+    private static partial Regex QualifiedNamespacePrefixRegex();
     public static readonly JsonSerializerOptions JsonOptions = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
@@ -1257,8 +1259,45 @@ internal static partial class McpResponseFormatter
         }
 
         var header = fullName[..openParen];
-        var args = VerboseSystemPrefixRegex().Replace(fullName[openParen..], string.Empty);
-        return header + args;
+        var closeParen = fullName.LastIndexOf(')');
+        var hasClosingParen = closeParen > openParen;
+        var rawParams = hasClosingParen
+            ? fullName[(openParen + 1)..closeParen]
+            : fullName[(openParen + 1)..];
+        var suffix = hasClosingParen ? fullName[(closeParen + 1)..] : string.Empty;
+
+        var compactParams = QualifiedNamespacePrefixRegex().Replace(rawParams, string.Empty);
+        if (compactParams.Length > MaxCompactMethodParamListLength)
+        {
+            compactParams = TruncateParameterList(compactParams, MaxCompactMethodParamListLength);
+        }
+
+        return hasClosingParen
+            ? $"{header}({compactParams}){suffix}"
+            : $"{header}({compactParams}";
+    }
+
+    private static string TruncateParameterList(string paramList, int maxLength)
+    {
+        const string commaEllipsis = ", ...";
+        const string ellipsis = "...";
+        if (paramList.Length <= maxLength)
+        {
+            return paramList;
+        }
+
+        var commaLimit = Math.Min(maxLength - commaEllipsis.Length, paramList.Length - 1);
+        if (commaLimit > 0)
+        {
+            var cut = paramList.LastIndexOf(',', commaLimit);
+            if (cut >= maxLength / 3)
+            {
+                return paramList[..cut].TrimEnd() + commaEllipsis;
+            }
+        }
+
+        var budget = Math.Max(1, maxLength - ellipsis.Length);
+        return paramList[..budget].TrimEnd(' ', ',', '<', '(') + ellipsis;
     }
 
     private static void AddDefaultSortMetrics(Dictionary<string, object?> d, NodeMetrics m, string sortBy, bool isApproximate = false)

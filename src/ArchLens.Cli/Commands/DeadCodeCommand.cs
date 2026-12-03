@@ -120,7 +120,9 @@ internal static class DeadCodeCommand
             return (null, null);
         }
 
-        var loadedAcks = ctx.YamlProvider.LoadDeadCodeAcknowledgements(configFile, scope);
+        var loadedAcks = ctx.YamlProvider.LoadDeadCodeAcknowledgements(
+            configFile,
+            scope == NodeKind.Method ? null : scope);
         var loadedExcludes = ctx.YamlProvider.LoadDeadCodeExcludes(configFile, scope);
         return (loadedAcks.Count > 0 ? loadedAcks : null, loadedExcludes.Count > 0 ? loadedExcludes : null);
     }

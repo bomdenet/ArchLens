@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 using ArchLens.Analysis;
 using ArchLens.Extraction.Metadata;
 using ArchLens.Extraction.Roslyn;
@@ -558,22 +559,15 @@ internal static class CliRuleLoader
     }
 }
 
-internal static class CliFormatting
+internal static partial class CliFormatting
 {
-    private static readonly (string Full, string Short)[] CompactTypeReplacements =
+    private const int MaxCompactMethodParamListLength = 100;
+
+    [GeneratedRegex(@"(?:global::)?\b(?:[A-Za-z_][A-Za-z0-9_]*\.)+", RegexOptions.CultureInvariant)]
+    private static partial Regex QualifiedNamespacePrefixRegex();
+
+    private static readonly (string Full, string Short)[] CompactPrimitiveReplacements =
     [
-        ("System.Collections.Generic.", ""),
-        ("System.Collections.Concurrent.", ""),
-        ("System.Collections.Immutable.", ""),
-        ("System.Collections.ObjectModel.", ""),
-        ("System.Collections.", ""),
-        ("System.Threading.Tasks.", ""),
-        ("System.Threading.", ""),
-        ("System.Linq.Expressions.", ""),
-        ("System.Linq.", ""),
-        ("System.Text.Json.", ""),
-        ("System.Text.", ""),
-        ("System.IO.", ""),
         ("System.String", "string"),
         ("System.Int32", "int"),
         ("System.Int64", "long"),
@@ -587,8 +581,7 @@ internal static class CliFormatting
         ("System.Byte", "byte"),
         ("System.Char", "char"),
         ("System.Object", "object"),
-        ("System.Void", "void"),
-        ("System.", "")
+        ("System.Void", "void")
     ];
 
     public static HashSet<string> FindDuplicateTypeFullNames(CodeGraph graph)
@@ -632,12 +625,51 @@ internal static class CliFormatting
         }
 
         var prefix = fullName[..openParen];
-        var paramsPart = fullName[openParen..];
-        foreach (var (full, shortName) in CompactTypeReplacements)
+        var closeParen = fullName.LastIndexOf(')');
+        var hasClosingParen = closeParen > openParen;
+        var rawParams = hasClosingParen
+            ? fullName[(openParen + 1)..closeParen]
+            : fullName[(openParen + 1)..];
+        var suffix = hasClosingParen ? fullName[(closeParen + 1)..] : string.Empty;
+
+        var paramsPart = rawParams;
+        foreach (var (full, shortName) in CompactPrimitiveReplacements)
         {
             paramsPart = paramsPart.Replace(full, shortName, StringComparison.Ordinal);
         }
-        return prefix + paramsPart;
+        paramsPart = QualifiedNamespacePrefixRegex().Replace(paramsPart, string.Empty);
+
+        if (paramsPart.Length > MaxCompactMethodParamListLength)
+        {
+            paramsPart = TruncateParameterList(paramsPart, MaxCompactMethodParamListLength);
+        }
+
+        return hasClosingParen
+            ? $"{prefix}({paramsPart}){suffix}"
+            : $"{prefix}({paramsPart}";
+    }
+
+    private static string TruncateParameterList(string paramList, int maxLength)
+    {
+        const string commaEllipsis = ", ...";
+        const string ellipsis = "...";
+        if (paramList.Length <= maxLength)
+        {
+            return paramList;
+        }
+
+        var commaLimit = Math.Min(maxLength - commaEllipsis.Length, paramList.Length - 1);
+        if (commaLimit > 0)
+        {
+            var cut = paramList.LastIndexOf(',', commaLimit);
+            if (cut >= maxLength / 3)
+            {
+                return paramList[..cut].TrimEnd() + commaEllipsis;
+            }
+        }
+
+        var budget = Math.Max(1, maxLength - ellipsis.Length);
+        return paramList[..budget].TrimEnd(' ', ',', '<', '(') + ellipsis;
     }
 
     public static List<string> CollectWorkspaceSelectionWarnings(CodeGraph graph) =>
