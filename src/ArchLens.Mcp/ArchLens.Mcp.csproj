@@ -23,7 +23,7 @@
     <PackageId>ArchLens.Mcp</PackageId>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <Description>ArchLens MCP Server - Model Context Protocol server giving AI coding agents architectural insight into C#/.NET codebases.</Description>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>net11.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
   </PropertyGroup>

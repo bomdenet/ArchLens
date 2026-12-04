@@ -32,7 +32,7 @@ It gives AI coding agents architectural visibility (similar to NDepend, but open
 ## Quick Start
 
 ### Prerequisites
-- [.NET 10 SDK](https://dotnet.microsoft.com/)
+- [.NET 11 SDK](https://dotnet.microsoft.com/)
 
 ### Install as a .NET Global Tool
 ```bash

@@ -71,7 +71,7 @@ A proxy lets distributed users report feedback without holding a repository PAT.
   "tool": "hotspots",
   "fingerprint": "9d07abd8f6e3",
   "appVersion": "0.16.0",
-  "runtime": ".NET 10.0.12 (win-x64)",
+  "runtime": ".NET 11.0.0 (win-x64)",
   "createdAtUtc": "2026-11-25T16:49:14.0000000+00:00"
 }
 ```

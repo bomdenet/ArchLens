@@ -20,12 +20,12 @@ Reference `ArchLens.Model` (dependency-free) and implement any of the three publ
 
 ## Quick-Start Plugin Project
 
-Create a class library targeting `net10.0` referencing `ArchLens.Model`:
+Create a class library targeting `net11.0` referencing `ArchLens.Model`:
 
 ```xml
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>net11.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <EnableDynamicLoading>true</EnableDynamicLoading>
