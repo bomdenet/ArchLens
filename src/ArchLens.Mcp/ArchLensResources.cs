@@ -51,14 +51,14 @@ public static class ArchLensResources
         - `root_namespace`: optional root namespace prefix for presets (e.g. `MyApp`)
         - `layers`: optional layer-to-namespace mapping for presets (`domain`, `application`, `infrastructure`, `presentation`, or custom layer keys such as `shared`, `common`, `features`, `modules`, `building_blocks`); values accept either a list of glob strings (`domain: ["MyApp.Core.*"]`) or a single scalar string (`domain: "MyApp.Core.*"`)
           - Built-in default layer aliases apply automatically when `layers:` is omitted:
-            - `domain`: `Domain`, `Core`, `Model`, `Models`, `Entities`
+            - `domain`: `Domain`, `Core`, `ApplicationCore`, `Model`, `Models`, `Entities`
             - `application`: `Application`, `UseCases`, `AppServices`
             - `infrastructure`: `Infrastructure`, `Persistence`, `Data`, `Storage`, `Adapters`, `Clients`, `External`
-            - `presentation`: `Presentation`, `Web`, `Api`, `App`, `Ui`, `Shell`, `Cli`, `Host`, `Server`, `Bot`, `Endpoints`, `Pages`, `Mcp`
+            - `presentation`: `Presentation`, `Web`, `Api`, `PublicApi`, `WebApi`, `App`, `Ui`, `Shell`, `Cli`, `Host`, `Server`, `Bot`, `Endpoints`, `Pages`, `Mcp`
             - `features`: `Features`, `Pages`, `Endpoints`
-        - `exclude`: optional global list of glob exclusions applied across `forbid_dependency`, `max_metric`, `god_class`, `naming_convention`, `slice_isolation`, and `no_dead_code` rules
+        - `exclude`: optional global list of glob exclusions applied across `forbid_dependency`, `allow_only_dependencies`, `max_metric`, `god_class`, `naming_convention`, `slice_isolation`, and `no_dead_code` rules
         - `acknowledge`: optional list of `{ symbol: "<glob>", reason: "<text>" }` objects (not bare strings) for intentionally unreferenced symbols (excluded from dead-code reports)
-        - `rules`: list of custom rule entries (entries sharing a preset rule `id` override the preset rule)
+        - `rules`: list of custom rule entries (entries sharing a preset rule `id` and type override the preset rule; a different type with the same `id` is rejected)
 
         ## Common rule fields (all rule entries under `rules:`)
         - `id`: optional rule identifier (defaults to `RULE-001`, `RULE-002`, ...)

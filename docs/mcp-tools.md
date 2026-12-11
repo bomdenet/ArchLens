@@ -1,117 +1,257 @@
-# ArchLens MCP Tools Specification
+# ArchLens MCP Tools
 
-Tools follow a **coarse-grained + token-efficient** design: a focused set of 14 tools without redundant `archlens_` prefixes (MCP clients namespace tools by server name), compact JSON omitting `null` fields, relative `file:line` locations, and built-in pagination/size caps.
+ArchLens exposes **14 coarse-grained MCP tools**. Tool names omit the redundant `archlens_` prefix because MCP clients namespace tools by server name. Responses are compact JSON with `null` fields omitted, relative `file:line` locations, pagination, and size caps.
 
-> **Plugin Security:** Repository-local plugins in `.archlens/plugins/*.dll` are disabled by default and loaded only when explicitly opted in at host startup (`archlens-mcp --allow-plugins` or `ARCHLENS_ALLOW_PLUGINS=1`). See [docs/plugins.md](plugins.md).
+> When `ARCHLENS_FEEDBACK_MODE=off`, the `give_feedback` tool is hidden from `tools/list` and calls to it are rejected as an unknown tool, leaving 13 visible tools. See [docs/feedback.md](feedback.md).
+
+> Repository plugins are disabled by default and loaded only when explicitly opted in at host startup (`archlens-mcp --allow-plugins`, `--plugins <dir>`, `ARCHLENS_PLUGINS_DIR`, or `ARCHLENS_ALLOW_PLUGINS=1`). The collectible `AssemblyLoadContext` is not a sandbox. See [docs/plugins.md](plugins.md#security-and-trust-model).
+
+---
+
+## Conventions
+
+- **Path:** most tools accept a `.slnx`, `.sln`, `.csproj`, compiled `.dll`/`.exe`, or a directory. Tools that require source say so explicitly.
+- **Pagination:** list-oriented tools accept `offset`; check-style tools also accept a maximum item count.
+- **Compact output:** `summaryOnly: true` returns counts and top-level findings without the full list.
+- **Caching:** `refresh: true` bypasses the in-memory and persistent graph cache and re-extracts the workspace.
+- **Tests:** `includeTests: false` by default; test projects are excluded from the graph and test-only symbols are separated from dead-code candidates.
+- **Methods:** method nodes are excluded by default. Pass `includeMethods: true` when inspecting, impacting, or querying methods.
+- **Target framework:** `targetFramework` selects a TFM for multi-targeted projects.
+- **Backend:** `backend: "auto" | "roslyn" | "il"`. IL is fast but approximate and does not support cognitive complexity, DI registrations, or Roslyn analyzers.
+
+---
+
+## Common Parameters
+
+| Parameter | Type | Default | Notes |
+| :--- | :--- | :--- | :--- |
+| `path` | string | required for most tools | Target solution, project, assembly, or directory. `query` also accepts `path: null` for schema-only calls. |
+| `refresh` | bool | `false` | Force re-extraction and refresh the persistent cache. |
+| `includeTests` | bool | `false` | Include test and test-support projects. |
+| `includeMethods` | bool | `false` | Include method nodes and method-level edges. |
+| `targetFramework` | string | auto | TFM for multi-targeted projects. |
+| `backend` | string | auto | `auto`, `roslyn`, or `il`. |
+| `summaryOnly` | bool | `false` | Return a compact summary. |
+| `offset` | int | `0` | Pagination offset where the tool returns a list. |
+| `fields` | string | all | CSV output-field filter; accepted values are tool-specific. |
+| `includeDegraded` | bool | `false` | Allow partially loaded workspaces where the tool would otherwise refuse. |
+| `rulesPath` | string | discovered | Explicit `.archlens.yaml` path. |
+| `preset` | string | none | Built-in preset ID or alias; comma-separated lists are accepted. |
+| `rootNamespace` | string | inferred | Root namespace used by preset layer rules. |
+| `includeAnalyzers` | bool | `false` | Populate Roslyn analyzer diagnostics where supported. Requires Roslyn. |
 
 ---
 
 ## Tool Catalog
 
-| Tool | Purpose | Key Parameters |
-| :--- | :--- | :--- |
-| `overview` | Single-call solution map: projects, references, top namespaces, actionable + raw/suppressed cycle counts, MSBuild load status | `path`, `refresh?`, `includeTests?`, `includeMethods?`, `summaryOnly?`, `includePackages?`, `includeFullDiagnostics?`, `topNamespacesLimit?`, `targetFramework?`, `backend?` |
-| `suggest_config` | Inspect solution topology and infer a ready-to-use `.archlens.yaml` (`rootNamespace`, `recommendedPreset` among `clean-architecture\|vertical-slice\|modular-monolith\|ddd\|library\|minimal`, concrete `layers`, vendored `excludePatterns`, and calibrated P95 thresholds) | `path`, `refresh?`, `includeTests?`, `targetFramework?`, `backend?` |
-| `dependency_graph` | Dependency graph and detected cycles (scoped to `filter`, aligned with default namespace cycle suppression; includes method-level call graph) | `path`, `scope` (`project\|namespace\|type\|method`), `filter?`, `maxNodes?`, `maxEdges?`, `includeCycles?`, `maxCycles?`, `includeSuppressedCycles?`, `format?`, `includeTests?`, `refresh?`, `targetFramework?`, `backend?` |
-| `hotspots` | Top-N hotspots by selected metric (including composite `god_class` with `godClassScore`, peak/total Cyclomatic & Cognitive Complexity with `peakComplexityMethodName`/`peakCognitiveMethodName`, LCOM4, and custom plugin metrics; `fields` also accepts loaded custom metric names) | `path`, `sortBy` (`complexity\|total_complexity\|god_class\|cognitive\|total_cognitive\|lcom4\|coupling\|afferent\|instability\|distance\|lines\|ctor\|<custom>`), `scope` (`type\|namespace\|method`), `filter?`, `topN?`, `offset?`, `fields?`, `summaryOnly?`, `includeTests?`, `refresh?`, `targetFramework?`, `backend?` |
-| `check_rules` | Evaluate `.archlens.yaml`, built-in presets (`clean-architecture`, `vertical-slice`, `modular-monolith`, `ddd`, `library`, `minimal`, including comma-separated lists), and enabled plugins (optionally with Roslyn analyzer diagnostics); returns `snapshotId`/`capturedAt`/`evaluatedRules`, reports `suppressedCycles`, flags 0-match `rootNamespace` as `ARCHLENS-CONFIG-001`, suggests a matching preset/layers when boundary rules match 0 symbols, and skips degraded projects by default | `path`, `rulesPath?`, `preset?`, `rootNamespace?`, `maxViolations?`, `offset?`, `summaryOnly?`, `includeDegraded?`, `refresh?`, `includeTests?`, `includeMethods?`, `includeAnalyzers?`, `analyzerCategories?`, `elevateToWarning?`, `targetFramework?`, `backend?` |
-| `query` | Execute read-only SQL (`SELECT`/`WITH`) over an in-memory SQLite projection (`nodes`, `edges`, `metrics`, `projects`, `di_registrations`, `analyzer_diagnostics`, `custom_metrics`, `schema_info`) with `sqlite3_set_authorizer`, `loadStatus`, column hints, 500-row ceiling, and `includeSchema: true` | `path?`, `sql?`, `includeSchema?`, `maxRows?` (default `100`, capped at `500`), `includeMethods?`, `includeTests?`, `includeAnalyzers?`, `refresh?`, `targetFramework?`, `backend?` |
-| `export_diagram` | Export the dependency graph to Mermaid, Graphviz DOT, or Structurizr DSL with cycle highlighting and truncation/empty-filter comments | `path`, `format` (`mermaid\|dot\|structurizr`), `scope`, `filter?`, `maxNodes?`, `includeTests?`, `refresh?`, `targetFramework?`, `backend?` |
-| `dead_code` | Detect potentially dead types/methods via reachability BFS with `auto\|app\|lib\|strict` profiles, automatic test-reference scanning separating `testOnlyCount`/`testOnlyCandidates` from genuinely unreferenced symbols (`includeTestOnly`), Blazor/XAML/ASP.NET/EF Core/DI detectors, test-support exclusion, and `.archlens.yaml` `acknowledge:` support | `path`, `scope` (`type\|method`), `profile?`, `treatPublicApiAsEntryPoint?`, `includeTestOnly?`, `filter?`, `maxItems?`, `offset?`, `summaryOnly?`, `rulesPath?`, `includeTests?`, `refresh?`, `targetFramework?`, `backend?` |
-| `di_analysis` | Analyze `IServiceCollection` registrations: compact lifetime/project summary, filters, captive dependencies, and single-implementation interfaces distinguishing cross-project DIP ports (`isCrossProject`) from same-project wrappers (`sameProjectOnly`; `includeRegistrations` defaults to `false`) | `path`, `includeRegistrations?`, `summaryOnly?`, `lifetime?`, `project?`, `serviceType?`, `onlyCaptive?`, `onlyUnregistered?`, `sameProjectOnly?`, `offset?`, `limit?`, `includeTests?`, `refresh?`, `targetFramework?` |
-| `analyzers` | Run Roslyn Analyzers (`NetAnalyzers`/`Roslynator`) with cached single-pass raw diagnostics, default `profile="architectural"` curated architectural/correctness rules (`architectural\|project\|all`), grouped `ruleSummary`/`byCategory`/`byProject`, `maxPerRule`, `excludeRules`, severity filtering, and glob filtering | `path`, `profile?`, `categories?`, `minSeverity?`, `elevateToWarning?`, `maxPerRule?`, `excludeRules?`, `filter?`, `maxItems?`, `offset?`, `summaryOnly?`, `includeDegraded?`, `includeTests?`, `refresh?`, `targetFramework?` |
-| `inspect_symbol` | Inspect a single type or method: metrics (CC, Cognitive, LCOM4, coupling, custom metrics), `topMethods` summary and `lcom4Clusters` (when `LCOM4 >= 2` on a type), outgoing dependencies, incoming dependents (independently paginated via `offset` and `incomingOffset`), and source location | `path`, `symbol`, `fields?`, `maxEdges?`, `offset?`, `incomingOffset?`, `refresh?`, `includeTests?`, `includeMethods?`, `targetFramework?`, `backend?` |
-| `impact` | Transitive blast radius for a type or method (excludes DI registrations and tests by default). Auto-summarizes when fan-in > 20 unless `summaryOnly: false` or `maxItems` is explicitly passed, always surfacing `topDirectDependents` in summary mode | `path`, `symbol`, `maxDepth?`, `maxItems?`, `offset?`, `summaryOnly?`, `excludeRegistrations?`, `includeTests?`, `strict?`, `fields?`, `refresh?`, `includeMethods?`, `targetFramework?`, `backend?` |
-| `diff` | Compare current workspace against an ephemeral git worktree (`gitRef`), explicit `.archlens-baseline.json` (`baselineFile`), session baseline, or persisted SQLite baseline; returns `baselineSource`, `totalComplexityDelta`, `totalCognitiveDelta`, and `deadCodeCountDelta` (refuses degraded workspaces/baselines unless `includeDegraded: true`) | `path`, `gitRef?`, `rulesPath?`, `preset?`, `rootNamespace?`, `resetBaseline?`, `baselineFile?`, `saveBaseline?`, `maxViolations?`, `offset?`, `summaryOnly?`, `includeDegraded?`, `includeTests?`, `includeMethods?`, `targetFramework?`, `backend?` |
-| `give_feedback` | Report a bug, wrong/confusing result, missing capability, or performance problem in **ArchLens itself**; sanitizes credentials and user paths, deduplicates by fingerprint, queues offline and retries in the background (at start and every 15 minutes) | `category`, `severity`, `summary`, `details?`, `area?`, `tool?` |
-
-`check_rules` returns `acknowledgedViolationCount` for accepted metric findings. Full responses page `acknowledgedViolations` using `offset` and `maxViolations`, with `acknowledgedViolationsNextOffset` when more entries are available.
-
-`impact` on a top-level type attributes nested-type dependencies to their outermost containing types. Query a nested type by name to inspect its own dependents.
-
-`diff` evaluates both graphs with the current rules. `baselineRulesDiffer` indicates changed YAML, preset selection, or root namespace when the baseline captured those settings. Cycle deltas follow the configured `no_cycles` scopes and filters. With no cycle rule configured, they track actionable namespace cycles.
+| Tool | Purpose |
+| :--- | :--- |
+| [`overview`](#overview) | Single-call solution map and workspace health. |
+| [`suggest_config`](#suggest_config) | Infer a tailored `.archlens.yaml`. |
+| [`dependency_graph`](#dependency_graph) | Dependency graph and cycles. |
+| [`hotspots`](#hotspots) | Rank complexity, cohesion, coupling, and custom metrics. |
+| [`check_rules`](#check_rules) | Evaluate YAML rules, presets, plugins, and optional analyzers. |
+| [`query`](#query) | Read-only SQL over the graph projection. |
+| [`export_diagram`](#export_diagram) | Mermaid, DOT, or Structurizr export. |
+| [`dead_code`](#dead_code) | Reachability analysis with test-only split. |
+| [`di_analysis`](#di_analysis) | DI registrations and captive dependencies. |
+| [`analyzers`](#analyzers) | Curated Roslyn analyzer profiles. |
+| [`inspect_symbol`](#inspect_symbol) | Inspect one type or method. |
+| [`impact`](#impact) | Transitive blast radius. |
+| [`diff`](#diff) | Compare against a baseline or git ref. |
+| [`give_feedback`](#give_feedback) | Report ArchLens friction. |
 
 ---
 
-## Feedback Delivery (`give_feedback`)
+## Tool Reference
 
-Delivery goes to the **shared bomdenet intake** by default, so no token is needed on the user's machine. Set
-`ARCHLENS_FEEDBACK_MODE=off` to disable reporting completely, set `ARCHLENS_FEEDBACK_TOKEN` to file GitHub issues directly, or point `ARCHLENS_FEEDBACK_URL` at your own endpoint.
+### overview
 
-| Variable | Default | Purpose |
-| :--- | :--- | :--- |
-| `ARCHLENS_FEEDBACK_TOKEN` | — | Fine-grained GitHub PAT with `issues: write` on the target repository; routes directly to GitHub Issues when `ARCHLENS_FEEDBACK_URL` is unset (never forwarded to third-party endpoints) |
-| `ARCHLENS_FEEDBACK_REPO` | `bomdenet/ArchLens` | Target repository in `owner/name` form |
-| `ARCHLENS_FEEDBACK_URL` | `https://feedback.bomdenet.com/api/feedback` | HTTP intake endpoint; takes precedence over `ARCHLENS_FEEDBACK_TOKEN` when explicitly set, and never receives GitHub tokens |
-| `ARCHLENS_FEEDBACK_API` | `https://api.github.com` | API base override (GitHub Enterprise or a self-hosted mock) |
-| `ARCHLENS_FEEDBACK_MODE` | `auto` | `auto` (deliver to the intake/GitHub), `outbox` (queue only, nothing leaves the machine even across restarts), `off` (disable the tool) |
-| `ARCHLENS_FEEDBACK_MAX_PER_HOUR` | `5` | Sliding one-hour delivery limit, persisted across restarts (applied to both interactive submits and background flushes) |
-| `ARCHLENS_FEEDBACK_FLUSH_MINUTES` | `15` | Cadence of the background retry pass, clamped to `0`–`1440`; `0` keeps only the single flush at server start |
-| `ARCHLENS_FEEDBACK_REQUEUE` | `off` | `1`/`true`/`yes`/`on`/`always` revives every report parked in `failed/` at the next start (needed when the intake URL did not change and the host was just down). Leave it unset once the backlog is delivered, otherwise the 5-attempt cap becomes "5 attempts per start" |
-| `ARCHLENS_FEEDBACK_OUTBOX` | `%LOCALAPPDATA%/ArchLens/feedback` | Queue of undelivered reports, one readable JSON file per report; exhausted reports move to `failed/` |
+Single-call solution map: projects, references, top namespaces, cycle counts, and MSBuild load status.
 
-Behavior notes:
+**Parameters:** `path`; `summaryOnly`; `includePackages`; `includeFullDiagnostics`; `topNamespacesLimit` (1–200, default `25`); `includeMethods`; plus common `refresh`, `includeTests`, `targetFramework`, `backend`.
 
-- **Sanitization at two points** (tool input and issue body): tokens, keys, `Authorization` headers and `C:\Users\<name>` / `/home/<name>` paths are replaced with placeholders, HTML comments are stripped so the dedupe marker cannot be forged, and lengths are capped. This is a guard against mistakes, not a DLP system — issue bodies are public.
-- **Deduplication** by `category + area + summary` fingerprint: an existing `agent-feedback` issue with the same marker returns `duplicate` instead of a second issue, and an identical queued report is not queued twice.
-- **Labels:** issues are created with the `agent-feedback` label; a repository that lacks the label gets an unlabeled issue instead of a failed request.
-- **Never blocks analysis:** transport failures return `queued` with the error and keep the report on disk. The background flusher retries at start and then every `ARCHLENS_FEEDBACK_FLUSH_MINUTES` (15 by default; `0` disables the periodic pass, which is what short-lived sessions want).
-- **Nothing is parked forever:** after 5 failed attempts a report moves to `failed/` and stops consuming rate-limit slots. It is revived automatically when the report was last attempted against a different `ARCHLENS_FEEDBACK_URL` than the current one (a moved intake, trailing slashes ignored), and on demand with `ARCHLENS_FEEDBACK_REQUEUE=1` — a host that was merely down keeps the same URL, so only the flag catches that case. The automatic trigger compares endpoints only: in GitHub-PAT mode every report records a `null` endpoint, so a rotated token or a different `ARCHLENS_FEEDBACK_REPO` also needs the flag. Revival resets the attempt counter; a report the intake keeps rejecting (for example a permanently failing `failed/` directory) is retried for the directory move, never for delivery.
+**Returns:** project and type counts, project references, package references when requested, namespace cycle counts (actionable/raw/suppressed), top namespaces, and `loadStatus`.
 
-### Proxy contract (`ARCHLENS_FEEDBACK_URL`)
+`backend: "il"` is useful for a fast approximate overview of compiled output.
 
-A proxy lets distributed users report feedback without holding a repository PAT. ArchLens sends one JSON `POST` and accepts any `2xx`; a URL field (`issueUrl`, `issue_url`, `html_url`, or `url`) is echoed back when present:
+### suggest_config
 
-```json
-{
-  "id": "a5b92016-94ce-479e-8d29-c697d265aa5b",
-  "source": "archlens",
-  "category": "bug",
-  "severity": "medium",
-  "summary": "hotspots ignores the filter argument",
-  "details": "Observed: 15 rows. Expected: only rows matching the glob.",
-  "area": "hotspots",
-  "tool": "hotspots",
-  "fingerprint": "9d07abd8f6e3",
-  "appVersion": "0.16.0",
-  "runtime": ".NET 11.0.0 (win-x64)",
-  "createdAtUtc": "2026-11-25T16:49:14.0000000+00:00"
-}
-```
+Inspects solution topology (projects, namespace DAG, vendored code, P95 cognitive complexity) and returns a ready-to-run configuration.
 
-`id` is generated once per report and reused by every retry, so an intake can store a resent report instead of duplicating it; `source` lets one service serve several tools; `appVersion` matches the field name of the other clients. The same contract is implemented by the shared intake at `https://feedback.bomdenet.com/api/feedback`, so pointing `ARCHLENS_FEEDBACK_URL` there is enough — no repository token on the user's machine.
+**Parameters:** `path`; plus common `refresh`, `includeTests`, `targetFramework`, `backend`.
 
-The proxy should apply its own spam controls (per-IP rate limit, proof-of-work, or moderation) because it becomes an unauthenticated issue-creation path into the repository.
+**Returns:** `rootNamespace`, `recommendedPreset`, concrete `layers`, `excludePatterns`, calibrated `thresholds`, generated `yaml`, `rationale`, and `loadStatus`.
+
+### dependency_graph
+
+Returns a dependency graph and detected cycles at project, namespace, type, or method scope.
+
+**Parameters:** `path`; `scope` (`project|namespace|type|method`, default `namespace`); `filter`; `maxNodes` (1–200, default `50`); `maxEdges` (0–500; default derived from `maxNodes`); `includeCycles` (default `true` except `format: "names"`); `maxCycles` (0–100, default `20`); `includeSuppressedCycles`; `format` (`compact|full|names`, default `compact`); plus common `includeTests`, `refresh`, `targetFramework`, `backend`.
+
+**Returns:** nodes and index edges by default, cycle paths, suppressed-cycle counts, truncation flags, and `loadStatus`. Namespace cycles use the same migration and parent-child suppression as `no_cycles`.
+
+`filter` keeps edges where both endpoints match the filter. To inspect a single symbol's incident edges, use `inspect_symbol`.
+
+### hotspots
+
+Ranks top-N types, namespaces, or methods by a selected metric.
+
+**Parameters:** `path`; `sortBy` (default `complexity`); `scope` (`type|namespace|method`, default `type`); `filter`; `topN` (1–100, default `15`); `offset`; `fields`; `summaryOnly`; plus common `includeTests`, `refresh`, `targetFramework`, `backend`.
+
+**`sortBy` values:** `complexity`, `total_complexity`, `god_class`, `cognitive`, `total_cognitive`, `lcom4`, `coupling`, `afferent`, `instability`, `distance`, `lines`, `ctor`, or a loaded custom metric name.
+
+- `god_class`, `lcom4`, and `ctor` require `scope: "type"`.
+- `distance` requires `scope: "namespace"`.
+- `fields` accepts: `all`, `name`, `nodeId`, `afferentCoupling`, `efferentCoupling`, `instability`, `abstractness`, `distanceFromMainSequence`, `cyclomaticComplexity`, `maxMethodComplexity`, `cognitiveComplexity`, `maxMethodCognitiveComplexity`, `lcom4`, `lineCount`, `constructorParameterCount`, `godClassScore`, `location`, `customMetrics`, `peakComplexityMethod`, `peakCognitiveMethod`.
+
+Peak method attribution uses `peakComplexityMethod` and `peakCognitiveMethod` in hotspot JSON. `inspect_symbol` instead returns a projected `metrics` object with `maxMethodComplexity`, `totalCyclomaticComplexity`, `maxMethodCognitive`, and `totalCognitiveComplexity`; it does not include peak method names.
+
+### check_rules
+
+Evaluates `.archlens.yaml`, built-in presets, and enabled plugins. Optionally merges Roslyn analyzer diagnostics.
+
+**Parameters:** `path`; `rulesPath`; `preset` (CSV); `rootNamespace`; `maxViolations` (1–200, default `50`); `offset`; `summaryOnly`; `refresh`; `includeTests`; `includeMethods`; `includeAnalyzers`; `analyzerCategories`; `elevateToWarning`; `includeDegraded`; `targetFramework`; `backend`.
+
+**Returns:** `snapshotId`, `capturedAt`, `evaluatedRules`, violations, `suppressedCycles`, `acknowledgedViolationCount`, paginated `acknowledgedViolations` with `acknowledgedViolationsNextOffset`, `vacuousConfiguration`, `configurationError`, and `loadStatus`.
+
+- `includeAnalyzers: true` requires a Roslyn source target.
+- Degraded projects are skipped by default; pass `includeDegraded: true` to evaluate them.
+- A `rootNamespace` that matches zero types is reported as `ARCHLENS-CONFIG-001`.
+- When boundary rules match zero symbols, the response suggests a preset/layers configuration.
+
+### query
+
+Executes read-only SQL (`SELECT`/`WITH`/`EXPLAIN`) over an in-memory SQLite projection.
+
+**Parameters:** `path` (optional for schema-only calls); `sql` (optional when `includeSchema: true`); `includeSchema`; `maxRows` (default `100`, capped at `500`); `includeMethods`; `includeTests`; `includeAnalyzers`; `refresh`; `targetFramework`; `backend`.
+
+**Tables:** `nodes`, `edges`, `metrics`, `projects`, `di_registrations`, `analyzer_diagnostics`, `custom_metrics`, `schema_info`.
+
+**Notes:**
+
+- Writes, PRAGMA, and multiple statements are rejected by SQL validation and the SQLite authorizer.
+- `analyzer_diagnostics` is empty unless `includeAnalyzers: true`.
+- Method nodes are excluded unless `includeMethods: true`.
+- Use `includeSchema: true` or `SELECT * FROM schema_info` to inspect columns.
+- With `path: null`, only `schema_info` queries or `includeSchema` calls are allowed.
+
+### export_diagram
+
+Exports the dependency graph as raw Mermaid, Graphviz DOT, or Structurizr DSL, with cycle highlighting.
+
+**Parameters:** `path`; `format` (`mermaid|dot|structurizr`, default `mermaid`); `scope` (`project|namespace|type|method`, default `namespace`); `filter`; `maxNodes` (1–150, default `40`); plus common `includeTests`, `refresh`, `targetFramework`, `backend`.
+
+The response is raw text, not JSON.
+
+### dead_code
+
+Finds potentially dead types or methods via reachability BFS.
+
+**Parameters:** `path`; `scope` (`type|method`, default `type`); `profile` (`auto|app|lib|strict`, default `auto`); `treatPublicApiAsEntryPoint` (default `true`); `filter`; `maxItems` (1–200, default `50`); `offset`; `summaryOnly`; `rulesPath`; `includeTests`; `refresh`; `targetFramework`; `backend`; `includeTestOnly`.
+
+**Returns:** `entryPointCount`, `unreferencedCount`, `testOnlyCount`, `testReferencesScanned`, `acknowledgedCount`, candidates, `testOnlyCandidates`, and `loadStatus`.
+
+- When tests are not included, ArchLens scans test projects for references and separates **test-only** symbols from genuinely unreferenced candidates.
+- `includeTestOnly: true` includes test-only symbols in the candidate list.
+- Built-in detectors cover `Program.Main`, Blazor `@page`/layouts, WPF/XAML/Avalonia/MAUI, ASP.NET controllers and Minimal APIs, EF Core model/snapshot types, MediatR/MassTransit handlers, test frameworks, DI registrations, and public library APIs.
+- `.archlens.yaml` acknowledgements are applied automatically.
+
+### di_analysis
+
+Analyzes `IServiceCollection` registrations: lifetimes, filters, captive dependencies, and single-implementation interfaces.
+
+**Parameters:** `path`; `includeRegistrations` (default `false`); `summaryOnly`; `lifetime` (`singleton|scoped|transient`); `project`; `serviceType`; `onlyCaptive`; `onlyUnregistered`; `offset`; `limit` (1–200, default `25`); `includeTests`; `refresh`; `targetFramework`; `sameProjectOnly`.
+
+**Returns:** lifetime/project summaries, captive dependency chains (`Singleton -> Scoped`, including via `Transient`), single-implementation interfaces with `isCrossProject` (DIP port vs same-project wrapper), and optional registrations.
+
+Roslyn source targets only; DI registrations are not preserved in compiled binaries.
+
+### analyzers
+
+Runs Roslyn analyzer diagnostics referenced by the analyzed projects (for example `Microsoft.CodeAnalysis.NetAnalyzers` and Roslynator) with a cached single-pass raw diagnostic pass.
+
+**Parameters:** `path`; `categories` (CSV); `minSeverity` (`info|warning|error`); `elevateToWarning`; `filter` (rule/file/project/type glob); `maxItems` (1–200, default `60`); `offset`; `summaryOnly`; `includeDegraded`; `includeTests`; `refresh`; `targetFramework`; `profile` (`architectural|project|all`, default `architectural`); `maxPerRule` (default `5` when no filter is set; unlimited when `filter` is set unless `maxPerRule` is supplied; `0` means unlimited); `excludeRules` (CSV).
+
+**Returns:** `ruleSummary`, `byCategory`, `byProject`, diagnostics, counts, profile, and `loadStatus`.
+
+- Roslyn source targets only.
+- Degraded workspaces are refused unless `includeDegraded: true`.
+- The `architectural` profile keeps curated architecture/correctness rules and filters noisy diagnostics; `all` returns everything.
+
+### inspect_symbol
+
+Inspects one type or method.
+
+**Parameters:** `path`; `symbol` (full or short name); `fields`; `maxEdges` (1–200, default `50`); `offset`; `incomingOffset`; `refresh`; `includeTests`; `includeMethods` (required when inspecting a method); `targetFramework`; `backend`.
+
+**Returns:** node identity and location, `metrics`, `methods`, `lcom4Clusters` when `LCOM4 >= 2` on a type, outgoing dependencies, incoming dependents, pagination, and `loadStatus`.
+
+Ambiguous symbols return `ambiguous_symbol` with candidate names. Pass a fully qualified name or a `ProjectName::`-prefixed ID.
+
+### impact
+
+Computes the transitive blast radius of a type or method.
+
+**Parameters:** `path`; `symbol`; `maxDepth` (1–10, default `4`); `maxItems` (1–200, default `40` when omitted; unused in summary mode); `offset`; `summaryOnly`; `excludeRegistrations` (default `true`); `includeTests`; `strict` (strong structural edges only); `fields`; `refresh`; `includeMethods`; `targetFramework`; `backend`.
+
+**Returns:** `directDependentsCount`, `totalTransitiveDependentsCount`, affected projects, `impactedNodes`, `topDirectDependents` in summary mode, excluded registration/test counts, and truncation metadata.
+
+Auto-summary activates when **total transitive dependents > 20**, `offset` is `0`, and neither `summaryOnly` nor `maxItems` was explicitly provided. In summary mode, `topDirectDependents` is surfaced when non-empty. `fields` accepts `nodeId`, `name`, `project`, `projectName`, `distance`, `category`, `location`, or `all`.
+
+### diff
+
+Compares the current workspace with a git ref, an explicit baseline file, the session baseline, or the persisted SQLite baseline.
+
+**Parameters:** `path`; `rulesPath`; `preset`; `rootNamespace`; `resetBaseline`; `baselineFile`; `saveBaseline`; `maxViolations` (1–200, default `50`); `offset`; `summaryOnly`; `includeTests`; `includeMethods`; `includeDegraded`; `targetFramework`; `backend`; `gitRef`.
+
+**Returns:** `baselineSource`, `baselineRulesDiffer`, `identicalSnapshot`, `loadStatus`, and a nested `diff` object with cycle/type/edge/violation/complexity/cognitive/dead-code deltas, added/resolved cycles, and paged new/resolved violations.
+
+- `gitRef` cannot be combined with `saveBaseline`, `resetBaseline`, or `baselineFile`.
+- `saveBaseline` and `resetBaseline` are mutually exclusive.
+- Degraded workspaces or baselines are refused unless `includeDegraded: true`.
+- `diff` is the only tool that can write baseline state.
+
+### give_feedback
+
+Reports a bug, wrong or confusing result, missing capability, or performance problem in **ArchLens itself**.
+
+**Parameters:** `category` (`bug|missing_feature|usability|performance|security|other`); `severity` (`low|medium|high`); `summary`; `details`; `area`; `tool`.
+
+Reports are sanitized, deduplicated by fingerprint, rate-limited, queued locally when delivery fails, and retried in the background. With `ARCHLENS_FEEDBACK_MODE=off`, the tool is hidden and calls are rejected. See [docs/feedback.md](feedback.md) for the environment variables, outbox behavior, and proxy contract.
 
 ---
 
 ## MCP Prompts
 
-Standardized workflows available via `prompts/list` and `prompts/get`:
-
 | Prompt | Purpose | Arguments |
 | :--- | :--- | :--- |
-| `audit-architecture` | End-to-end architectural audit (overview, rules, analyzers, hotspots, DI, dead code, SQL) with a prioritized remediation plan | `path`, `style?` |
-| `plan-layer-refactoring` | Step-by-step plan to break cycles or refactor a layer with baseline, blast radius, and `diff` acceptance criteria | `path`, `target` |
-| `review-pr-architecture` | Architectural review of the current branch/PR against a baseline or git ref with APPROVE / REQUEST CHANGES verdict | `path`, `baselineFile?` |
-| `investigate-dead-code` | Safe triage workflow for dead-code candidates, test-only symbols, and unreachable islands before deletion | `path`, `filter?` |
+| `audit-architecture` | End-to-end architectural audit with a prioritized remediation plan. | `path`, `style?` |
+| `plan-layer-refactoring` | Step-by-step plan to break cycles or refactor a layer with baseline and blast-radius verification. | `path`, `target` |
+| `review-pr-architecture` | Review current branch/working-tree changes against a baseline and return APPROVE / REQUEST CHANGES / INCONCLUSIVE. | `path`, `baselineFile?` |
+| `investigate-dead-code` | Safe triage of dead-code candidates, test-only symbols, and unreachable islands. | `path`, `filter?` |
 
----
+See [docs/agent-workflow.md](agent-workflow.md) for the recommended end-to-end sequence.
 
 ## MCP Resources
 
 | URI | Purpose |
 | :--- | :--- |
-| `archlens://schema/sql` | Full table/column schema and example queries for `query` |
-| `archlens://presets` | Catalog of built-in presets (`clean-architecture`, `vertical-slice`, `modular-monolith`, `ddd`, `library`, `minimal`) and `.archlens.yaml` templates |
-| `archlens://rules/reference` | Reference of `.archlens.yaml` rule types, supported metrics, and plugin conventions |
+| `archlens://schema/sql` | Table/column schema and example queries for `query`. |
+| `archlens://presets` | Catalog of the six built-in presets and sample `.archlens.yaml` snippets. |
+| `archlens://rules/reference` | Condensed reference of rule types, supported metrics, and plugin conventions. |
+
+The Markdown files under `docs/` are the canonical, detailed references; the resources are compact agent-facing summaries.
 
 ---
 
-## Recommended Agent Workflow
+## Errors and Safety
 
-1. **Orient:** call `overview` (and `suggest_config` if no `.archlens.yaml` exists) — verify `loadStatus` has no fatal MSBuild load errors, review projects and cycle counts.
-2. **Diagnose:** call `check_rules`, `analyzers` (defaults to `profile="architectural"`), `hotspots(sortBy: "god_class")`, `hotspots(sortBy: "cognitive")`, and `hotspots(sortBy: "lcom4")`.
-3. **Plan Refactoring:** before editing a core type or interface, call `inspect_symbol` (for `topMethods` and `lcom4Clusters`) and `impact` to gauge blast radius.
-4. **Verify (Feedback Loop):** after editing files, call `diff` (optionally with `gitRef: "HEAD"` or `"main"`) to confirm `cycleCountDelta <= 0`, `violationCountDelta <= 0`, and `newViolations` is empty.
-5. **Report friction:** when a tool returns a wrong or confusing payload, silently drops a parameter, or errors out, call `give_feedback` with the exact call and the observed versus expected result. Reports go to the shared intake by default (no token needed); when `ARCHLENS_FEEDBACK_MODE=off` is set, the tool answers `disabled` and nothing is sent.
+Tool errors return a structured payload with `error`, `message`, `path`, and `hint`; `candidates` is added for ambiguous-symbol errors, and `exceptionType` is added for `internal_error`. Error payloads do not include `loadStatus`. Common cases:
+
+- `ambiguous_symbol` — pass a fully qualified name or `ProjectName::` ID.
+- `symbol_not_found` — verify the name or pass `includeMethods: true` for a method.
+- `degraded_workspace` — fix restore/build errors or pass `includeDegraded: true` where supported.
+- `invalid_argument` — invalid glob, lifetime, baseline path, or incompatible option combination.
+
+All analysis tools are read-only. `diff` can write baseline state, and `give_feedback` sends data outside the process when feedback is enabled.

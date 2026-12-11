@@ -595,7 +595,7 @@ public sealed class ArchLensTools(
         }, cancellationToken);
 
     [McpServerTool(Name = "impact", Title = "Impact Analysis", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
-    [Description("Compute transitive blast radius of a type or method. Auto-summarizes with topDirectDependents when fan-in > 20.")]
+    [Description("Compute transitive blast radius of a type or method. Auto-summarizes with topDirectDependents when total transitive dependents exceed 20.")]
     public Task<CallToolResult> AnalyzeImpactAsync(
         [Description("Target .slnx/.sln/.csproj/.dll/.exe or dir.")] string path,
         [Description("Type/method full or short name.")] string symbol,

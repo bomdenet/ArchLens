@@ -3,20 +3,20 @@
 ## Core Principle
 
 **Roslyn and transport adapters (MCP / CLI) are isolated from analysis logic.**
-The entire analysis engine operates on an immutable canonical graph model: `CodeGraph` (`ArchLens.Model`).
+The analysis engine operates on an immutable canonical graph model: `CodeGraph` (`ArchLens.Model`).
 
 ```text
 ┌────────────────────────────────────────────────────────────────────┐
 │  Adapters (Thin Layer)                                             │
 │   ├── ArchLens.Mcp (ModelContextProtocol SDK, stdio, stateful)     │
-│   └── ArchLens.Cli (Console / CI / JSON / SARIF output)            │
+│   └── ArchLens.Cli (Console / CI / JSON / SARIF / HTML output)     │
 └───────────────────────────────┬────────────────────────────────────┘
                                 │
                                 ▼
 ┌────────────────────────────────────────────────────────────────────┐
 │  Analysis, Rules & Query                                           │
-│   ├── ArchLens.Analysis   (Cycles, Metrics, Plugins, Presets, Viz) │
-│   ├── ArchLens.Rules.Yaml (.archlens.yaml + presets -> Rules[])    │
+│   ├── ArchLens.Analysis   (Cycles, Metrics, Rules, Presets, Viz)   │
+│   ├── ArchLens.Rules.Yaml (.archlens.yaml + preset merging)        │
 │   └── ArchLens.Query      (Read-only in-memory SQLite SQL engine)  │
 └───────────────────────────────┬────────────────────────────────────┘
                                 │
@@ -24,7 +24,7 @@ The entire analysis engine operates on an immutable canonical graph model: `Code
 ┌────────────────────────────────────────────────────────────────────┐
 │  ArchLens.Model (Zero external dependencies)                       │
 │   CodeGraph, CodeNode, DependencyEdge, NodeMetrics,                │
-│   ICodeGraphExtractor, IArchitectureRule, ICustomMetricCalculator  │
+│   and the extension contracts listed below                         │
 └───────────────────────────────▲────────────────────────────────────┘
                                 │
 ┌───────────────────────────────┴────────────────────────────────────┐
@@ -38,37 +38,67 @@ The entire analysis engine operates on an immutable canonical graph model: `Code
 
 ## Project Dependencies
 
-Layering boundaries are enforced by ArchLens itself via `.archlens.yaml` (see `RoslynSelfAnalysisTests`):
+The project references are listed below. The enforced self-check rules live in [`.archlens.yaml`](../.archlens.yaml) and are run by `RoslynSelfAnalysisTests` and by `archlens check .` in CI.
 
 | Project | Depends On | Responsibility |
 | :--- | :--- | :--- |
-| `ArchLens.Model` | *(none)* | Canonical graph, DTOs, extension contracts |
-| `ArchLens.Analysis` | `Model` | Algorithms (Tarjan SCC, Coupling/Instability, LCOM4, Impact BFS, Diff), built-in rules, presets, `PluginLoader` (ALC), Mermaid/DOT/Structurizr/HTML/SARIF export |
-| `ArchLens.Rules.Yaml` | `Model`, `Analysis` | Parsing `.archlens.yaml`, presets, custom layers, and dead-code acknowledgements into `IArchitectureRule` |
-| `ArchLens.Query` | `Model`, `Analysis` | Projecting `CodeGraph` and metrics into in-memory SQLite for safe read-only SQL queries |
-| `ArchLens.Extraction.Roslyn` | `Model` | Loading `.slnx/.sln/.csproj` via Roslyn, incremental `Document` updates, `WorkspaceSessionManager`, `SqliteGraphCache` |
-| `ArchLens.Extraction.Metadata` | `Model` | Fast IL + Portable PDB extractor built on `System.Reflection.Metadata` (no MSBuild/CLR loading) |
-| `ArchLens.Mcp` | all layers | Thin MCP tool wiring, compact JSON formatting, DI setup |
-| `ArchLens.Cli` | all layers | Thin CLI for developers, debugging, and CI/CD |
+| `ArchLens.Model` | *(none)* | Canonical graph, DTOs, extension contracts. |
+| `ArchLens.Analysis` | `Model` | Algorithms (Tarjan SCC, coupling/instability, LCOM4, impact BFS, diff), built-in rules, preset definitions, `PluginLoader` (ALC), Mermaid/DOT/Structurizr/HTML/SARIF export. |
+| `ArchLens.Rules.Yaml` | `Model`, `Analysis` | Parsing `.archlens.yaml`, selecting and merging presets, custom layers, and dead-code acknowledgements. |
+| `ArchLens.Query` | `Model`, `Analysis` | Projecting `CodeGraph`, metrics, DI registrations, analyzer diagnostics, and custom metrics into in-memory SQLite. |
+| `ArchLens.Extraction.Roslyn` | `Model` | Loading `.slnx/.sln/.csproj` via Roslyn, incremental `Document` updates, `WorkspaceSessionManager`, `SqliteGraphCache`. |
+| `ArchLens.Extraction.Metadata` | `Model` | Fast IL + Portable PDB extractor built on `System.Reflection.Metadata` (no MSBuild/CLR loading). |
+| `ArchLens.Mcp` | all layers | Thin MCP tool/prompt/resource wiring, compact JSON formatting, DI setup. |
+| `ArchLens.Cli` | all layers | Thin CLI for local checks, debugging, reports, and CI/CD. |
+
+### Enforcement Coverage
+
+`.archlens.yaml` currently enforces the core boundaries:
+
+- `ArchLens.Model` must not reference any other ArchLens layer.
+- `ArchLens.Analysis` must not reference extraction, rules, query, MCP, or CLI projects.
+- `ArchLens.Extraction.*` must not reference analysis, rules, query, MCP, or CLI projects.
+- `ArchLens.Query` must not reference extraction, rules, MCP, or CLI projects.
+- The namespace graph must remain acyclic.
+- Complexity and efferent-coupling warnings are calibrated for the repository.
+
+The `ArchLens.Rules.Yaml` adapter boundary is maintained by project references and review; it is not currently encoded as a separate `.archlens.yaml` rule.
 
 ---
 
 ## Extension Points
 
-1. **`ICodeGraphExtractor` / `IIncrementalCodeGraphExtractor`** — implemented by both `RoslynCodeGraphExtractor` and `MetadataCodeGraphExtractor`, allowing new data sources without changing rules, metrics, or MCP tools.
-2. **`IPersistentGraphCache`** — persistent graph cache across process restarts (built-in implementation: `SqliteGraphCache` using SQLite + GZip).
-3. **`IArchitectureRule`** — write custom C# rules over `CodeGraph` and `NodeMetrics`, register via DI, or drop compiled `.dll` plugins into `.archlens/plugins/` for isolated loading via collectible `AssemblyLoadContext`.
-4. **`IRuleSetProvider`** — add rule loaders for additional formats (JSON, C# scripts, `.editorconfig`, ArchUnit-style rules).
-5. **`ICustomMetricCalculator`** — register custom numeric metrics (e.g., git churn-weighted complexity or domain indices) via DI or `.archlens/plugins/*.dll`; values appear in `NodeMetrics.CustomMetrics`, `max_metric`, `hotspots`, and the SQL `custom_metrics` table.
-6. **`IEntryPointDetector`** — add project-specific entry-point detectors (e.g., Quartz jobs, Hangfire tasks, custom attributes) via DI or `.archlens/plugins/*.dll` for `DeadCodeAnalyzer`.
-7. **`CodeNode.Metadata`** — extensible string dictionary on graph nodes enabling extractors to attach extra metadata without breaking the core model contract.
+| Contract | Purpose | How to extend | Plugin-loadable |
+| :--- | :--- | :--- | :--- |
+| `ICodeGraphExtractor` | Produce a `CodeGraph` from a target. | Implement in a new extractor project and register it in the host. | No |
+| `IIncrementalCodeGraphExtractor` | Re-extract only changed documents/projects. | Implemented by `RoslynCodeGraphExtractor`; the metadata extractor implements only `ICodeGraphExtractor`. | No |
+| `IPersistentGraphCache` | Persist snapshots across process restarts. | Built-in `SqliteGraphCache` (SQLite + GZip); custom implementations are registered in the host. | No |
+| `IArchitectureRule` | Enforce a custom invariant over `CodeGraph` and `NodeMetrics`. | Register in the host or ship a `.dll` plugin in `.archlens/plugins/`. | Yes |
+| `IRuleSetProvider` | Load rules from another configuration format. | Register a provider in the host (for example the YAML provider). | No |
+| `ICustomMetricCalculator` | Add numeric metrics to nodes. | Register in the host or ship a `.dll` plugin. Values appear in `NodeMetrics.CustomMetrics`, `hotspots`, `max_metric`, and the SQL `custom_metrics` table. | Yes |
+| `IEntryPointDetector` | Mark framework/reflection entry points as reachable for dead-code analysis. | Register in the host or ship a `.dll` plugin. | Yes |
+| `CodeNode.Metadata` | Attach extractor-specific string metadata without changing the core model. | Populate the dictionary from an extractor. | No |
+
+See [docs/plugins.md](plugins.md) for plugin authoring, packaging, and trust-model details.
 
 ---
 
 ## Why the MCP Server Is Stateful
 
-Opening a C# solution through `MSBuildWorkspace` takes seconds on medium-to-large repositories.
-`WorkspaceSessionManager` keeps the latest `ArchitectureSnapshot` in memory (thread-safe), watches disk changes via `FileSystemWatcher` + mtime, and remembers the initial snapshot as the session baseline:
+Opening a C# solution through `MSBuildWorkspace` takes seconds on medium-to-large repositories. `WorkspaceSessionManager` keeps the latest `ArchitectureSnapshot` in memory (thread-safe), watches disk changes via `FileSystemWatcher` + mtime, and remembers the initial snapshot as the session baseline.
 
-- Subsequent queries (`dependency_graph`, `hotspots`, `check_rules`, `inspect_symbol`, `impact`) execute in milliseconds.
-- When an agent edits files, `WorkspaceSessionManager` detects modified files and incrementally recompiles only dirty projects (and their dependents), while `diff` immediately reports cycle and violation deltas.
+- MCP has three cache tiers:
+  1. In-memory snapshot cache with `FileSystemWatcher` + mtime invalidation.
+  2. Warm Roslyn `Document` updates: only changed documents are replaced, then dirty projects and their dependents are recompiled.
+  3. Persistent SQLite graph and baseline cache (`SqliteGraphCache`) shared across MCP and CLI processes.
+- Structural changes such as `.csproj`, `.sln`, `.props`, or `.targets` edits trigger a full reload; ordinary source edits use the warm incremental path.
+- CLI uses the persistent SQLite cache and can reuse a snapshot within a single process (for example `archlens batch`), but it intentionally creates `RoslynCodeGraphExtractor(keepWorkspacesWarm: false)`, so the warm-session tier is MCP-only.
+- Subsequent MCP calls reuse the snapshot and avoid a full reload when no files changed; only `refresh: true` forces re-extraction.
+
+## Related Documentation
+
+- [CLI reference](cli.md)
+- [MCP tool reference](mcp-tools.md)
+- [Rule format](rules-format.md)
+- [Presets](presets.md)
+- [Plugin authoring](plugins.md)

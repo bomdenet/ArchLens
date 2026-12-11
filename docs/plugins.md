@@ -1,26 +1,30 @@
 # ArchLens Plugin Authoring Guide
 
-ArchLens discovers and loads custom C# plugins from `.archlens/plugins/*.dll` (or an explicit `--plugins <dir>` path) inside isolated, collectible `AssemblyLoadContext` instances without locking the DLL files on disk.
+ArchLens discovers plugins in `.archlens/plugins/*.dll` (or an explicit `--plugins <dir>` directory) and loads them in isolated, collectible `AssemblyLoadContext` instances without locking the DLL files on disk.
 
-> **Security Opt-In:** Repository plugins are **disabled by default**. Enable them explicitly with `--allow-plugins`, `--plugins <dir>`, or `ARCHLENS_ALLOW_PLUGINS=1`.
+Repository plugins are **disabled by default**. Enable them explicitly with `--allow-plugins`, `--plugins <dir>` (or `ARCHLENS_PLUGINS_DIR` for the MCP host), or `ARCHLENS_ALLOW_PLUGINS=1`.
+
+> The collectible load context provides loading, unloading, and interface-identity isolation. It is **not a sandbox**. Only opt in to plugins from trusted sources. See [Security and Trust Model](#security-and-trust-model).
 
 ---
 
 ## Supported Extension Points
 
-Reference `ArchLens.Model` (dependency-free) and implement any of the three public interfaces:
+Reference `ArchLens.Model` and implement one or more of the three plugin-loadable interfaces:
 
 | Interface | Consumed By | Purpose |
 | :--- | :--- | :--- |
-| `IArchitectureRule` | `check`, `diff`, `report`, `batch` | Enforce custom architectural invariants |
-| `ICustomMetricCalculator` | `hotspots`, `check` (`max_metric`), `query` (`custom_metrics`), `inspect`, `report` | Compute custom numeric metrics per node |
-| `IEntryPointDetector` | `dead-code`, `check` (`no_dead_code`), `report` | Mark framework/reflection entry points as reachable |
+| `IArchitectureRule` | `check` / `check_rules`, `diff`, `report`, `batch` | Enforce custom architectural invariants. |
+| `ICustomMetricCalculator` | `hotspots`, `check` (`max_metric`), `query` (`custom_metrics`), `inspect` / `inspect_symbol`, `report`, `diff`, `batch` | Compute custom numeric metrics per node. |
+| `IEntryPointDetector` | `dead-code` / `dead_code`, `check` (`no_dead_code`), `report`, `diff` | Mark framework/reflection entry points as reachable. |
+
+Other extension points, such as `IRuleSetProvider` and `IPersistentGraphCache`, are host/DI integrations, not plugin-loadable interfaces. See [docs/architecture.md](architecture.md#extension-points).
 
 ---
 
-## Quick-Start Plugin Project
+## Plugin Project Setup
 
-Create a class library targeting `net11.0` referencing `ArchLens.Model`:
+For a plugin kept in this repository, reference `ArchLens.Model` as a project:
 
 ```xml
 <Project Sdk="Microsoft.NET.Sdk">
@@ -32,7 +36,8 @@ Create a class library targeting `net11.0` referencing `ArchLens.Model`:
   </PropertyGroup>
 
   <ItemGroup>
-    <!-- Private=false + ExcludeAssets=runtime ensures the plugin shares the host's ArchLens.Model identity -->
+    <!-- Private=false + ExcludeAssets=runtime keeps ArchLens.Model out of the plugin output;
+         the host shares its ArchLens.Model identity across the AssemblyLoadContext. -->
     <ProjectReference Include="..\path\to\ArchLens.Model\ArchLens.Model.csproj">
       <Private>false</Private>
       <ExcludeAssets>runtime</ExcludeAssets>
@@ -40,6 +45,8 @@ Create a class library targeting `net11.0` referencing `ArchLens.Model`:
   </ItemGroup>
 </Project>
 ```
+
+For an external plugin, reference the `ArchLens.Model` package or assembly distributed with your ArchLens version instead of a project reference. Keep the plugin target framework compatible with the host (currently `net11.0`).
 
 ---
 
@@ -50,8 +57,8 @@ using ArchLens.Model;
 
 namespace MyOrg.ArchLensPlugins;
 
-// 1. Custom Architecture Rule: enforce sealed classes in Application handlers
-public sealed class SealedHandlersRule : IArchitectureRule
+// 1. Custom Architecture Rule: command/query handlers must be concrete (not abstract).
+public sealed class ConcreteHandlersRule : IArchitectureRule
 {
     public string Id => "ORG-001";
     public string Name => "Handlers must not be abstract";
@@ -80,7 +87,8 @@ public sealed class SealedHandlersRule : IArchitectureRule
     }
 }
 
-// 2. Custom Metric Calculator: fan-out ratio per type (usable in hotspots & YAML max_metric)
+// 2. Custom Metric Calculator: fan-out ratio per type
+//    (usable in hotspots fields/sortBy and YAML max_metric).
 public sealed class FanOutDensityMetric : ICustomMetricCalculator
 {
     public string MetricName => "fan_out_per_100_loc";
@@ -104,7 +112,7 @@ public sealed class FanOutDensityMetric : ICustomMetricCalculator
     }
 }
 
-// 3. Custom Entry-Point Detector: treat Hangfire/Quartz job classes as live entry points
+// 3. Custom Entry-Point Detector: treat Hangfire/Quartz job classes as live entry points.
 public sealed class BackgroundJobEntryPointDetector : IEntryPointDetector
 {
     public string Name => "CustomBackgroundJobs";
@@ -116,21 +124,31 @@ public sealed class BackgroundJobEntryPointDetector : IEntryPointDetector
 }
 ```
 
+`CodeNode` exposes `IsAbstract` and `IsStatic`; it does not expose `IsSealed`. If you need a sealed-class rule, record that fact in `CodeNode.Metadata` from an extractor or use reflection over the loaded assembly in a custom rule.
+
 ---
 
-## Build & Run
+## Build and Run
 
 ```bash
-# Publish into .archlens/plugins (use `dotnet publish`, not `dotnet build -o`, so ArchLens.Model.dll is not written to the output directory)
+# Publish into .archlens/plugins. Use publish, not `dotnet build -o`, so ArchLens.Model.dll
+# is not written to the output directory.
 dotnet publish MyOrg.ArchLensPlugins.csproj -c Release -o .archlens/plugins
 
-# Evaluate custom rules + custom metrics
+# Evaluate custom rules, metrics, and entry points.
 archlens check . --allow-plugins
 archlens hotspots . --by fan_out_per_100_loc --allow-plugins
 archlens dead-code . --allow-plugins
 
-# Or load from an explicit directory
+# Or load from an explicit directory.
 archlens check . --plugins ./artifacts/plugins
+```
+
+The MCP server accepts the same opt-in flags:
+
+```bash
+archlens-mcp --allow-plugins
+archlens-mcp --plugins ./artifacts/plugins
 ```
 
 You can also enforce custom metrics directly in `.archlens.yaml`:
@@ -146,11 +164,36 @@ rules:
     target: "MyApp.*"
 ```
 
+See [docs/rules-format.md](rules-format.md#max_metric) for metric semantics and acknowledgement syntax.
+
 ---
 
-## Plugin Authoring Rules & Guardrails
+## Guardrails
 
-- Provide a public parameterless constructor on every exported plugin class.
-- Use unique rule IDs (colliding with a YAML/preset rule ID is rejected) and non-reserved metric names.
-- Never copy `ArchLens.Model.dll` into `.archlens/plugins/`; the host shares `ArchLens.Model` automatically across the `AssemblyLoadContext`.
-- Prefer `graph.GetNodes(NodeKind.Type)` / `graph.GetNodes(NodeKind.Method)` and `graph.GetOutgoing(id)` / `graph.GetIncoming(id)` for fast indexed traversal.
+- Provide a public parameterless constructor on every exported plugin class. Types without one are skipped with a diagnostic.
+- Use a unique rule ID. The CLI/MCP rule-combination step rejects any plugin rule whose ID collides with a loaded YAML or preset rule. (YAML custom rules can override a preset rule of the same type; plugins cannot.) See [rule precedence](rules-format.md#rule-precedence).
+- Do not use a reserved built-in metric name. The loader rejects metrics that shadow built-ins.
+- Never copy `ArchLens.Model.dll` into `.archlens/plugins/`. The host shares `ArchLens.Model` automatically across the `AssemblyLoadContext`.
+- Keep plugin dependencies next to the plugin DLL when they are not host assemblies.
+- Unmanaged DLL loading is disabled by default. Do not rely on native libraries unless your host explicitly enables them.
+- Prefer `graph.GetNodes(NodeKind.Type)` / `graph.GetNodes(NodeKind.Method)` and `graph.GetOutgoing(id)` / `graph.GetIncoming(id)` for indexed traversal.
+- Match the plugin's `ArchLens.Model` version to the host ArchLens version.
+
+---
+
+## Security and Trust Model
+
+- Repository plugins are opt-in; automatic loading is off.
+- Opt-in is a trust decision. An enabled plugin can execute arbitrary managed code with the host's privileges.
+- The collectible `AssemblyLoadContext` is not a security boundary or sandbox.
+- The plugin loader reads assemblies into memory to avoid locking files; it does not inspect or validate plugin behavior.
+- Review plugin source and build provenance before enabling a plugin in CI or on a developer machine.
+
+---
+
+## See Also
+
+- [Architecture and extension points](architecture.md#extension-points)
+- [Rule format](rules-format.md)
+- [MCP tools](mcp-tools.md)
+- [Security policy](../SECURITY.md)

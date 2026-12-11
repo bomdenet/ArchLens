@@ -1,0 +1,65 @@
+# Changelog
+
+All notable changes to ArchLens are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses SemVer.
+
+Earlier releases are available in the git history.
+
+## [Unreleased]
+
+### Changed
+
+- Restructured the documentation into focused guides: getting started, CLI, MCP tools, rules, presets, architecture, plugins, feedback, and agent workflow.
+- Replaced duplicated README feature details with links to canonical documents.
+- Added `CONTRIBUTING.md`, `SECURITY.md`, `LICENSE`, `CHANGELOG.md`, `docs/README.md`, and `.gitattributes`.
+
+### Fixed
+
+- Corrected the documented scalar-or-list YAML support: `from` is scalar-only, `exclude` and `presets` are list-only, and `exclude_to` is not exposed in YAML.
+- Corrected `hotspots` peak-method field names to `peakComplexityMethod` / `peakCognitiveMethod`.
+- Corrected the documented `impact` auto-summary condition to total transitive dependents, not direct fan-in.
+- Corrected the `give_feedback` behavior when `ARCHLENS_FEEDBACK_MODE=off` (the tool is hidden and calls are rejected).
+- Corrected the architecture extension-point table (`MetadataCodeGraphExtractor` is not incremental).
+- Corrected the plugin starter comment and clarified that plugin isolation is not a sandbox.
+- Removed stale CLI exit-code and diff details from the YAML rule reference.
+- Corrected `inspect_symbol` response fields to `metrics` and `methods`, and removed the stale peak-method PascalCase claim.
+- Corrected the MCP error payload shape, CLI baseline wording, and the YAML valid-example duplicate key.
+- Listed all plugin opt-in paths in `SECURITY.md`.
+- Documented nested `diff` delta fields, `suggest-config --json`, SQL `EXPLAIN`, and feedback rate-limit/duplicate acknowledgement details.
+
+## [0.16.7] - 2026-12-12
+
+### Fixed
+
+- Clarified the `impact` tool description: auto-summary is based on total transitive dependents, not direct fan-in.
+- Synced the `archlens://rules/reference` summary with the current layer aliases and global-exclude scope.
+
+## [0.16.6] - 2026-12-12
+
+### Fixed
+
+- Feedback outbox retries queued reports on a 15-minute interval and revives reports parked in `failed/`.
+- Exhausted reports are not resent, flusher summaries are logged to stderr, and delivered files that cannot yet be deleted are pruned later.
+
+## [0.16.5] - 2026-12-04
+
+### Changed
+
+- Retargeted the project and global tools to .NET 11.
+- Removed shared-framework package references.
+
+## [0.16.4] - 2026-12-03
+
+### Fixed
+
+- Treat C# compiler polyfill types as dead-code entry points.
+- Recognize `tools/` companion executables for library preset inference.
+- Validate unsupported `batch` subcommands upfront.
+
+## [0.16.0] - 2026-12-02
+
+### Added
+
+- Smart topology inference (`suggest_config` / `archlens init` / `archlens suggest-config`).
+- Built-in presets with calibrated thresholds and forgiving scalar/list YAML where supported.
+- Curated Roslyn analyzer profiles, SARIF 2.1.0, HTML reports, SQLite baselines, and git-worktree diffs.
+- MCP prompts/resources and a compact 14-tool MCP surface.
