@@ -99,13 +99,28 @@ public sealed class FeedbackOutbox(FeedbackOptions options)
         lock (_gate)
         {
             var updated = pending with { Attempts = pending.Attempts + 1, LastError = error, Endpoint = _options.Endpoint };
-            if (updated.Exhausted(MaxAttempts))
+            if (!Write(path, updated))
             {
-                MoveToFailed(path, updated);
+                // The counter could not be persisted (locked file); keep the report queued and try again next cycle.
                 return;
             }
 
-            Write(path, updated);
+            if (updated.Exhausted(MaxAttempts))
+            {
+                MoveToFailed(path, updated);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Parks a report whose attempts are used up but whose file resisted an earlier move. The flusher calls this instead
+    /// of sending, so an unwritable <c>failed/</c> directory cannot turn a rejected report into an endless retry loop.
+    /// </summary>
+    public void Park(string path, PendingFeedback pending)
+    {
+        lock (_gate)
+        {
+            MoveToFailed(path, pending);
         }
     }
 
@@ -124,6 +139,7 @@ public sealed class FeedbackOutbox(FeedbackOptions options)
                 return 0;
             }
 
+            var normalized = NormalizeEndpoint(currentEndpoint);
             var requeued = 0;
             try
             {
@@ -134,7 +150,7 @@ public sealed class FeedbackOutbox(FeedbackOptions options)
                         continue;
                     }
 
-                    if (!force && string.Equals(pending.Endpoint, currentEndpoint, StringComparison.OrdinalIgnoreCase))
+                    if (!force && string.Equals(NormalizeEndpoint(pending.Endpoint), normalized, StringComparison.OrdinalIgnoreCase))
                     {
                         continue;
                     }
@@ -156,11 +172,11 @@ public sealed class FeedbackOutbox(FeedbackOptions options)
         }
     }
 
-    public void Remove(string path)
+    public bool Remove(string path)
     {
         lock (_gate)
         {
-            TryDelete(path);
+            return TryDelete(path);
         }
     }
 
@@ -240,17 +256,22 @@ public sealed class FeedbackOutbox(FeedbackOptions options)
         }
     }
 
-    private static void TryDelete(string path)
+    private static bool TryDelete(string path)
     {
         try
         {
             File.Delete(path);
+            return true;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            // Nothing actionable: the next flush retries the same file.
+            return false;
         }
     }
+
+    /// <summary>Trailing slashes are cosmetic: <c>…/feedback/</c> and <c>…/feedback</c> name the same intake.</summary>
+    private static string? NormalizeEndpoint(string? endpoint) =>
+        string.IsNullOrWhiteSpace(endpoint) ? null : endpoint.Trim().TrimEnd('/');
 }
 
 /// <summary>

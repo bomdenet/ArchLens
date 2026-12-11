@@ -195,19 +195,27 @@ public sealed class FeedbackTests
     public void Outbox_MovesExhaustedReportAside()
     {
         using var fixture = new FeedbackFixture();
-        var report = fixture.CreateReport("poisoned report");
-        fixture.Outbox.Enqueue(report);
-        var (path, pending) = Assert.Single(fixture.Outbox.ReadAll());
 
-        var current = pending;
-        for (var attempt = 0; attempt < FeedbackOutbox.MaxAttempts; attempt++)
-        {
-            fixture.Outbox.RecordFailure(path, current, "still offline");
-            current = current with { Attempts = current.Attempts + 1 };
-        }
+        ParkInFailed(fixture, fixture.CreateReport("poisoned report"));
 
         Assert.Empty(fixture.Outbox.ReadAll());
-        Assert.True(Directory.Exists(Path.Combine(fixture.Outbox.DirectoryPath, "failed")));
+        Assert.Single(Directory.EnumerateFiles(Path.Combine(fixture.Outbox.DirectoryPath, "failed"), "*.json"));
+    }
+
+    [Fact]
+    public async Task Service_ParksExhaustedReportWithoutSendingOrChargingTheLimiter()
+    {
+        using var fixture = new FeedbackFixture(maxPerHour: 100);
+        Assert.True(fixture.Outbox.Enqueue(fixture.CreateReport("poison report")));
+        var (path, pending) = Assert.Single(fixture.Outbox.ReadAll());
+        File.WriteAllText(path, JsonSerializer.Serialize(pending with { Attempts = FeedbackOutbox.MaxAttempts }));
+
+        var delivered = await fixture.Service.FlushAsync(CancellationToken.None);
+
+        Assert.Equal(0, delivered);
+        Assert.Equal(0, fixture.Sender.Calls);
+        Assert.Empty(fixture.Outbox.ReadAll());
+        Assert.Single(Directory.EnumerateFiles(Path.Combine(fixture.Outbox.DirectoryPath, "failed"), "*.json"));
     }
 
     [Fact]
@@ -227,6 +235,20 @@ public sealed class FeedbackTests
         Assert.Equal(0, pending.Attempts);
         Assert.Equal(movedEndpoint, pending.Endpoint);
         Assert.Null(pending.LastError);
+        Assert.Empty(Directory.EnumerateFiles(Path.Combine(fixture.Outbox.DirectoryPath, "failed"), "*.json"));
+    }
+
+    [Fact]
+    public void Outbox_RequeuesParkedReports_WhenTheIntakeOnlyDiffersByTrailingSlash()
+    {
+        using var fixture = new FeedbackFixture();
+        ParkInFailed(fixture, fixture.CreateReport("parked report"));
+
+        var requeued = new FeedbackOutbox(fixture.Options)
+            .RequeueFailed($"{fixture.Options.Endpoint}/", force: false);
+
+        Assert.Equal(0, requeued);
+        Assert.Empty(fixture.Outbox.ReadAll());
     }
 
     [Fact]
@@ -243,6 +265,52 @@ public sealed class FeedbackTests
     }
 
     [Fact]
+    public void Outbox_KeepsParkedReportsInTokenModeUnlessForced()
+    {
+        using var fixture = new FeedbackFixture(token: "ghp_test_token", endpoint: null);
+        ParkInFailed(fixture, fixture.CreateReport("parked report"));
+
+        // A renewed PAT keeps the same (null) endpoint, so only the explicit flag revives these reports.
+        var outbox = new FeedbackOutbox(fixture.Options);
+        Assert.Equal(0, outbox.RequeueFailed(currentEndpoint: null, force: false));
+        Assert.Equal(1, outbox.RequeueFailed(currentEndpoint: null, force: true));
+    }
+
+    [Fact]
+    public void Outbox_RequeuesLegacyParkedReportsThatPredateTheEndpointField()
+    {
+        using var fixture = new FeedbackFixture();
+        var failedDirectory = Path.Combine(fixture.Outbox.DirectoryPath, "failed");
+        Directory.CreateDirectory(failedDirectory);
+        File.WriteAllText(Path.Combine(failedDirectory, "20261127T183316563-0123456789ab.json"), """
+            {
+              "report": {
+                "id": "11111111-1111-1111-1111-111111111111",
+                "category": "bug",
+                "severity": "low",
+                "summary": "legacy parked report",
+                "details": null,
+                "area": "check_rules",
+                "tool": "check_rules",
+                "archLensVersion": "0.16.5",
+                "runtime": ".NET 11.0 (win-x64)",
+                "createdAtUtc": "2026-11-27T18:33:16.5636992+00:00",
+                "fingerprint": "0123456789ab"
+              },
+              "attempts": 5,
+              "lastError": "offline"
+            }
+            """);
+
+        var requeued = new FeedbackOutbox(fixture.Options).RequeueFailed(fixture.Options.Endpoint, force: false);
+
+        Assert.Equal(1, requeued);
+        var (_, pending) = Assert.Single(fixture.Outbox.ReadAll());
+        Assert.Equal(0, pending.Attempts);
+        Assert.Empty(Directory.EnumerateFiles(failedDirectory, "*.json"));
+    }
+
+    [Fact]
     public void Outbox_RequeuesParkedReports_WhenForced()
     {
         using var fixture = new FeedbackFixture();
@@ -253,6 +321,7 @@ public sealed class FeedbackTests
         Assert.Equal(1, requeued);
         var (_, pending) = Assert.Single(fixture.Outbox.ReadAll());
         Assert.Equal(0, pending.Attempts);
+        Assert.Empty(Directory.EnumerateFiles(Path.Combine(fixture.Outbox.DirectoryPath, "failed"), "*.json"));
     }
 
     [Fact]
@@ -262,11 +331,12 @@ public sealed class FeedbackTests
         fixture.Sender.Fail = true;
         Assert.True(fixture.Outbox.Enqueue(fixture.CreateReport("queued report")));
 
-        var delays = 0;
+        var delays = new List<TimeSpan>();
         using var stop = new CancellationTokenSource();
-        Func<TimeSpan, CancellationToken, Task> delay = async (_, _) =>
+        Func<TimeSpan, CancellationToken, Task> delay = async (requested, _) =>
         {
-            if (++delays >= 3)
+            delays.Add(requested);
+            if (delays.Count >= 3)
             {
                 stop.Cancel();
             }
@@ -283,6 +353,10 @@ public sealed class FeedbackTests
         Assert.True(
             fixture.Sender.Calls >= 2,
             $"expected periodic retries, saw {fixture.Sender.Calls} attempt(s); log: {log.Describe()}");
+        Assert.Equal(FeedbackOutboxFlusher.InitialDelay, delays[0]);
+        Assert.All(
+            delays.Skip(1),
+            requested => Assert.Equal(TimeSpan.FromMinutes(FeedbackOptions.DefaultFlushMinutes), requested));
         Assert.DoesNotContain(log.Entries, entry => entry.Level >= LogLevel.Warning);
     }
 
@@ -325,7 +399,6 @@ public sealed class FeedbackTests
             current = current with { Attempts = current.Attempts + 1 };
         }
     }
-
 
     [Fact]
     public void GitHubBody_ContainsMarkerEnvironmentAndNoSecrets()

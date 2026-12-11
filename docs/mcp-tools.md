@@ -46,8 +46,8 @@ Delivery goes to the **shared bomdenet intake** by default, so no token is neede
 | `ARCHLENS_FEEDBACK_API` | `https://api.github.com` | API base override (GitHub Enterprise or a self-hosted mock) |
 | `ARCHLENS_FEEDBACK_MODE` | `auto` | `auto` (deliver to the intake/GitHub), `outbox` (queue only, nothing leaves the machine even across restarts), `off` (disable the tool) |
 | `ARCHLENS_FEEDBACK_MAX_PER_HOUR` | `5` | Sliding one-hour delivery limit, persisted across restarts (applied to both interactive submits and background flushes) |
-| `ARCHLENS_FEEDBACK_FLUSH_MINUTES` | `15` | Cadence of the background retry pass; `0` keeps only the single flush at server start |
-| `ARCHLENS_FEEDBACK_REQUEUE` | — | `1`/`true`/`always` revives every report parked in `failed/` at the next start (needed when the intake URL did not change and the host was just down) |
+| `ARCHLENS_FEEDBACK_FLUSH_MINUTES` | `15` | Cadence of the background retry pass, clamped to `0`–`1440`; `0` keeps only the single flush at server start |
+| `ARCHLENS_FEEDBACK_REQUEUE` | `off` | `1`/`true`/`yes`/`on`/`always` revives every report parked in `failed/` at the next start (needed when the intake URL did not change and the host was just down). Leave it unset once the backlog is delivered, otherwise the 5-attempt cap becomes "5 attempts per start" |
 | `ARCHLENS_FEEDBACK_OUTBOX` | `%LOCALAPPDATA%/ArchLens/feedback` | Queue of undelivered reports, one readable JSON file per report; exhausted reports move to `failed/` |
 
 Behavior notes:
@@ -56,7 +56,7 @@ Behavior notes:
 - **Deduplication** by `category + area + summary` fingerprint: an existing `agent-feedback` issue with the same marker returns `duplicate` instead of a second issue, and an identical queued report is not queued twice.
 - **Labels:** issues are created with the `agent-feedback` label; a repository that lacks the label gets an unlabeled issue instead of a failed request.
 - **Never blocks analysis:** transport failures return `queued` with the error and keep the report on disk. The background flusher retries at start and then every `ARCHLENS_FEEDBACK_FLUSH_MINUTES` (15 by default; `0` disables the periodic pass, which is what short-lived sessions want).
-- **Nothing is parked forever:** after 5 failed attempts a report moves to `failed/` and stops consuming rate-limit slots. It is revived automatically when the report was last attempted against a different endpoint than the current one (a moved intake), and on demand with `ARCHLENS_FEEDBACK_REQUEUE=1` — a host that was merely down keeps the same URL, so only the flag catches that case. Revival resets the attempt counter.
+- **Nothing is parked forever:** after 5 failed attempts a report moves to `failed/` and stops consuming rate-limit slots. It is revived automatically when the report was last attempted against a different `ARCHLENS_FEEDBACK_URL` than the current one (a moved intake, trailing slashes ignored), and on demand with `ARCHLENS_FEEDBACK_REQUEUE=1` — a host that was merely down keeps the same URL, so only the flag catches that case. The automatic trigger compares endpoints only: in GitHub-PAT mode every report records a `null` endpoint, so a rotated token or a different `ARCHLENS_FEEDBACK_REPO` also needs the flag. Revival resets the attempt counter; a report the intake keeps rejecting (for example a permanently failing `failed/` directory) is retried for the directory move, never for delivery.
 
 ### Proxy contract (`ARCHLENS_FEEDBACK_URL`)
 

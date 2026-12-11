@@ -44,9 +44,10 @@ public sealed class FeedbackOutboxFlusher : BackgroundService
             // Revival belongs to the start only: a report the intake keeps rejecting must not burn its attempts every cycle.
             await RunCycleAsync(requeueFailed: true, stoppingToken).ConfigureAwait(false);
 
-            while (!stoppingToken.IsCancellationRequested && _options.FlushInterval > TimeSpan.Zero)
+            var interval = _options.FlushInterval;
+            while (!stoppingToken.IsCancellationRequested && interval > TimeSpan.Zero)
             {
-                await _delay(_options.FlushInterval, stoppingToken).ConfigureAwait(false);
+                await _delay(interval, stoppingToken).ConfigureAwait(false);
                 await RunCycleAsync(requeueFailed: false, stoppingToken).ConfigureAwait(false);
             }
         }
@@ -65,14 +66,15 @@ public sealed class FeedbackOutboxFlusher : BackgroundService
                 var requeued = _feedback.RequeueFailed(_options.RequeueFailedOnStart);
                 if (requeued > 0)
                 {
-                    _logger.LogInformation("Re-queued {Count} parked ArchLens feedback report(s).", requeued);
+                    // Stderr is gated to Warning by the host, so an Information line would never reach the operator.
+                    _logger.LogWarning("Re-queued {Count} parked ArchLens feedback report(s).", requeued);
                 }
             }
 
             var delivered = await _feedback.FlushAsync(stoppingToken).ConfigureAwait(false);
             if (delivered > 0)
             {
-                _logger.LogInformation("Delivered {Count} queued ArchLens feedback report(s).", delivered);
+                _logger.LogWarning("Delivered {Count} queued ArchLens feedback report(s).", delivered);
             }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)

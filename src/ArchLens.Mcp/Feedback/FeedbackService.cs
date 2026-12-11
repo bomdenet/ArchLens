@@ -30,6 +30,9 @@ public sealed class FeedbackService
     private readonly FeedbackOutbox _outbox;
     private readonly FeedbackRateLimiter _limiter;
 
+    /// <summary>Delivered reports whose file stayed on disk (locked by another process), so a later cycle does not resend them.</summary>
+    private readonly HashSet<string> _deliveredFiles = new(StringComparer.OrdinalIgnoreCase);
+
     public FeedbackService(
         FeedbackOptions options,
         IFeedbackSender sender,
@@ -127,7 +130,24 @@ public sealed class FeedbackService
         var delivered = 0;
         foreach (var (path, pending) in _outbox.ReadAll())
         {
-            if (cancellationToken.IsCancellationRequested || !_limiter.TryAcquire())
+            if (cancellationToken.IsCancellationRequested)
+            {
+                break;
+            }
+
+            if (_deliveredFiles.Contains(path))
+            {
+                continue;
+            }
+
+            if (pending.Exhausted(FeedbackOutbox.MaxAttempts))
+            {
+                // Parking failed earlier: keep trying the move, but never send (or charge the limiter) again.
+                _outbox.Park(path, pending);
+                continue;
+            }
+
+            if (!_limiter.TryAcquire())
             {
                 break;
             }
@@ -135,7 +155,11 @@ public sealed class FeedbackService
             var result = await _sender.SendAsync(pending.Report, cancellationToken).ConfigureAwait(false);
             if (result.Delivered)
             {
-                _outbox.Remove(path);
+                if (!_outbox.Remove(path))
+                {
+                    _deliveredFiles.Add(path);
+                }
+
                 delivered++;
                 continue;
             }
