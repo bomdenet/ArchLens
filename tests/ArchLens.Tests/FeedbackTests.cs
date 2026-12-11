@@ -1,5 +1,6 @@
 using System.Text.Json;
 using ArchLens.Mcp.Feedback;
+using Microsoft.Extensions.Logging;
 
 namespace ArchLens.Tests;
 
@@ -208,6 +209,123 @@ public sealed class FeedbackTests
         Assert.Empty(fixture.Outbox.ReadAll());
         Assert.True(Directory.Exists(Path.Combine(fixture.Outbox.DirectoryPath, "failed")));
     }
+
+    [Fact]
+    public void Outbox_RequeuesParkedReports_WhenTheIntakeMoved()
+    {
+        using var fixture = new FeedbackFixture();
+        ParkInFailed(fixture, fixture.CreateReport("parked report"));
+
+        const string movedEndpoint = "https://feedback.example.org/api/feedback";
+        var relocated = new FeedbackOutbox(new FeedbackOptions(
+            FeedbackMode.Auto, FeedbackOptions.DefaultRepository, null, movedEndpoint, 5, fixture.Outbox.DirectoryPath));
+
+        var requeued = relocated.RequeueFailed(movedEndpoint, force: false);
+
+        Assert.Equal(1, requeued);
+        var (_, pending) = Assert.Single(relocated.ReadAll());
+        Assert.Equal(0, pending.Attempts);
+        Assert.Equal(movedEndpoint, pending.Endpoint);
+        Assert.Null(pending.LastError);
+    }
+
+    [Fact]
+    public void Outbox_KeepsParkedReports_WhenTheIntakeDidNotChange()
+    {
+        using var fixture = new FeedbackFixture();
+        ParkInFailed(fixture, fixture.CreateReport("parked report"));
+
+        var requeued = new FeedbackOutbox(fixture.Options).RequeueFailed(fixture.Options.Endpoint, force: false);
+
+        Assert.Equal(0, requeued);
+        Assert.Empty(fixture.Outbox.ReadAll());
+        Assert.Single(Directory.EnumerateFiles(Path.Combine(fixture.Outbox.DirectoryPath, "failed"), "*.json"));
+    }
+
+    [Fact]
+    public void Outbox_RequeuesParkedReports_WhenForced()
+    {
+        using var fixture = new FeedbackFixture();
+        ParkInFailed(fixture, fixture.CreateReport("parked report"));
+
+        var requeued = new FeedbackOutbox(fixture.Options).RequeueFailed(fixture.Options.Endpoint, force: true);
+
+        Assert.Equal(1, requeued);
+        var (_, pending) = Assert.Single(fixture.Outbox.ReadAll());
+        Assert.Equal(0, pending.Attempts);
+    }
+
+    [Fact]
+    public async Task Flusher_RetriesQueuedReportsOnInterval()
+    {
+        using var fixture = new FeedbackFixture(maxPerHour: 100);
+        fixture.Sender.Fail = true;
+        Assert.True(fixture.Outbox.Enqueue(fixture.CreateReport("queued report")));
+
+        var delays = 0;
+        using var stop = new CancellationTokenSource();
+        Func<TimeSpan, CancellationToken, Task> delay = async (_, _) =>
+        {
+            if (++delays >= 3)
+            {
+                stop.Cancel();
+            }
+
+            await Task.Yield();
+        };
+        var log = new ListLogger<FeedbackOutboxFlusher>();
+        var flusher = new FeedbackOutboxFlusher(fixture.Service, log, fixture.Options, delay);
+
+        await flusher.StartAsync(stop.Token);
+        Assert.NotNull(flusher.ExecuteTask);
+        await flusher.ExecuteTask!;
+
+        Assert.True(
+            fixture.Sender.Calls >= 2,
+            $"expected periodic retries, saw {fixture.Sender.Calls} attempt(s); log: {log.Describe()}");
+        Assert.DoesNotContain(log.Entries, entry => entry.Level >= LogLevel.Warning);
+    }
+
+    [Fact]
+    public async Task Flusher_FlushesOnlyOnceWhenPeriodicRetriesAreDisabled()
+    {
+        using var fixture = new FeedbackFixture(maxPerHour: 100);
+        fixture.Sender.Fail = true;
+        Assert.True(fixture.Outbox.Enqueue(fixture.CreateReport("queued report")));
+
+        var delays = 0;
+        Func<TimeSpan, CancellationToken, Task> delay = (_, _) =>
+        {
+            delays++;
+            return Task.CompletedTask;
+        };
+        var log = new ListLogger<FeedbackOutboxFlusher>();
+        var flusher = new FeedbackOutboxFlusher(
+            fixture.Service, log, fixture.Options with { FlushMinutes = 0 }, delay);
+
+        await flusher.StartAsync(CancellationToken.None);
+        Assert.NotNull(flusher.ExecuteTask);
+        await flusher.ExecuteTask!;
+
+        Assert.Equal(1, delays);
+        Assert.True(
+            fixture.Sender.Calls == 1,
+            $"expected a single flush, saw {fixture.Sender.Calls} attempt(s); log: {log.Describe()}");
+    }
+
+    private static void ParkInFailed(FeedbackFixture fixture, FeedbackReport report)
+    {
+        fixture.Outbox.Enqueue(report);
+        var (path, pending) = Assert.Single(fixture.Outbox.ReadAll());
+
+        var current = pending;
+        for (var attempt = 0; attempt < FeedbackOutbox.MaxAttempts; attempt++)
+        {
+            fixture.Outbox.RecordFailure(path, current, "offline");
+            current = current with { Attempts = current.Attempts + 1 };
+        }
+    }
+
 
     [Fact]
     public void GitHubBody_ContainsMarkerEnvironmentAndNoSecrets()
@@ -476,6 +594,26 @@ public sealed class FeedbackTests
             LastIssueUrl = "https://github.com/bomdenet/ArchLens/issues/1";
             return Task.FromResult(FeedbackSendResult.Success(LastIssueUrl, Duplicate, "endpoint"));
         }
+    }
+
+    private sealed class ListLogger<T> : ILogger<T>
+    {
+        public List<(LogLevel Level, string Message, Exception? Exception)> Entries { get; } = [];
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(
+            LogLevel logLevel,
+            EventId eventId,
+            TState state,
+            Exception? exception,
+            Func<TState, Exception?, string> formatter) =>
+            Entries.Add((logLevel, formatter(state, exception), exception));
+
+        public string Describe() => string.Join(" | ", Entries.Select(entry =>
+            $"{entry.Level}: {entry.Message}{(entry.Exception is null ? string.Empty : $" ({entry.Exception.GetType().Name}: {entry.Exception.Message})")}"));
     }
 
     private sealed class FixedTimeProvider : TimeProvider

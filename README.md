@@ -24,7 +24,7 @@ It gives AI coding agents architectural visibility (similar to NDepend, but open
 - **Blast Radius Analysis (`impact`):** transitive impact analysis excluding DI registrations and tests by default, surfacing `TopDirectDependents` even in `--summary-only` / auto-summary mode.
 - **Diagrams, HTML Reports, SARIF 2.1.0 & Zero-Setup Git-Ref Baselines:** exports **Mermaid**, **Graphviz DOT**, **Structurizr DSL**, standalone **HTML** (with DSM, trend SVG, and Roslyn analyzers section), **SARIF 2.1.0** (with partial fingerprints and cycle related locations), local SQLite baselines, `.archlens-baseline.json`, and ephemeral git-worktree PR diffs (`archlens diff . --git-ref main --fail-on-new-errors`).
 - **MCP Prompts & Resources:** built-in prompts (`audit-architecture`, `plan-layer-refactoring`, `review-pr-architecture`, `investigate-dead-code`) and resources (`archlens://schema/sql`, `archlens://presets`, `archlens://rules/reference`).
-- **Agent Feedback Loop (`give_feedback`):** agents report wrong or confusing tool behavior, missing capabilities and performance problems in ArchLens itself; reports are sanitized (credentials and user paths removed), deduplicated by fingerprint, rate-limited, and delivered — by default to the shared bomdenet intake at `https://feedback.bomdenet.com/api/feedback` (no token needed), or directly to GitHub Issues with a PAT, or through `ARCHLENS_FEEDBACK_URL` — with a local outbox that retries at the next server start. `ARCHLENS_FEEDBACK_MODE=off` disables reporting.
+- **Agent Feedback Loop (`give_feedback`):** agents report wrong or confusing tool behavior, missing capabilities and performance problems in ArchLens itself; reports are sanitized (credentials and user paths removed), deduplicated by fingerprint, rate-limited, and delivered — by default to the shared bomdenet intake at `https://feedback.bomdenet.com/api/feedback` (no token needed), or directly to GitHub Issues with a PAT, or through `ARCHLENS_FEEDBACK_URL` — with a local outbox that retries at start and every 15 minutes, and revives parked reports when the intake moves. `ARCHLENS_FEEDBACK_MODE=off` disables reporting.
 - **Two Thin Adapters (`.NET Global Tool`):** `ArchLens.Mcp` (`archlens-mcp`) and `ArchLens.Cli` (`archlens`).
 
 ---
@@ -79,7 +79,7 @@ Add ArchLens to your MCP client configuration (Claude Code, Cursor, Antigravity,
 ```
 > Or run directly from source: `dotnet run --project src/ArchLens.Mcp/ArchLens.Mcp.csproj -c Release`.
 >
-> **Feedback (optional):** reports go to the shared intake `https://feedback.bomdenet.com/api/feedback` by default and need no token; set `ARCHLENS_FEEDBACK_MODE=off` to disable reporting, `ARCHLENS_FEEDBACK_MODE=outbox` to only queue locally, or `ARCHLENS_FEEDBACK_TOKEN` (fine-grained PAT with `issues:write`) to file GitHub issues directly. See [docs/mcp-tools.md](docs/mcp-tools.md#feedback-delivery-give_feedback).
+> **Feedback (optional):** reports go to the shared intake `https://feedback.bomdenet.com/api/feedback` by default and need no token; set `ARCHLENS_FEEDBACK_MODE=off` to disable reporting, `ARCHLENS_FEEDBACK_MODE=outbox` to only queue locally, or `ARCHLENS_FEEDBACK_TOKEN` (fine-grained PAT with `issues:write`) to file GitHub issues directly. Queued reports retry in the background, and reports parked in `failed/` are revived by `ARCHLENS_FEEDBACK_REQUEUE=1` or by pointing the intake somewhere else. See [docs/mcp-tools.md](docs/mcp-tools.md#feedback-delivery-give_feedback).
 
 ---
 

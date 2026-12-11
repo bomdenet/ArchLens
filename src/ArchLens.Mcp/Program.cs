@@ -76,7 +76,10 @@ builder.Services.AddSingleton(serviceProvider => new FeedbackService(
     feedbackOptions,
     serviceProvider.GetRequiredService<IFeedbackSender>(),
     serviceProvider.GetRequiredService<FeedbackOutbox>()));
-builder.Services.AddHostedService<FeedbackOutboxFlusher>();
+builder.Services.AddHostedService(serviceProvider => new FeedbackOutboxFlusher(
+    serviceProvider.GetRequiredService<FeedbackService>(),
+    serviceProvider.GetRequiredService<ILogger<FeedbackOutboxFlusher>>(),
+    feedbackOptions));
 
 builder.Services
     .AddMcpServer(options =>

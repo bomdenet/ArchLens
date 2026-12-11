@@ -108,7 +108,13 @@ public sealed class FeedbackService
     }
 
     /// <summary>
-    /// Retries queued reports at server startup; returns how many reports were delivered so the log line (stderr)
+    /// Moves reports parked in <c>failed/</c> back into the queue. A moved intake is detected automatically because the
+    /// parked record remembers its endpoint; a host that was merely down keeps the same URL and needs <paramref name="force"/>.
+    /// </summary>
+    public int RequeueFailed(bool force) => _outbox.RequeueFailed(_options.Endpoint, force);
+
+    /// <summary>
+    /// Retries queued reports in the background; returns how many reports were delivered so the log line (stderr)
     /// stays informative without being chatty.
     /// </summary>
     public async Task<int> FlushAsync(CancellationToken cancellationToken)

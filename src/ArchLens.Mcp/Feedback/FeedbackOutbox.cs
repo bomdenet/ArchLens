@@ -3,8 +3,11 @@ using System.Text.Json;
 
 namespace ArchLens.Mcp.Feedback;
 
-/// <summary>Report waiting for delivery, plus the retry bookkeeping needed to give up eventually.</summary>
-public sealed record PendingFeedback(FeedbackReport Report, int Attempts, string? LastError)
+/// <summary>
+/// Report waiting for delivery, plus the retry bookkeeping needed to give up eventually. <paramref name="Endpoint"/>
+/// records where the last attempt went, so a parked report can be revived when the intake moves elsewhere.
+/// </summary>
+public sealed record PendingFeedback(FeedbackReport Report, int Attempts, string? LastError, string? Endpoint = null)
 {
     public bool Exhausted(int maxAttempts) => Attempts >= maxAttempts;
 }
@@ -43,7 +46,7 @@ public sealed class FeedbackOutbox(FeedbackOptions options)
                 var fileName = string.Create(
                     CultureInfo.InvariantCulture,
                     $"{report.CreatedAtUtc:yyyyMMddTHHmmssfff}-{report.Fingerprint}.json");
-                return Write(Path.Combine(DirectoryPath, fileName), new PendingFeedback(report, 0, lastError));
+                return Write(Path.Combine(DirectoryPath, fileName), new PendingFeedback(report, 0, lastError, _options.Endpoint));
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
@@ -95,14 +98,61 @@ public sealed class FeedbackOutbox(FeedbackOptions options)
     {
         lock (_gate)
         {
-            var updated = pending with { Attempts = pending.Attempts + 1, LastError = error };
+            var updated = pending with { Attempts = pending.Attempts + 1, LastError = error, Endpoint = _options.Endpoint };
             if (updated.Exhausted(MaxAttempts))
             {
-                MoveToFailed(path);
+                MoveToFailed(path, updated);
                 return;
             }
 
             Write(path, updated);
+        }
+    }
+
+    /// <summary>
+    /// Revives parked reports: every report whose last attempt went to a different intake, plus all of them when
+    /// <paramref name="force"/> is set (a host that was merely down keeps the same URL, so only the flag catches it).
+    /// Attempt counters restart, otherwise the first failure would park them again immediately.
+    /// </summary>
+    public int RequeueFailed(string? currentEndpoint, bool force)
+    {
+        lock (_gate)
+        {
+            var failedDirectory = Path.Combine(DirectoryPath, "failed");
+            if (!Directory.Exists(failedDirectory))
+            {
+                return 0;
+            }
+
+            var requeued = 0;
+            try
+            {
+                foreach (var path in Directory.EnumerateFiles(failedDirectory, "*.json"))
+                {
+                    if (TryRead(path) is not { } pending)
+                    {
+                        continue;
+                    }
+
+                    if (!force && string.Equals(pending.Endpoint, currentEndpoint, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    var target = Path.Combine(DirectoryPath, Path.GetFileName(path));
+                    if (Write(target, pending with { Attempts = 0, LastError = null, Endpoint = currentEndpoint }))
+                    {
+                        TryDelete(path);
+                        requeued++;
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Unreadable entries stay parked; the next start retries the same scan.
+            }
+
+            return requeued;
         }
     }
 
@@ -168,15 +218,23 @@ public sealed class FeedbackOutbox(FeedbackOptions options)
         }
     }
 
-    private void MoveToFailed(string path)
+    /// <summary>
+    /// Parks an exhausted report in <c>failed/</c> together with its final bookkeeping. A failed write leaves the file
+    /// in the queue instead of deleting it, so an unwritable subdirectory never destroys a report.
+    /// </summary>
+    private void MoveToFailed(string path, PendingFeedback pending)
     {
+        var failedDir = Path.Combine(DirectoryPath, "failed");
         try
         {
-            var failedDir = Path.Combine(DirectoryPath, "failed");
             Directory.CreateDirectory(failedDir);
-            File.Move(path, Path.Combine(failedDir, Path.GetFileName(path)), overwrite: true);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return;
+        }
+
+        if (Write(Path.Combine(failedDir, Path.GetFileName(path)), pending))
         {
             TryDelete(path);
         }

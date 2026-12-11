@@ -4,29 +4,85 @@ using Microsoft.Extensions.Logging;
 namespace ArchLens.Mcp.Feedback;
 
 /// <summary>
-/// Retries reports left in the outbox by an earlier run (offline, expired token, GitHub outage). Runs once shortly
-/// after start, because an MCP stdio server lives only as long as the client session and there is no later tick.
+/// Retries reports left in the outbox by an earlier submit (offline, dead intake, rate limit). The first attempt runs
+/// shortly after start so short MCP sessions still deliver, then a periodic pass keeps long sessions honest — otherwise
+/// a report queued at minute five of a session would wait for the next restart, which may be days away.
 /// </summary>
-public sealed class FeedbackOutboxFlusher(FeedbackService feedback, ILogger<FeedbackOutboxFlusher> logger) : BackgroundService
+public sealed class FeedbackOutboxFlusher : BackgroundService
 {
+    /// <summary>Grace period before the first attempt: the server must be able to answer tools before it spends time on I/O.</summary>
+    internal static readonly TimeSpan InitialDelay = TimeSpan.FromSeconds(3);
+
+    private readonly FeedbackService _feedback;
+    private readonly ILogger<FeedbackOutboxFlusher> _logger;
+    private readonly FeedbackOptions _options;
+    private readonly Func<TimeSpan, CancellationToken, Task> _delay;
+
+    public FeedbackOutboxFlusher(FeedbackService feedback, ILogger<FeedbackOutboxFlusher> logger, FeedbackOptions options)
+        : this(feedback, logger, options, static (delay, token) => Task.Delay(delay, token))
+    {
+    }
+
+    internal FeedbackOutboxFlusher(
+        FeedbackService feedback,
+        ILogger<FeedbackOutboxFlusher> logger,
+        FeedbackOptions options,
+        Func<TimeSpan, CancellationToken, Task> delay)
+    {
+        _feedback = feedback;
+        _logger = logger;
+        _options = options;
+        _delay = delay;
+    }
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         try
         {
-            await Task.Delay(TimeSpan.FromSeconds(3), stoppingToken).ConfigureAwait(false);
-            var delivered = await feedback.FlushAsync(stoppingToken).ConfigureAwait(false);
-            if (delivered > 0)
+            await _delay(InitialDelay, stoppingToken).ConfigureAwait(false);
+
+            // Revival belongs to the start only: a report the intake keeps rejecting must not burn its attempts every cycle.
+            await RunCycleAsync(requeueFailed: true, stoppingToken).ConfigureAwait(false);
+
+            while (!stoppingToken.IsCancellationRequested && _options.FlushInterval > TimeSpan.Zero)
             {
-                logger.LogInformation("Delivered {Count} queued ArchLens feedback report(s).", delivered);
+                await _delay(_options.FlushInterval, stoppingToken).ConfigureAwait(false);
+                await RunCycleAsync(requeueFailed: false, stoppingToken).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
         {
-            // Server shut down before the flush window; the outbox keeps the reports for the next start.
+            // Server shut down; whatever is left stays in the outbox for the next start.
+        }
+    }
+
+    private async Task RunCycleAsync(bool requeueFailed, CancellationToken stoppingToken)
+    {
+        try
+        {
+            if (requeueFailed && _feedback.IsEnabled)
+            {
+                var requeued = _feedback.RequeueFailed(_options.RequeueFailedOnStart);
+                if (requeued > 0)
+                {
+                    _logger.LogInformation("Re-queued {Count} parked ArchLens feedback report(s).", requeued);
+                }
+            }
+
+            var delivered = await _feedback.FlushAsync(stoppingToken).ConfigureAwait(false);
+            if (delivered > 0)
+            {
+                _logger.LogInformation("Delivered {Count} queued ArchLens feedback report(s).", delivered);
+            }
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
-            logger.LogWarning(ex, "Could not flush queued ArchLens feedback.");
+            // A broken cycle must not kill the periodic loop: the next tick retries the same files.
+            _logger.LogWarning(ex, "Could not flush queued ArchLens feedback.");
         }
     }
 }

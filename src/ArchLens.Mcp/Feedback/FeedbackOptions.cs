@@ -12,11 +12,20 @@ public sealed record FeedbackOptions(
     string? Endpoint,
     int MaxPerHour,
     string OutboxDirectory,
-    string ApiBase = FeedbackOptions.DefaultApiBase)
+    string ApiBase = FeedbackOptions.DefaultApiBase,
+    bool RequeueFailedOnStart = false,
+    int FlushMinutes = FeedbackOptions.DefaultFlushMinutes)
 {
     public const string DefaultRepository = "bomdenet/ArchLens";
     public const string DefaultApiBase = "https://api.github.com";
     public const int DefaultMaxPerHour = 5;
+    public const int DefaultFlushMinutes = 15;
+
+    /// <summary>
+    /// Retry cadence of the background flusher. Zero keeps the single flush at server start, which is the behaviour of
+    /// sessions that live for a few seconds only.
+    /// </summary>
+    public TimeSpan FlushInterval => FlushMinutes <= 0 ? TimeSpan.Zero : TimeSpan.FromMinutes(FlushMinutes);
 
     /// <summary>
     /// Shared feedback intake for all bomdenet tools. It is the default transport because it needs no credential on
@@ -63,8 +72,16 @@ public sealed record FeedbackOptions(
         var outbox = FirstNonEmpty(Environment.GetEnvironmentVariable("ARCHLENS_FEEDBACK_OUTBOX"))
             ?? Path.Combine(GetLocalDataDirectory(), "feedback");
 
-        return new FeedbackOptions(mode, repository, token, endpoint, maxPerHour, outbox, apiBase);
+        // A long outage parks reports in failed/; these two knobs decide whether they ever get a second chance.
+        var requeueFailed = IsTruthy(Environment.GetEnvironmentVariable("ARCHLENS_FEEDBACK_REQUEUE"));
+        var flushMinutes = int.TryParse(Environment.GetEnvironmentVariable("ARCHLENS_FEEDBACK_FLUSH_MINUTES"), out var parsedMinutes)
+            ? Math.Clamp(parsedMinutes, 0, 1440)
+            : DefaultFlushMinutes;
+
+        return new FeedbackOptions(mode, repository, token, endpoint, maxPerHour, outbox, apiBase, requeueFailed, flushMinutes);
     }
+
+    private static bool IsTruthy(string? raw) => raw?.Trim().ToLowerInvariant() is "1" or "true" or "yes" or "on" or "always";
 
     /// <summary>
     /// <c>off</c> disables the tool, <c>outbox</c> only queues locally (useful for air-gapped machines), and

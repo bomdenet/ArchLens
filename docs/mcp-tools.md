@@ -23,7 +23,7 @@ Tools follow a **coarse-grained + token-efficient** design: a focused set of 14 
 | `inspect_symbol` | Inspect a single type or method: metrics (CC, Cognitive, LCOM4, coupling, custom metrics), `topMethods` summary and `lcom4Clusters` (when `LCOM4 >= 2` on a type), outgoing dependencies, incoming dependents (independently paginated via `offset` and `incomingOffset`), and source location | `path`, `symbol`, `fields?`, `maxEdges?`, `offset?`, `incomingOffset?`, `refresh?`, `includeTests?`, `includeMethods?`, `targetFramework?`, `backend?` |
 | `impact` | Transitive blast radius for a type or method (excludes DI registrations and tests by default). Auto-summarizes when fan-in > 20 unless `summaryOnly: false` or `maxItems` is explicitly passed, always surfacing `topDirectDependents` in summary mode | `path`, `symbol`, `maxDepth?`, `maxItems?`, `offset?`, `summaryOnly?`, `excludeRegistrations?`, `includeTests?`, `strict?`, `fields?`, `refresh?`, `includeMethods?`, `targetFramework?`, `backend?` |
 | `diff` | Compare current workspace against an ephemeral git worktree (`gitRef`), explicit `.archlens-baseline.json` (`baselineFile`), session baseline, or persisted SQLite baseline; returns `baselineSource`, `totalComplexityDelta`, `totalCognitiveDelta`, and `deadCodeCountDelta` (refuses degraded workspaces/baselines unless `includeDegraded: true`) | `path`, `gitRef?`, `rulesPath?`, `preset?`, `rootNamespace?`, `resetBaseline?`, `baselineFile?`, `saveBaseline?`, `maxViolations?`, `offset?`, `summaryOnly?`, `includeDegraded?`, `includeTests?`, `includeMethods?`, `targetFramework?`, `backend?` |
-| `give_feedback` | Report a bug, wrong/confusing result, missing capability, or performance problem in **ArchLens itself**; sanitizes credentials and user paths, deduplicates by fingerprint, queues offline and retries at the next server start | `category`, `severity`, `summary`, `details?`, `area?`, `tool?` |
+| `give_feedback` | Report a bug, wrong/confusing result, missing capability, or performance problem in **ArchLens itself**; sanitizes credentials and user paths, deduplicates by fingerprint, queues offline and retries in the background (at start and every 15 minutes) | `category`, `severity`, `summary`, `details?`, `area?`, `tool?` |
 
 `check_rules` returns `acknowledgedViolationCount` for accepted metric findings. Full responses page `acknowledgedViolations` using `offset` and `maxViolations`, with `acknowledgedViolationsNextOffset` when more entries are available.
 
@@ -45,15 +45,18 @@ Delivery goes to the **shared bomdenet intake** by default, so no token is neede
 | `ARCHLENS_FEEDBACK_URL` | `https://feedback.bomdenet.com/api/feedback` | HTTP intake endpoint; takes precedence over `ARCHLENS_FEEDBACK_TOKEN` when explicitly set, and never receives GitHub tokens |
 | `ARCHLENS_FEEDBACK_API` | `https://api.github.com` | API base override (GitHub Enterprise or a self-hosted mock) |
 | `ARCHLENS_FEEDBACK_MODE` | `auto` | `auto` (deliver to the intake/GitHub), `outbox` (queue only, nothing leaves the machine even across restarts), `off` (disable the tool) |
-| `ARCHLENS_FEEDBACK_MAX_PER_HOUR` | `5` | Sliding one-hour delivery limit, persisted across restarts (applied to both interactive submits and startup outbox flushes) |
-| `ARCHLENS_FEEDBACK_OUTBOX` | `%LOCALAPPDATA%/ArchLens/feedback` | Queue of undelivered reports (`failed/` after 5 attempts) |
+| `ARCHLENS_FEEDBACK_MAX_PER_HOUR` | `5` | Sliding one-hour delivery limit, persisted across restarts (applied to both interactive submits and background flushes) |
+| `ARCHLENS_FEEDBACK_FLUSH_MINUTES` | `15` | Cadence of the background retry pass; `0` keeps only the single flush at server start |
+| `ARCHLENS_FEEDBACK_REQUEUE` | — | `1`/`true`/`always` revives every report parked in `failed/` at the next start (needed when the intake URL did not change and the host was just down) |
+| `ARCHLENS_FEEDBACK_OUTBOX` | `%LOCALAPPDATA%/ArchLens/feedback` | Queue of undelivered reports, one readable JSON file per report; exhausted reports move to `failed/` |
 
 Behavior notes:
 
 - **Sanitization at two points** (tool input and issue body): tokens, keys, `Authorization` headers and `C:\Users\<name>` / `/home/<name>` paths are replaced with placeholders, HTML comments are stripped so the dedupe marker cannot be forged, and lengths are capped. This is a guard against mistakes, not a DLP system — issue bodies are public.
 - **Deduplication** by `category + area + summary` fingerprint: an existing `agent-feedback` issue with the same marker returns `duplicate` instead of a second issue, and an identical queued report is not queued twice.
 - **Labels:** issues are created with the `agent-feedback` label; a repository that lacks the label gets an unlabeled issue instead of a failed request.
-- **Never blocks analysis:** transport failures return `queued` with the error, keep the report on disk, and retry once at the next server start.
+- **Never blocks analysis:** transport failures return `queued` with the error and keep the report on disk. The background flusher retries at start and then every `ARCHLENS_FEEDBACK_FLUSH_MINUTES` (15 by default; `0` disables the periodic pass, which is what short-lived sessions want).
+- **Nothing is parked forever:** after 5 failed attempts a report moves to `failed/` and stops consuming rate-limit slots. It is revived automatically when the report was last attempted against a different endpoint than the current one (a moved intake), and on demand with `ARCHLENS_FEEDBACK_REQUEUE=1` — a host that was merely down keeps the same URL, so only the flag catches that case. Revival resets the attempt counter.
 
 ### Proxy contract (`ARCHLENS_FEEDBACK_URL`)
 
