@@ -116,7 +116,7 @@ public sealed class FeedbackOutbox(FeedbackOptions options)
     /// Parks a report whose attempts are used up but whose file resisted an earlier move. The flusher calls this instead
     /// of sending, so an unwritable <c>failed/</c> directory cannot turn a rejected report into an endless retry loop.
     /// </summary>
-    public void Park(string path, PendingFeedback pending)
+    internal void Park(string path, PendingFeedback pending)
     {
         lock (_gate)
         {

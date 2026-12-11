@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+
 namespace ArchLens.Mcp.Feedback;
 
 /// <summary>Statuses reported back to the agent; the tool surfaces them verbatim.</summary>
@@ -30,8 +32,11 @@ public sealed class FeedbackService
     private readonly FeedbackOutbox _outbox;
     private readonly FeedbackRateLimiter _limiter;
 
-    /// <summary>Delivered reports whose file stayed on disk (locked by another process), so a later cycle does not resend them.</summary>
-    private readonly HashSet<string> _deliveredFiles = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>
+    /// Delivered reports whose file stayed on disk (locked by another process), so a later cycle does not resend them.
+    /// Entries are dropped as soon as the delete finally succeeds.
+    /// </summary>
+    private readonly ConcurrentDictionary<string, byte> _deliveredFiles = new(StringComparer.OrdinalIgnoreCase);
 
     public FeedbackService(
         FeedbackOptions options,
@@ -135,8 +140,14 @@ public sealed class FeedbackService
                 break;
             }
 
-            if (_deliveredFiles.Contains(path))
+            if (_deliveredFiles.ContainsKey(path))
             {
+                // The lock may have been a transient backup/AV scan: retry the delete and forget the entry once it lands.
+                if (_outbox.Remove(path))
+                {
+                    _deliveredFiles.TryRemove(path, out _);
+                }
+
                 continue;
             }
 
@@ -157,7 +168,7 @@ public sealed class FeedbackService
             {
                 if (!_outbox.Remove(path))
                 {
-                    _deliveredFiles.Add(path);
+                    _deliveredFiles.TryAdd(path, 0);
                 }
 
                 delivered++;

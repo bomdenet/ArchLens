@@ -216,6 +216,28 @@ public sealed class FeedbackTests
         Assert.Equal(0, fixture.Sender.Calls);
         Assert.Empty(fixture.Outbox.ReadAll());
         Assert.Single(Directory.EnumerateFiles(Path.Combine(fixture.Outbox.DirectoryPath, "failed"), "*.json"));
+        Assert.False(File.Exists(Path.Combine(fixture.Outbox.DirectoryPath, "rate-limit.json")));
+    }
+
+    [Fact]
+    public async Task Service_DoesNotResendDeliveredReportWhileItsFileIsLocked()
+    {
+        using var fixture = new FeedbackFixture(maxPerHour: 100);
+        Assert.True(fixture.Outbox.Enqueue(fixture.CreateReport("delivered but locked")));
+        var (path, _) = Assert.Single(fixture.Outbox.ReadAll());
+
+        using (File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            Assert.Equal(1, await fixture.Service.FlushAsync(CancellationToken.None));
+            Assert.Equal(0, await fixture.Service.FlushAsync(CancellationToken.None));
+        }
+
+        Assert.Equal(1, fixture.Sender.Calls);
+
+        // The lock was transient: once it is gone the file is finally deleted, and the entry is forgotten.
+        Assert.Equal(0, await fixture.Service.FlushAsync(CancellationToken.None));
+        Assert.Equal(1, fixture.Sender.Calls);
+        Assert.Empty(fixture.Outbox.ReadAll());
     }
 
     [Fact]
