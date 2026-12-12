@@ -111,9 +111,10 @@ archlens init . --preset library
 archlens init . --template-only --preset library
 archlens init . --root-namespace MyApp --force
 archlens init . --output configs/.archlens.yaml
+archlens init . --agent
 ```
 
-All `init` flags are documented in [cli.md](cli.md#configuration-and-workflow). `init` refuses to overwrite an existing `.archlens.yaml` without `--force` and exits with code `2`.
+All `init` flags are documented in [cli.md](cli.md#configuration-and-workflow). `init` refuses to overwrite an existing `.archlens.yaml` without `--force` and exits with code `2`, except when `--agent` can update only `AGENTS.md` and leave the existing config untouched. See [Agent Bootstrap](cli.md#agent-bootstrap).
 
 ---
 

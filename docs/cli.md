@@ -88,7 +88,7 @@ Use Roslyn (`--backend roslyn`, or a source target with `auto`) for:
 | :--- | :--- | :--- |
 | `presets` | `archlens presets [--json]` | List built-in presets and aliases. |
 | `suggest-config` | `archlens suggest-config <path> [--output <file>] [--json]` | Infer a tailored `.archlens.yaml` from solution topology, namespace DAG, vendored code, and P95 cognitive complexity. |
-| `init` | `archlens init [dir] [--preset <name>] [--root-namespace <ns>] [--template-only] [--stdout\|--dry-run] [--output <file\|dir>] [--force] [--agent] [--json]` | Generate `.archlens.yaml`. Refuses to overwrite without `--force`. `--agent` also adds or refreshes a managed ArchLens section in `AGENTS.md`. |
+| `init` | `archlens init [dir] [--preset <name>] [--root-namespace <ns>] [--template-only] [--stdout\|--dry-run] [--output <file\|dir>] [--force] [--agent] [--json]` | Generate `.archlens.yaml`. Refuses to overwrite without `--force`, except `--agent` on an existing config updates only `AGENTS.md`. `--agent` adds or refreshes a managed ArchLens section in `AGENTS.md`. |
 | `baseline` | `archlens baseline <path> [--rules <yaml>] [--preset <name>] [--root-namespace <ns>] [--output <file\|dir>] [--include-degraded] [--include-tests] [--include-methods]` | Save a workspace baseline as `.archlens-baseline.json` and in the local SQLite cache. |
 | `diff` | `archlens diff <path> [--baseline\|--baseline-file <json>\|--git-ref <ref>] [--rules <yaml>] [--preset <name>] [--root-namespace <ns>] [--fail-on-new-errors] [--fail-on-new-warnings] [--include-degraded] [--include-tests] [--include-methods] [--format text\|json\|sarif] [--output <file>]` | Compare against a file, persisted SQLite baseline, or an ephemeral git worktree. |
 | `batch` | `archlens batch <path> (--commands "overview;hotspots --top 5;check" \| --file <path>) [--rules <yaml>] [--preset <name>] [--root-namespace <ns>] [--fail-on-warning] [--fail-on-captive] [--include-methods] [--include-analyzers] [--categories <list>] [--elevate-warnings] [--include-degraded] [--output <file>]` | Run several read-only commands against one snapshot. Supported subcommands: `overview`, `hotspots`, `check`, `dead-code`, `di`, `graph`. Output is JSON. |
@@ -108,7 +108,7 @@ Use Roslyn (`--backend roslyn`, or a source target with `auto`) for:
 - The markers make the command idempotent: rerunning it replaces only the managed block and preserves hand-written repository instructions.
 - If the repository already has `.archlens.yaml`, `--agent` updates only `AGENTS.md` and leaves the config unchanged. Pass `--force` to rewrite both.
 - `AGENTS.md` is written to the target directory (the directory passed to `init`, or the parent of a solution/project file), even when `--output` points elsewhere.
-- `--stdout`/`--dry-run` preview the YAML and include the agent section in `--json` output without writing either file.
+- `--stdout`/`--dry-run` preview without writing either file. When `--agent` is combined with an existing config, the preview reports `mode: "agent-only"` and shows the `AGENTS.md` section instead of a YAML file that would not be written.
 - A malformed, nested, or duplicate marker block fails with `agent_instructions_failed` before the config is written.
 
 ---

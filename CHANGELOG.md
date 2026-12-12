@@ -26,6 +26,15 @@ Earlier releases are available in the git history.
 - Listed all plugin opt-in paths in `SECURITY.md`.
 - Documented nested `diff` delta fields, `suggest-config --json`, SQL `EXPLAIN`, and feedback rate-limit/duplicate acknowledgement details.
 
+## [0.17.1] - 2026-12-13
+
+### Fixed
+
+- `init --agent` keeps `AGENTS.md` idempotent when hand-written text follows the managed block, preserves UTF-8 BOM and the existing line-ending style, and rejects stray or duplicate end markers.
+- `init --agent` checks that `AGENTS.md` is writable before writing `.archlens.yaml` and rolls the config back if the agent update still fails, avoiding a half-completed run.
+- Plain `init --dry-run`/`--stdout` previews still work when a config already exists; `--agent` previews report the agent-only outcome and validate marker blocks.
+- Clarified that MCP analysis tools are mostly read-only but `diff` can save baseline state, and that the generated repository block describes ArchLens analysis rather than asserting the repository language.
+
 ## [0.17.0] - 2026-12-13
 
 ### Added

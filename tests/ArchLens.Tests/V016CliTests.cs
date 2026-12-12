@@ -103,6 +103,7 @@ public sealed class V016CliTests
         var cliDll = ResolveCliDll();
         var tempDir = CreateTempDir();
         var customDir = CreateTempDir();
+        var afterDir = CreateTempDir();
         try
         {
             // 1. New repository: config + managed AGENTS.md section.
@@ -148,11 +149,23 @@ public sealed class V016CliTests
             Assert.Contains("Keep comments minimal.", customText, StringComparison.Ordinal);
             Assert.Contains("<!-- archlens:begin -->", customText, StringComparison.Ordinal);
             Assert.DoesNotContain("\r\n", customText, StringComparison.Ordinal);
+
+            // 4. A managed block followed by hand-written text stays byte-identical on rerun.
+            var afterPath = Path.Combine(afterDir, "AGENTS.md");
+            File.WriteAllText(afterPath, "<!-- archlens:begin -->\n## Old\n<!-- archlens:end -->\n\nBody text.\n");
+            var (afterFirstCode, _, _) = await RunCliAsync(cliDll, $"init \"{afterDir}\" --template-only --agent --json");
+            Assert.Equal(0, afterFirstCode);
+            var afterFirst = File.ReadAllText(afterPath);
+            var (afterSecondCode, _, _) = await RunCliAsync(cliDll, $"init \"{afterDir}\" --agent --json");
+            Assert.Equal(0, afterSecondCode);
+            Assert.Equal(afterFirst, File.ReadAllText(afterPath));
+            Assert.Contains("Body text.", afterFirst, StringComparison.Ordinal);
         }
         finally
         {
             TryDeleteDir(tempDir);
             TryDeleteDir(customDir);
+            TryDeleteDir(afterDir);
         }
     }
 
@@ -163,6 +176,8 @@ public sealed class V016CliTests
         var previewDir = CreateTempDir();
         var malformedDir = CreateTempDir();
         var duplicateDir = CreateTempDir();
+        var strayEndDir = CreateTempDir();
+        var existingPreviewDir = CreateTempDir();
         try
         {
             var (previewCode, previewOut, _) = await RunCliAsync(cliDll, $"init \"{previewDir}\" --template-only --agent --dry-run --json");
@@ -175,7 +190,32 @@ public sealed class V016CliTests
             Assert.False(File.Exists(Path.Combine(previewDir, "AGENTS.md")));
             Assert.False(File.Exists(Path.Combine(previewDir, ".archlens.yaml")));
 
+            var existingConfigPath = Path.Combine(existingPreviewDir, ".archlens.yaml");
+            File.WriteAllText(existingConfigPath, "version: 1\npreset: minimal\n");
+            var (existingPreviewCode, existingPreviewOut, _) = await RunCliAsync(cliDll, $"init \"{existingPreviewDir}\" --dry-run --agent --json");
+            Assert.Equal(0, existingPreviewCode);
+            using (var doc = JsonDocument.Parse(existingPreviewOut))
+            {
+                Assert.Equal("agent-only", doc.RootElement.GetProperty("mode").GetString());
+                Assert.False(doc.RootElement.GetProperty("configWritten").GetBoolean());
+                Assert.Contains("<!-- archlens:begin -->", doc.RootElement.GetProperty("agentInstructions").GetString(), StringComparison.Ordinal);
+            }
+            Assert.Equal("version: 1\npreset: minimal\n", File.ReadAllText(existingConfigPath));
+            Assert.False(File.Exists(Path.Combine(existingPreviewDir, "AGENTS.md")));
+
+            // A plain preview still works when a config exists; only the write path is gated.
+            var (plainPreviewCode, plainPreviewOut, _) = await RunCliAsync(cliDll, $"init \"{existingPreviewDir}\" --dry-run --json");
+            Assert.Equal(0, plainPreviewCode);
+            using (var doc = JsonDocument.Parse(plainPreviewOut))
+            {
+                Assert.Equal("preview", doc.RootElement.GetProperty("status").GetString());
+            }
+            Assert.Equal("version: 1\npreset: minimal\n", File.ReadAllText(existingConfigPath));
+
             File.WriteAllText(Path.Combine(malformedDir, "AGENTS.md"), "# Rules\n\n<!-- archlens:begin -->\nstale\n");
+            var (previewBadCode, previewBadOut, _) = await RunCliAsync(cliDll, $"init \"{malformedDir}\" --dry-run --agent --json");
+            Assert.Equal(2, previewBadCode);
+            Assert.Contains("agent_instructions_failed", previewBadOut, StringComparison.Ordinal);
             var (badCode, badOut, _) = await RunCliAsync(cliDll, $"init \"{malformedDir}\" --template-only --agent --json");
             Assert.Equal(2, badCode);
             Assert.Contains("agent_instructions_failed", badOut, StringComparison.Ordinal);
@@ -187,12 +227,20 @@ public sealed class V016CliTests
             Assert.Equal(2, dupCode);
             Assert.Contains("multiple ArchLens marker blocks", dupOut, StringComparison.Ordinal);
             Assert.False(File.Exists(Path.Combine(duplicateDir, ".archlens.yaml")));
+
+            File.WriteAllText(Path.Combine(strayEndDir, "AGENTS.md"), block + "Body text.\n<!-- archlens:end -->\n");
+            var (strayCode, strayOut, _) = await RunCliAsync(cliDll, $"init \"{strayEndDir}\" --template-only --agent --json");
+            Assert.Equal(2, strayCode);
+            Assert.Contains("multiple ArchLens end markers", strayOut, StringComparison.Ordinal);
+            Assert.False(File.Exists(Path.Combine(strayEndDir, ".archlens.yaml")));
         }
         finally
         {
             TryDeleteDir(previewDir);
             TryDeleteDir(malformedDir);
             TryDeleteDir(duplicateDir);
+            TryDeleteDir(strayEndDir);
+            TryDeleteDir(existingPreviewDir);
         }
     }
 
