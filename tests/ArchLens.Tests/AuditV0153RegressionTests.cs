@@ -662,7 +662,10 @@ public sealed class AuditV0153RegressionTests
                      e.Kind == DependencyKind.GenericArgument);
 
             // 3. CLI: --format=json syntax, empty --plugins "", and nested-solution .archlens.yaml discovery
-            var cliDll = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "src", "ArchLens.Cli", "bin", "Debug", "net10.0", "ArchLens.Cli.dll"));
+            var binDir = new DirectoryInfo(AppContext.BaseDirectory);
+            var cliDll = Path.GetFullPath(Path.Combine(
+                AppContext.BaseDirectory, "..", "..", "..", "..", "..",
+                "src", "ArchLens.Cli", "bin", binDir.Parent!.Name, binDir.Name, "ArchLens.Cli.dll"));
             if (File.Exists(cliDll))
             {
                 var (code1, stdout1, _) = await RunCliAsync(cliDll, $"check \"{tempDir}\" --format=json");

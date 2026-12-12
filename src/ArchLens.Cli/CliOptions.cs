@@ -52,7 +52,7 @@ internal static class CliOptionsParser
         "no-public-api-entry-points", "force", "help", "allow-plugins", "summary-only",
         "schema", "no-cache", "refresh", "elevate-warnings", "include-registrations",
         "only-captive", "only-unregistered", "strict", "include-degraded", "include-generated",
-        "template-only", "stdout", "dry-run", "include-test-only", "same-project-only"
+        "template-only", "stdout", "dry-run", "agent", "include-test-only", "same-project-only"
     };
 
     private static readonly HashSet<string> ValueFlags = new(StringComparer.OrdinalIgnoreCase)
@@ -663,7 +663,7 @@ internal static class CliOptionsValidator
         string[] specific = command switch
         {
             "presets" => [],
-            "init" => ["preset", "root-namespace", "force", "template-only", "stdout", "dry-run"],
+            "init" => ["preset", "root-namespace", "force", "template-only", "stdout", "dry-run", "agent"],
             "suggest-config" => [],
             "overview" => ["summary-only", "include-methods"],
             "graph" => ["scope", "filter", "max-nodes", "include-methods"],
@@ -731,7 +731,7 @@ internal static class CliHelp
           archlens report         <path> [--output <file|dir>] [--rules <yaml>] [--preset <name>] [--root-namespace <ns>] [--baseline|--baseline-file .archlens-baseline.json] [--scope project|namespace|type] [--include-analyzers] [--profile architectural|project|all] [--analyzer-categories <list>] [--elevate-warnings] [--include-degraded] [--include-methods]  (Roslyn only)
           archlens batch          <path> (--commands "overview;hotspots --top 5;check" | --file <path>) [--rules <yaml>] [--preset <name>] [--root-namespace <ns>] [--fail-on-warning] [--fail-on-captive] [--include-methods] [--include-analyzers] [--categories <list>] [--elevate-warnings] [--include-degraded] [--output <file>]
           archlens presets        [--json]
-          archlens init           [dir] [--preset clean-architecture|vertical-slice|modular-monolith|ddd|library|minimal] [--root-namespace <ns>] [--template-only] [--stdout|--dry-run] [--output <file|dir>] [--force] [--json]
+          archlens init           [dir] [--preset clean-architecture|vertical-slice|modular-monolith|ddd|library|minimal] [--root-namespace <ns>] [--template-only] [--stdout|--dry-run] [--output <file|dir>] [--force] [--agent] [--json]
           archlens suggest-config <path> [--output <file>] [--json]
           archlens dead-code      <path> [--scope type|method] [--profile auto|app|lib|strict] [--rules <yaml>] [--filter <glob>] [--public-api-entry-points true|false | --no-public-api-entry-points] [--include-test-only] [--top 100] [--include-tests] [--tfm <tfm>] [--json]
           archlens di             <path> [--lifetime singleton|scoped|transient] [--project <glob>] [--service-type <substr|glob>] [--only-captive] [--only-unregistered] [--same-project-only] [--include-registrations] [--fail-on-captive] [--include-degraded] [--include-tests] [--tfm <tfm>] [--json]  (Roslyn only)

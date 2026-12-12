@@ -2,11 +2,13 @@
 
 This is the lightweight workflow for coding agents using the ArchLens MCP server. The tool parameter reference is in [docs/mcp-tools.md](mcp-tools.md); the built-in prompts encode the same sequence with more detailed instructions.
 
+The server also sends these triggers in the MCP `initialize` instructions. Run `archlens init . --agent` to put the same workflow into the repository's `AGENTS.md`, which is the instruction channel agents read before they start work. See [the CLI reference](cli.md#agent-bootstrap).
+
 ## 1. Orient
 
 - Call `overview` for projects, references, namespace/cycle counts, and `loadStatus`.
 - If the repository has no `.archlens.yaml`, call `suggest_config` and review the inferred preset, layers, and thresholds.
-- If `loadStatus` is degraded, fix restore/build errors before trusting rule or metric results.
+- If `loadStatus` is degraded, fix restore/build errors before trusting rule or metric results. A `check_rules` response with `partial: true` is not a clean pass; `skippedDegradedProjects` lists the excluded projects.
 
 ## 2. Diagnose
 
@@ -31,6 +33,7 @@ After edits, call `diff` (optionally with `gitRef: "HEAD"` or `"main"`) and chec
 - `diff.cycleCountDelta <= 0`
 - `diff.violationCountDelta <= 0`
 - `diff.newViolations` is empty
+- `diff.loadStatus.degraded` is absent or false; a partial comparison is not a clean result
 
 If the change is a refactoring with an expected cycle reduction, `cycleCountDelta < 0` is the success criterion for that cycle.
 

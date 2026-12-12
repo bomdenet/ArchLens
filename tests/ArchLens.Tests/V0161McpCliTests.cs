@@ -502,10 +502,12 @@ public sealed class V0161McpCliTests
 
     private static string ResolveCliDll()
     {
-        var configDir = new DirectoryInfo(AppContext.BaseDirectory).Parent!.Name;
+        var binDir = new DirectoryInfo(AppContext.BaseDirectory);
+        var configDir = binDir.Parent!.Name;
+        var tfmDir = binDir.Name;
         var cliDll = Path.GetFullPath(Path.Combine(
             AppContext.BaseDirectory, "..", "..", "..", "..", "..",
-            "src", "ArchLens.Cli", "bin", configDir, "net10.0", "ArchLens.Cli.dll"));
+            "src", "ArchLens.Cli", "bin", configDir, tfmDir, "ArchLens.Cli.dll"));
         Assert.True(File.Exists(cliDll), $"Expected built CLI binary at '{cliDll}'.");
         return cliDll;
     }

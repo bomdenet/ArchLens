@@ -2,6 +2,8 @@
 
 ArchLens exposes **14 coarse-grained MCP tools**. Tool names omit the redundant `archlens_` prefix because MCP clients namespace tools by server name. Responses are compact JSON with `null` fields omitted, relative `file:line` locations, pagination, and size caps.
 
+During the MCP `initialize` handshake the server sends short `instructions` that position ArchLens for C#/.NET work: start with `overview`, use `impact`/`inspect_symbol` before refactors, verify with `check_rules`/`diff`, and treat `degraded`/`partial` results as incomplete. Tool descriptions are trigger-oriented for the same reason. For repositories without an agent instruction file, `archlens init . --agent` writes the matching workflow into `AGENTS.md`; see [docs/cli.md](cli.md#agent-bootstrap).
+
 > When `ARCHLENS_FEEDBACK_MODE=off`, the `give_feedback` tool is hidden from `tools/list` and calls to it are rejected as an unknown tool, leaving 13 visible tools. See [docs/feedback.md](feedback.md).
 
 > Repository plugins are disabled by default and loaded only when explicitly opted in at host startup (`archlens-mcp --allow-plugins`, `--plugins <dir>`, `ARCHLENS_PLUGINS_DIR`, or `ARCHLENS_ALLOW_PLUGINS=1`). The collectible `AssemblyLoadContext` is not a sandbox. See [docs/plugins.md](plugins.md#security-and-trust-model).
@@ -46,7 +48,7 @@ ArchLens exposes **14 coarse-grained MCP tools**. Tool names omit the redundant 
 
 | Tool | Purpose |
 | :--- | :--- |
-| [`overview`](#overview) | Single-call solution map and workspace health. |
+| [`overview`](#overview) | Start here: single-call solution map and workspace health. |
 | [`suggest_config`](#suggest_config) | Infer a tailored `.archlens.yaml`. |
 | [`dependency_graph`](#dependency_graph) | Dependency graph and cycles. |
 | [`hotspots`](#hotspots) | Rank complexity, cohesion, coupling, and custom metrics. |
@@ -117,6 +119,7 @@ Evaluates `.archlens.yaml`, built-in presets, and enabled plugins. Optionally me
 
 - `includeAnalyzers: true` requires a Roslyn source target.
 - Degraded projects are skipped by default; pass `includeDegraded: true` to evaluate them.
+- When any project is skipped, the response sets `partial: true` and lists **every** excluded project in `skippedDegradedProjects`, even a project that produced no violations. An empty violation list is not a clean pass when `partial` is set.
 - A `rootNamespace` that matches zero types is reported as `ARCHLENS-CONFIG-001`.
 - When boundary rules match zero symbols, the response suggests a preset/layers configuration.
 
@@ -210,7 +213,7 @@ Compares the current workspace with a git ref, an explicit baseline file, the se
 - `gitRef` cannot be combined with `saveBaseline`, `resetBaseline`, or `baselineFile`.
 - `saveBaseline` and `resetBaseline` are mutually exclusive.
 - Degraded workspaces or baselines are refused unless `includeDegraded: true`.
-- `diff` is the only tool that can write baseline state.
+- `diff` is the only tool that can write baseline state; pass `saveBaseline` or `resetBaseline` to persist or clear it.
 
 ### give_feedback
 

@@ -451,15 +451,21 @@ public sealed class ArchitectureAnalyzerService
             graph.LoadStatus is { Degraded: true, DegradedProjects: { Count: > 0 } degradedList })
         {
             var degradedSet = degradedList.ToHashSet(StringComparer.OrdinalIgnoreCase);
-            var filteredViolations = new List<RuleViolation>(allViolations.Count);
-            var skippedSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            // Every degraded project is excluded from evaluation, even when it produced no
+            // violations. Reporting only projects that happened to have violations made an
+            // empty result look like a clean pass.
+            skippedDegradedProjects = degradedList
+                .Where(p => !string.IsNullOrWhiteSpace(p))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .OrderBy(p => p, StringComparer.OrdinalIgnoreCase)
+                .ToList();
 
+            var filteredViolations = new List<RuleViolation>(allViolations.Count);
             foreach (var v in allViolations)
             {
                 var projNames = ResolveViolationProjects(graph, v);
                 if (projNames.Count > 0 && projNames.All(degradedSet.Contains))
                 {
-                    foreach (var p in projNames) skippedSet.Add(p);
                     continue;
                 }
                 filteredViolations.Add(v);
@@ -471,10 +477,6 @@ public sealed class ArchitectureAnalyzerService
                 var projects = ResolveViolationProjects(graph, a.Violation);
                 return projects.Count > 0 && projects.All(degradedSet.Contains);
             });
-            if (skippedSet.Count > 0)
-            {
-                skippedDegradedProjects = skippedSet.OrderBy(p => p, StringComparer.OrdinalIgnoreCase).ToList();
-            }
         }
 
         // Advisory when configured selector rules matched 0 symbols in a non-empty graph
@@ -558,7 +560,10 @@ public sealed class ArchitectureAnalyzerService
 
         if (skippedDegradedProjects is { Count: > 0 })
         {
-            var skipNotice = $"Partial evaluation: skipped violations from {skippedDegradedProjects.Count} degraded project(s) ({string.Join(", ", skippedDegradedProjects)}). Fix compile/restore errors or pass --include-degraded (MCP: includeDegraded: true).";
+            var loadedPart = graph.LoadStatus is { } ls
+                ? $" ({ls.ProjectsLoaded}/{ls.ProjectsExpected} projects loaded cleanly)"
+                : string.Empty;
+            var skipNotice = $"Partial evaluation: excluded {skippedDegradedProjects.Count} degraded project(s){loadedPart} ({string.Join(", ", skippedDegradedProjects)}). Fix compile/restore errors or pass --include-degraded (MCP: includeDegraded: true).";
             configNote = string.IsNullOrWhiteSpace(configNote) ? skipNotice : $"{configNote} {skipNotice}";
         }
 

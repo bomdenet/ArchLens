@@ -98,6 +98,105 @@ public sealed class V016CliTests
     }
 
     [Fact]
+    public async Task InitAgent_WritesManagedAgentsSection_IsIdempotent_AndPreservesExistingContent()
+    {
+        var cliDll = ResolveCliDll();
+        var tempDir = CreateTempDir();
+        var customDir = CreateTempDir();
+        try
+        {
+            // 1. New repository: config + managed AGENTS.md section.
+            var (code, stdout, stderr) = await RunCliAsync(cliDll, $"init \"{tempDir}\" --template-only --agent --json");
+            Assert.Equal(0, code);
+            Assert.True(string.IsNullOrWhiteSpace(stderr), stderr);
+            using (var doc = JsonDocument.Parse(stdout))
+            {
+                Assert.Equal("generated", doc.RootElement.GetProperty("status").GetString());
+                Assert.True(doc.RootElement.GetProperty("configWritten").GetBoolean());
+                var reportedAgentsPath = doc.RootElement.GetProperty("agentInstructionsPath").GetString();
+                Assert.True(File.Exists(reportedAgentsPath));
+            }
+
+            var agentsPath = Path.Combine(tempDir, "AGENTS.md");
+            var agentsText = File.ReadAllText(agentsPath);
+            Assert.Contains("<!-- archlens:begin -->", agentsText, StringComparison.Ordinal);
+            Assert.Contains("<!-- archlens:end -->", agentsText, StringComparison.Ordinal);
+            Assert.Contains("Start with `overview`", agentsText, StringComparison.Ordinal);
+            Assert.Contains("C#/.NET", agentsText, StringComparison.Ordinal);
+
+            // 2. Existing config: --agent is an agent-only update and stays idempotent.
+            var configPath = Path.Combine(tempDir, ".archlens.yaml");
+            var configBefore = File.ReadAllText(configPath);
+            var (againCode, againOut, _) = await RunCliAsync(cliDll, $"init \"{tempDir}\" --agent --json");
+            Assert.Equal(0, againCode);
+            using (var doc = JsonDocument.Parse(againOut))
+            {
+                Assert.Equal("agent-only", doc.RootElement.GetProperty("mode").GetString());
+                Assert.False(doc.RootElement.GetProperty("configWritten").GetBoolean());
+            }
+            Assert.Equal(configBefore, File.ReadAllText(configPath));
+            var rewritten = File.ReadAllText(agentsPath);
+            Assert.Equal(1, CountOccurrences(rewritten, "<!-- archlens:begin -->"));
+            Assert.Equal(1, CountOccurrences(rewritten, "<!-- archlens:end -->"));
+
+            // 3. Existing hand-written AGENTS.md content is preserved; the managed block is appended.
+            File.WriteAllText(Path.Combine(customDir, "AGENTS.md"), "# Repo rules\n\nKeep comments minimal.\n");
+            var (customCode, _, _) = await RunCliAsync(cliDll, $"init \"{customDir}\" --template-only --agent --json");
+            Assert.Equal(0, customCode);
+            var customText = File.ReadAllText(Path.Combine(customDir, "AGENTS.md"));
+            Assert.Contains("# Repo rules", customText, StringComparison.Ordinal);
+            Assert.Contains("Keep comments minimal.", customText, StringComparison.Ordinal);
+            Assert.Contains("<!-- archlens:begin -->", customText, StringComparison.Ordinal);
+            Assert.DoesNotContain("\r\n", customText, StringComparison.Ordinal);
+        }
+        finally
+        {
+            TryDeleteDir(tempDir);
+            TryDeleteDir(customDir);
+        }
+    }
+
+    [Fact]
+    public async Task InitAgent_PreviewDoesNotWrite_AndMalformedMarkersFailBeforeConfigWrite()
+    {
+        var cliDll = ResolveCliDll();
+        var previewDir = CreateTempDir();
+        var malformedDir = CreateTempDir();
+        var duplicateDir = CreateTempDir();
+        try
+        {
+            var (previewCode, previewOut, _) = await RunCliAsync(cliDll, $"init \"{previewDir}\" --template-only --agent --dry-run --json");
+            Assert.Equal(0, previewCode);
+            using (var doc = JsonDocument.Parse(previewOut))
+            {
+                Assert.Equal("preview", doc.RootElement.GetProperty("status").GetString());
+                Assert.Contains("<!-- archlens:begin -->", doc.RootElement.GetProperty("agentInstructions").GetString(), StringComparison.Ordinal);
+            }
+            Assert.False(File.Exists(Path.Combine(previewDir, "AGENTS.md")));
+            Assert.False(File.Exists(Path.Combine(previewDir, ".archlens.yaml")));
+
+            File.WriteAllText(Path.Combine(malformedDir, "AGENTS.md"), "# Rules\n\n<!-- archlens:begin -->\nstale\n");
+            var (badCode, badOut, _) = await RunCliAsync(cliDll, $"init \"{malformedDir}\" --template-only --agent --json");
+            Assert.Equal(2, badCode);
+            Assert.Contains("agent_instructions_failed", badOut, StringComparison.Ordinal);
+            Assert.False(File.Exists(Path.Combine(malformedDir, ".archlens.yaml")));
+
+            var block = "<!-- archlens:begin -->\n## Old\n<!-- archlens:end -->\n";
+            File.WriteAllText(Path.Combine(duplicateDir, "AGENTS.md"), block + "\n" + block);
+            var (dupCode, dupOut, _) = await RunCliAsync(cliDll, $"init \"{duplicateDir}\" --template-only --agent --json");
+            Assert.Equal(2, dupCode);
+            Assert.Contains("multiple ArchLens marker blocks", dupOut, StringComparison.Ordinal);
+            Assert.False(File.Exists(Path.Combine(duplicateDir, ".archlens.yaml")));
+        }
+        finally
+        {
+            TryDeleteDir(previewDir);
+            TryDeleteDir(malformedDir);
+            TryDeleteDir(duplicateDir);
+        }
+    }
+
+    [Fact]
     public async Task DegradedWorkspaceGate_AbortsBeforeMisleadingHeadline_AndConsistentOutputOnError()
     {
         var cliDll = ResolveCliDll();
@@ -609,12 +708,26 @@ public sealed class V016CliTests
 
     private static string ResolveCliDll()
     {
-        var configDir = new DirectoryInfo(AppContext.BaseDirectory).Parent!.Name;
+        var binDir = new DirectoryInfo(AppContext.BaseDirectory);
+        var configDir = binDir.Parent!.Name;
+        var tfmDir = binDir.Name;
         var cliDll = Path.GetFullPath(Path.Combine(
             AppContext.BaseDirectory, "..", "..", "..", "..", "..",
-            "src", "ArchLens.Cli", "bin", configDir, "net10.0", "ArchLens.Cli.dll"));
+            "src", "ArchLens.Cli", "bin", configDir, tfmDir, "ArchLens.Cli.dll"));
         Assert.True(File.Exists(cliDll), $"Expected built CLI binary at '{cliDll}'.");
         return cliDll;
+    }
+
+    private static int CountOccurrences(string text, string value)
+    {
+        var count = 0;
+        var index = 0;
+        while ((index = text.IndexOf(value, index, StringComparison.Ordinal)) >= 0)
+        {
+            count++;
+            index += value.Length;
+        }
+        return count;
     }
 
     private static async Task<(int ExitCode, string Stdout, string Stderr)> RunCliAsync(string cliDll, string args)

@@ -32,7 +32,7 @@ public sealed class ArchLensTools(
     private readonly PluginHostOptions _pluginOptions = pluginHostOptions ?? new PluginHostOptions();
 
     [McpServerTool(Name = "overview", Title = "Solution Overview", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
-    [Description("Return project, namespace, type, cycle counts, and workspace health. Use backend=il for fast approximate assembly overview.")]
+    [Description("Start here for a C#/.NET repository: map projects, references, namespaces, types, cycles, and workspace health. Use backend=il for a fast approximate assembly overview.")]
     public Task<CallToolResult> GetOverviewAsync(
         [Description("Target .slnx/.sln/.csproj/.dll/.exe or dir.")] string path,
         bool refresh = false,
@@ -55,7 +55,7 @@ public sealed class ArchLensTools(
         }, cancellationToken);
 
     [McpServerTool(Name = "suggest_config", Title = "Suggest Config", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
-    [Description("Infer a tailored .archlens.yaml config (rootNamespace, preset, layers, excludePatterns, calibrated thresholds) from repo topology.")]
+    [Description("Use when a C#/.NET repository has no .archlens.yaml: infer root namespace, preset, layers, exclude patterns, and calibrated thresholds as ready-to-save YAML.")]
     public Task<CallToolResult> SuggestConfigAsync(
         [Description("Target .slnx/.sln/.csproj/.dll/.exe or dir.")] string path,
         bool refresh = false,
@@ -72,7 +72,7 @@ public sealed class ArchLensTools(
         }, cancellationToken);
 
     [McpServerTool(Name = "dependency_graph", Title = "Dependency Graph", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
-    [Description("Return dependency graph and cycles at project/namespace/type/method scope. Defaults to compact index edges [[from,to]].")]
+    [Description("Use to inspect C#/.NET project, namespace, type, or method dependencies and cycles, for example before breaking a cycle or validating a layer boundary. Defaults to compact index edges [[from,to]].")]
     public Task<CallToolResult> GetDependencyGraphAsync(
         [Description("Target .slnx/.sln/.csproj/.dll/.exe or dir.")] string path,
         string scope = "namespace",
@@ -111,7 +111,7 @@ public sealed class ArchLensTools(
         }, cancellationToken);
 
     [McpServerTool(Name = "hotspots", Title = "Hotspots", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
-    [Description("Rank top complexity, cognitive, LCOM4, coupling, god_class, instability, distance, lines, ctor, or custom metric hotspots.")]
+    [Description("Use to find high-risk C#/.NET types or methods by complexity, cognitive load, LCOM4, coupling, god-class score, instability, distance, lines, constructor size, or a custom metric.")]
     public Task<CallToolResult> GetHotspotsAsync(
         [Description("Target .slnx/.sln/.csproj/.dll/.exe or dir.")] string path,
         [Description("Metric: complexity, total_complexity, god_class, cognitive, total_cognitive, lcom4, coupling, afferent, instability, distance, lines, ctor, or custom.")] string sortBy = "complexity",
@@ -142,7 +142,7 @@ public sealed class ArchLensTools(
         }, cancellationToken);
 
     [McpServerTool(Name = "check_rules", Title = "Check Rules", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
-    [Description("Evaluate architecture rules from .archlens.yaml, built-in presets, and enabled plugins.")]
+    [Description("Use after code changes to verify C#/.NET architecture rules from .archlens.yaml, a preset, or built-in defaults. Returns violations plus partial/degraded workspace status.")]
     public Task<CallToolResult> CheckRulesAsync(
         [Description("Target .slnx/.sln/.csproj/.dll/.exe or dir.")] string path,
         [Description("Path to .archlens.yaml.")] string? rulesPath = null,
@@ -209,7 +209,7 @@ public sealed class ArchLensTools(
         }, cancellationToken);
 
     [McpServerTool(Name = "dead_code", Title = "Dead Code", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
-    [Description("Find unreferenced types or methods via reachability. Scans test references automatically and splits test-only symbols out of candidates.")]
+    [Description("Use before deleting C#/.NET code: find unreferenced types or methods via reachability, with test-only symbols separated from genuinely dead candidates.")]
     public Task<CallToolResult> AnalyzeDeadCodeAsync(
         [Description("Target .slnx/.sln/.csproj/.dll/.exe or dir.")] string path,
         string scope = "type",
@@ -293,7 +293,7 @@ public sealed class ArchLensTools(
         }, cancellationToken);
 
     [McpServerTool(Name = "query", Title = "SQL Query", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
-    [Description("Run read-only SQL (SELECT/WITH) on graph SQLite tables: nodes, edges, metrics, projects, di_registrations, analyzer_diagnostics, custom_metrics, schema_info.")]
+    [Description("Use for custom read-only SQL questions over the C#/.NET graph: nodes, edges, metrics, projects, DI registrations, analyzer diagnostics, custom metrics, and schema_info.")]
     public Task<CallToolResult> QueryGraphSqlAsync(
         [Description("Target path (optional for schema_info).")] string? path = null,
         [Description("Read-only SQL SELECT/WITH.")] string? sql = null,
@@ -400,7 +400,7 @@ public sealed class ArchLensTools(
         }, cancellationToken);
 
     [McpServerTool(Name = "export_diagram", Title = "Export Diagram", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
-    [Description("Export dependency graph as raw Mermaid, DOT, or Structurizr DSL text, highlighting cycles.")]
+    [Description("Use when the user asks for an architecture diagram: export C#/.NET dependencies as raw Mermaid, DOT, or Structurizr DSL, with cycles highlighted.")]
     public Task<CallToolResult> ExportDiagramAsync(
         [Description("Target .slnx/.sln/.csproj/.dll/.exe or dir.")] string path,
         string format = "mermaid",
@@ -423,7 +423,7 @@ public sealed class ArchLensTools(
         }, cancellationToken);
 
     [McpServerTool(Name = "di_analysis", Title = "DI Analysis", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
-    [Description("Analyze DI registrations, captive dependencies (Singleton -> Scoped), and single-implementation interfaces.")]
+    [Description("Use to audit C#/.NET dependency injection: registrations, lifetimes, captive dependencies (Singleton -> Scoped), and single-implementation interfaces.")]
     public Task<CallToolResult> AnalyzeDiAsync(
         [Description("Target .slnx/.sln/.csproj or source dir.")] string path,
         bool includeRegistrations = false,
@@ -465,7 +465,7 @@ public sealed class ArchLensTools(
         }, cancellationToken);
 
     [McpServerTool(Name = "analyzers", Title = "Roslyn Analyzers", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
-    [Description("Run Roslyn analyzers and return ruleSummary, byCategory, byProject, and diagnostics. Defaults to profile=architectural and maxPerRule=5.")]
+    [Description("Use to run curated Roslyn analyzer diagnostics on C# source and return ruleSummary, byCategory, byProject, and diagnostics. Defaults to profile=architectural and maxPerRule=5.")]
     public Task<CallToolResult> GetAnalyzerDiagnosticsAsync(
         [Description("Target .slnx/.sln/.csproj or source dir.")] string path,
         [Description("Category CSV or all.")] string? categories = null,
@@ -537,7 +537,7 @@ public sealed class ArchLensTools(
         }, cancellationToken);
 
     [McpServerTool(Name = "inspect_symbol", Title = "Inspect Symbol", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
-    [Description("Inspect a type or method: metrics, top methods & LCOM4 clusters (for types), outgoing dependencies, and incoming dependents.")]
+    [Description("Use to inspect one C# type or method: metrics, top methods and LCOM4 clusters for types, outgoing dependencies, and incoming dependents.")]
     public Task<CallToolResult> InspectSymbolAsync(
         [Description("Target .slnx/.sln/.csproj/.dll/.exe or dir.")] string path,
         [Description("Type/method full or short name.")] string symbol,
@@ -595,7 +595,7 @@ public sealed class ArchLensTools(
         }, cancellationToken);
 
     [McpServerTool(Name = "impact", Title = "Impact Analysis", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
-    [Description("Compute transitive blast radius of a type or method. Auto-summarizes with topDirectDependents when total transitive dependents exceed 20.")]
+    [Description("Use before changing a widely used C# type or method: compute the transitive blast radius and affected projects. Auto-summarizes when total transitive dependents exceed 20.")]
     public Task<CallToolResult> AnalyzeImpactAsync(
         [Description("Target .slnx/.sln/.csproj/.dll/.exe or dir.")] string path,
         [Description("Type/method full or short name.")] string symbol,
@@ -662,7 +662,7 @@ public sealed class ArchLensTools(
         }, cancellationToken);
 
     [McpServerTool(Name = "diff", Title = "Diff Baseline", ReadOnly = false, Destructive = true, Idempotent = false, OpenWorld = false)]
-    [Description("Compare cycles, violations, complexity, and dead-code deltas against a git ref, baseline file, session, or local SQLite baseline. Can save or reset baselines.")]
+    [Description("Use before committing or opening a PR: compare C#/.NET cycles, violations, complexity, and dead-code deltas against a git ref, baseline file, session, or local SQLite baseline. Pass saveBaseline or resetBaseline to persist or clear baseline state.")]
     public Task<CallToolResult> DiffAgainstBaselineAsync(
         [Description("Target .slnx/.sln/.csproj/.dll/.exe or dir.")] string path,
         [Description("Path to .archlens.yaml.")] string? rulesPath = null,

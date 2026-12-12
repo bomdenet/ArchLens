@@ -56,8 +56,29 @@ internal static class InitPresetsCommand
         var templateOnly = opts.ContainsKey("template-only");
         var explicitPreset = opts.ContainsKey("preset");
         var previewOnly = opts.ContainsKey("stdout") || opts.ContainsKey("dry-run");
+        var agent = opts.ContainsKey("agent");
+        var force = opts.ContainsKey("force");
         var presetName = opts.GetValueOrDefault("preset", "clean-architecture");
         var rootNs = opts.GetValueOrDefault("root-namespace");
+        var targetDir = ResolveInitTargetDirectory(req.TargetPath);
+        var agentsPath = agent ? AgentInstructionsFile.ResolvePath(targetDir) : null;
+        var outPath = ResolveInitOutputPath(req.TargetPath, req.OutputFile);
+        var existingConfig = previewOnly ? null : FindExistingConfigPath(outPath, req.OutputFile);
+
+        if (existingConfig is not null && !force && !agent)
+        {
+            return ctx.EmitError(
+                "file_exists",
+                $"Config file already exists: '{existingConfig}'. Pass --force to overwrite, or pass --agent to update AGENTS.md without rewriting the config.",
+                writeSarif: false);
+        }
+
+        // --agent alone is a safe bootstrap for an existing repository: keep the existing
+        // config untouched and only add or refresh the managed AGENTS.md section.
+        if (existingConfig is not null && !force && agent)
+        {
+            return WriteInitAgentOnly(ctx, existingConfig, targetDir);
+        }
 
         SuggestedConfigResult? suggested = null;
         if (!templateOnly && !explicitPreset && CanInspectTargetForInit(ctx, req.TargetPath))
@@ -79,15 +100,20 @@ internal static class InitPresetsCommand
 
         if (previewOnly)
         {
-            WriteInitPreview(ctx, yamlText, mode, effectivePreset, effectiveRootNs, suggested);
+            WriteInitPreview(ctx, yamlText, mode, effectivePreset, effectiveRootNs, suggested, agent, agentsPath);
             return 0;
         }
 
-        var outPath = ResolveInitOutputPath(req.TargetPath, req.OutputFile);
-        var existingErr = CheckExistingConfigFiles(outPath, req.OutputFile, opts.ContainsKey("force"));
-        if (existingErr is not null)
+        if (agent)
         {
-            return ctx.EmitError("file_exists", existingErr, writeSarif: false);
+            try
+            {
+                AgentInstructionsFile.Validate(targetDir);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
+            {
+                return ctx.EmitError("agent_instructions_failed", ex.Message, writeSarif: false);
+            }
         }
 
         var parentDir = Path.GetDirectoryName(outPath);
@@ -97,7 +123,49 @@ internal static class InitPresetsCommand
         }
 
         File.WriteAllText(outPath, yamlText);
-        WriteInitGenerated(ctx, outPath, mode, effectivePreset, effectiveRootNs, suggested);
+
+        if (agent)
+        {
+            try
+            {
+                agentsPath = AgentInstructionsFile.WriteToDirectory(targetDir);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
+            {
+                return ctx.EmitError("agent_instructions_failed", ex.Message, writeSarif: false);
+            }
+        }
+
+        WriteInitGenerated(ctx, outPath, mode, effectivePreset, effectiveRootNs, suggested, agentsPath);
+        return 0;
+    }
+
+    private static int WriteInitAgentOnly(CliContext ctx, string existingConfigPath, string targetDir)
+    {
+        string agentsPath;
+        try
+        {
+            agentsPath = AgentInstructionsFile.WriteToDirectory(targetDir);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
+        {
+            return ctx.EmitError("agent_instructions_failed", ex.Message, writeSarif: false);
+        }
+
+        if (ctx.Request.JsonOutput)
+        {
+            Console.WriteLine(JsonSerializer.Serialize(new
+            {
+                status = "generated",
+                mode = "agent-only",
+                path = existingConfigPath,
+                configWritten = false,
+                agentInstructionsPath = agentsPath
+            }, ctx.JsonOpts));
+            return 0;
+        }
+
+        Console.WriteLine($"Updated '{agentsPath}' with ArchLens agent instructions. Existing config '{existingConfigPath}' was left unchanged.");
         return 0;
     }
 
@@ -136,6 +204,14 @@ internal static class InitPresetsCommand
         }
     }
 
+    private static string ResolveInitTargetDirectory(string targetPath)
+    {
+        var fullTarget = Path.GetFullPath(targetPath);
+        return File.Exists(fullTarget)
+            ? Path.GetDirectoryName(fullTarget)!
+            : fullTarget;
+    }
+
     private static string ResolveInitOutputPath(string targetPath, string? outputFile)
     {
         if (!string.IsNullOrWhiteSpace(outputFile))
@@ -143,20 +219,14 @@ internal static class InitPresetsCommand
             return CliContext.ResolveOutputFilePath(outputFile, ".archlens.yaml", treatExtensionlessAsDirectory: true);
         }
 
-        var fullTarget = Path.GetFullPath(targetPath);
-        var targetDir = File.Exists(fullTarget)
-            ? Path.GetDirectoryName(fullTarget)!
-            : fullTarget;
-        return Path.Combine(targetDir, ".archlens.yaml");
+        return Path.Combine(ResolveInitTargetDirectory(targetPath), ".archlens.yaml");
     }
 
-    private static string? CheckExistingConfigFiles(string outPath, string? outputFile, bool force)
+    private static string? FindExistingConfigPath(string outPath, string? outputFile)
     {
-        if (force) return null;
-
         if (File.Exists(outPath))
         {
-            return $"File already exists: '{outPath}'. Pass --force to overwrite.";
+            return outPath;
         }
 
         if (!string.IsNullOrWhiteSpace(outputFile))
@@ -170,7 +240,7 @@ internal static class InitPresetsCommand
             var altPath = Path.Combine(outDir, altName);
             if (File.Exists(altPath))
             {
-                return $"Config file already exists: '{altPath}'. Pass --force to create '{outPath}' anyway or --output to choose a different path.";
+                return altPath;
             }
         }
 
@@ -183,7 +253,9 @@ internal static class InitPresetsCommand
         string mode,
         string preset,
         string? rootNs,
-        SuggestedConfigResult? suggested)
+        SuggestedConfigResult? suggested,
+        bool agent,
+        string? agentsPath)
     {
         if (ctx.Request.JsonOutput)
         {
@@ -200,12 +272,18 @@ internal static class InitPresetsCommand
                 suggestedConstructorParamsThreshold = suggested?.SuggestedConstructorParamsThreshold,
                 rationale = suggested?.Rationale,
                 notes = suggested?.Notes,
-                yaml = yamlText
+                yaml = yamlText,
+                agentInstructionsPath = agent ? agentsPath : null,
+                agentInstructions = agent ? AgentInstructionsFile.RenderSection() : null
             }, ctx.JsonOpts));
             return;
         }
 
         Console.WriteLine(yamlText.TrimEnd());
+        if (agent)
+        {
+            Console.Error.WriteLine("Preview only: AGENTS.md was not updated. Run the same command without --stdout/--dry-run to write the agent instructions.");
+        }
     }
 
     private static void WriteInitGenerated(
@@ -214,7 +292,8 @@ internal static class InitPresetsCommand
         string mode,
         string preset,
         string? rootNs,
-        SuggestedConfigResult? suggested)
+        SuggestedConfigResult? suggested,
+        string? agentsPath)
     {
         if (ctx.Request.JsonOutput)
         {
@@ -223,12 +302,14 @@ internal static class InitPresetsCommand
                 status = "generated",
                 mode,
                 path = outPath,
+                configWritten = true,
                 preset,
                 rootNamespace = rootNs,
                 layers = suggested?.Layers,
                 excludePatterns = suggested?.ExcludePatterns,
                 rationale = suggested?.Rationale,
-                notes = suggested?.Notes
+                notes = suggested?.Notes,
+                agentInstructionsPath = agentsPath
             }, ctx.JsonOpts));
             return;
         }
@@ -245,6 +326,11 @@ internal static class InitPresetsCommand
         else
         {
             Console.WriteLine($"Generated '{outPath}' from preset '{preset}'.");
+        }
+
+        if (agentsPath is not null)
+        {
+            Console.WriteLine($"Updated '{agentsPath}' with ArchLens agent instructions.");
         }
     }
 }

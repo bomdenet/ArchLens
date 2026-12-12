@@ -122,6 +122,14 @@ public sealed class V016McpTests
         await proc.StandardInput.WriteLineAsync("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}""");
         var initResp = await proc.StandardOutput.ReadLineAsync();
         Assert.NotNull(initResp);
+        using (var initDoc = JsonDocument.Parse(initResp!))
+        {
+            var instructions = initDoc.RootElement.GetProperty("result").GetProperty("instructions").GetString();
+            Assert.False(string.IsNullOrWhiteSpace(instructions));
+            Assert.Contains("C#/.NET", instructions, StringComparison.Ordinal);
+            Assert.Contains("overview", instructions, StringComparison.Ordinal);
+            Assert.Contains("degraded", instructions, StringComparison.OrdinalIgnoreCase);
+        }
 
         await proc.StandardInput.WriteLineAsync("""{"jsonrpc":"2.0","method":"notifications/initialized"}""");
         await proc.StandardInput.WriteLineAsync("""{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}""");
@@ -146,7 +154,10 @@ public sealed class V016McpTests
         Assert.Equal(13, tools.Count);
         Assert.DoesNotContain(tools, t => t.GetProperty("name").GetString() == "give_feedback");
         Assert.Contains(tools, t => t.GetProperty("name").GetString() == "suggest_config");
-        Assert.True(tools.Single(t => t.GetProperty("name").GetString() == "overview").GetProperty("annotations").GetProperty("readOnlyHint").GetBoolean());
+        var overview = tools.Single(t => t.GetProperty("name").GetString() == "overview");
+        Assert.Contains("Start here", overview.GetProperty("description").GetString(), StringComparison.Ordinal);
+        Assert.Contains("C#/.NET", overview.GetProperty("description").GetString(), StringComparison.Ordinal);
+        Assert.True(overview.GetProperty("annotations").GetProperty("readOnlyHint").GetBoolean());
         Assert.False(tools.Single(t => t.GetProperty("name").GetString() == "diff").GetProperty("annotations").GetProperty("readOnlyHint").GetBoolean());
     }
 

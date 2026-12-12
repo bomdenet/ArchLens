@@ -125,6 +125,9 @@ See [docs/feedback.md](feedback.md) for `outbox` mode, GitHub PAT delivery, and 
 ## First Useful Calls
 
 ```bash
+# Generate .archlens.yaml and add ArchLens guidance to AGENTS.md
+archlens init . --agent
+
 # Solution map
 archlens overview .
 
@@ -141,6 +144,8 @@ archlens hotspots . --by god_class --top 10
 archlens baseline .
 archlens diff . --git-ref main --fail-on-new-errors
 ```
+
+`archlens init . --agent` is safe to rerun in an existing repository. It writes a managed block between `<!-- archlens:begin -->` and `<!-- archlens:end -->`, preserves hand-written instructions, and leaves an existing `.archlens.yaml` unchanged unless you pass `--force`. See [the CLI reference](cli.md#agent-bootstrap).
 
 ## Next Steps
 

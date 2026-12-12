@@ -480,6 +480,22 @@ public sealed class EvaluationFixesTests
         Assert.Equal("CleanProj.Big", ruleReport.Violations[0].NodeId);
         Assert.Contains("BrokenProj", ruleReport.SkippedDegradedProjects ?? []);
 
+        // A degraded project with no violations is still reported as excluded: an empty result
+        // must never look like a clean pass.
+        var emptyDegradedGraph = new CodeGraph("C:/repo", [], [], loadStatus: loadStatus);
+        var emptyDegradedReport = analyzer.CheckRules(
+            emptyDegradedGraph,
+            [new NoCyclesRule("CYC", "No cycles", "", RuleSeverity.Error, NodeKind.Namespace)]);
+        Assert.Empty(emptyDegradedReport.Violations);
+        Assert.Contains("BrokenProj", emptyDegradedReport.SkippedDegradedProjects ?? []);
+        Assert.Contains("Partial evaluation", emptyDegradedReport.Note, StringComparison.Ordinal);
+        var emptyDegradedJson = JsonSerializer.Serialize(
+            McpResponseFormatter.FormatCheckRules("test", [], [], emptyDegradedReport, loadStatus, 0, 50, false),
+            McpResponseFormatter.JsonOptions);
+        using var emptyDegradedDoc = JsonDocument.Parse(emptyDegradedJson);
+        Assert.True(emptyDegradedDoc.RootElement.GetProperty("partial").GetBoolean());
+        Assert.Equal("BrokenProj", emptyDegradedDoc.RootElement.GetProperty("skippedDegradedProjects")[0].GetString());
+
         // GetAnalyzerDiagnostics respects minSeverity and excludes degraded project by default
         var warnDiags = analyzer.GetAnalyzerDiagnostics(graph, categories: ["all"], minSeverity: RuleSeverity.Warning);
         Assert.Single(warnDiags.Diagnostics);

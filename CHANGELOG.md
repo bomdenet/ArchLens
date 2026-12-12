@@ -26,6 +26,19 @@ Earlier releases are available in the git history.
 - Listed all plugin opt-in paths in `SECURITY.md`.
 - Documented nested `diff` delta fields, `suggest-config --json`, SQL `EXPLAIN`, and feedback rate-limit/duplicate acknowledgement details.
 
+## [0.17.0] - 2026-12-13
+
+### Added
+
+- MCP `initialize` instructions that tell coding agents when to use ArchLens: start with `overview`, verify with `impact`/`inspect_symbol`, and finish with `check_rules`/`diff`.
+- `archlens init --agent` adds or refreshes a managed ArchLens workflow block in `AGENTS.md`; existing hand-written instructions and an existing `.archlens.yaml` are preserved.
+- `check_rules` now reports every excluded degraded project in `skippedDegradedProjects` and sets `partial: true`, even when the excluded project produced no violations.
+
+### Changed
+
+- Rewrote MCP tool descriptions as task triggers that identify C#/.NET work and the point at which each tool is useful.
+- Fixed CLI-backed tests to resolve the current target framework instead of a stale `net10.0` output directory.
+
 ## [0.16.7] - 2026-12-12
 
 ### Fixed

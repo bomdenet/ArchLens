@@ -89,6 +89,7 @@ builder.Services
             Name = "ArchLens",
             Version = serverVersion
         };
+        options.ServerInstructions = ArchLensGuidance.ServerInstructions;
     })
     .WithRequestFilters(filters =>
     {

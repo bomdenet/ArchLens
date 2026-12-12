@@ -13,7 +13,7 @@ ArchLens gives AI coding agents architectural visibility similar to NDepend, but
 - **A focused MCP toolset** — overview, rules, hotspots, dead code, DI, analyzers, SQL, diagrams, impact, diff, and optional feedback. See [docs/mcp-tools.md](docs/mcp-tools.md).
 - **CLI for developers and CI** — text, JSON, SARIF, HTML reports, baselines, and git-ref diffs. See [docs/cli.md](docs/cli.md).
 - **Plugins** — custom rules, metrics, and entry-point detectors loaded from `.archlens/plugins/*.dll` behind an explicit opt-in. See [docs/plugins.md](docs/plugins.md).
-- **Agent workflow support** — prompts, resources, a recommended workflow, and an optional feedback loop. See [docs/agent-workflow.md](docs/agent-workflow.md) and [docs/feedback.md](docs/feedback.md).
+- **Agent workflow support** — MCP initialize instructions, `archlens init --agent` for `AGENTS.md`, prompts, resources, a recommended workflow, and an optional feedback loop. See [docs/agent-workflow.md](docs/agent-workflow.md) and [docs/feedback.md](docs/feedback.md).
 
 ---
 
@@ -40,10 +40,13 @@ dotnet test ArchLens.slnx
 ### First CLI Run
 
 ```bash
+archlens init . --agent
 archlens overview .
 archlens suggest-config .
 archlens check .
 ```
+
+`init --agent` creates `.archlens.yaml` when missing and adds a managed ArchLens section to `AGENTS.md` so coding agents know when to call `overview`, `impact`, `check_rules`, and `diff`. Rerunning it keeps an existing config unless `--force` is passed.
 
 When run from a source checkout, replace `archlens` with:
 
