@@ -26,6 +26,12 @@ Earlier releases are available in the git history.
 - Listed all plugin opt-in paths in `SECURITY.md`.
 - Documented nested `diff` delta fields, `suggest-config --json`, SQL `EXPLAIN`, and feedback rate-limit/duplicate acknowledgement details.
 
+## [0.17.2] - 2026-12-18
+
+### Fixed
+
+- Roslyn analyzers are now loaded from memory into a cached, collectible `AssemblyLoadContext`, so a long-running `archlens-mcp` process no longer keeps solution-local generator/analyzer DLLs locked on Windows and `dotnet build` can rebuild them; a fresh extraction picks up the rebuilt analyzer. Analyzer diagnostics, categories, warm-session reuse, and the persistent SQLite cache contract are unchanged.
+
 ## [0.17.1] - 2026-12-13
 
 ### Fixed

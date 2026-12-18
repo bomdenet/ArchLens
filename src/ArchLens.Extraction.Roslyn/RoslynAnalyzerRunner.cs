@@ -162,7 +162,8 @@ internal static class RoslynAnalyzerRunner
         var loadedCount = 0;
         foreach (var project in projects)
         {
-            var (_, types, cats) = CollectMatchingAnalyzers(project, categoryFilter: null);
+            using var analyzerLease = AnalyzerReferenceResolver.AcquireLease(project.AnalyzerReferences);
+            var (_, types, cats) = CollectMatchingAnalyzers(project, categoryFilter: null, analyzerLease);
             loadedCount += types.Count;
             availableCategories.UnionWith(cats);
         }
@@ -285,7 +286,8 @@ internal static class RoslynAnalyzerRunner
         CancellationToken cancellationToken,
         bool includeGenerated = false)
     {
-        var (analyzers, allLoadedTypes, availableCategories) = CollectMatchingAnalyzers(project, categoryFilter: null);
+        using var analyzerLease = AnalyzerReferenceResolver.AcquireLease(project.AnalyzerReferences);
+        var (analyzers, allLoadedTypes, availableCategories) = CollectMatchingAnalyzers(project, categoryFilter: null, analyzerLease);
         if (analyzers.IsEmpty)
         {
             return ([], allLoadedTypes, availableCategories);
@@ -616,7 +618,8 @@ internal static class RoslynAnalyzerRunner
 
     private static (ImmutableArray<DiagnosticAnalyzer> Matching, HashSet<Type> AllLoadedTypes, HashSet<string> AvailableCategories) CollectMatchingAnalyzers(
         Project project,
-        HashSet<string>? categoryFilter)
+        HashSet<string>? categoryFilter,
+        AnalyzerReferenceResolver.SessionLease analyzerLease)
     {
         var builder = ImmutableArray.CreateBuilder<DiagnosticAnalyzer>();
         var seenTypes = new HashSet<Type>();
@@ -627,7 +630,7 @@ internal static class RoslynAnalyzerRunner
             ImmutableArray<DiagnosticAnalyzer> loaded;
             try
             {
-                loaded = analyzerRef.GetAnalyzers(LanguageNames.CSharp);
+                loaded = analyzerLease.GetAnalyzers(analyzerRef, LanguageNames.CSharp);
             }
             catch
             {
