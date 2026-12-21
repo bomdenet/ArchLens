@@ -5,6 +5,7 @@ Thanks for contributing. ArchLens is a C#/.NET architecture analysis engine with
 ## Prerequisites
 
 - [.NET 11 SDK](https://dotnet.microsoft.com/)
+- [.NET 10 SDK](https://dotnet.microsoft.com/) (needed by `net10.0` test fixtures)
 - Git
 
 ## Build, Test, and Self-Check

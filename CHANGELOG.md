@@ -26,6 +26,13 @@ Earlier releases are available in the git history.
 - Listed all plugin opt-in paths in `SECURITY.md`.
 - Documented nested `diff` delta fields, `suggest-config --json`, SQL `EXPLAIN`, and feedback rate-limit/duplicate acknowledgement details.
 
+## [0.17.3] - 2026-12-22
+
+### Fixed
+
+- SARIF artifact locations now resolve Windows-style and POSIX paths independently of the host OS, so Windows source paths exported on Linux/macOS still produce relative `SRCROOT` URIs instead of absolute `C%3A/...` paths.
+- CI installs the .NET 10 SDK alongside the .NET 11 SDK so `net10.0` test fixtures resolve their targeting pack on Linux runners.
+
 ## [0.17.2] - 2026-12-18
 
 ### Fixed

@@ -487,26 +487,13 @@ public static class SarifExporter
 
         if (!string.IsNullOrWhiteSpace(rootPath))
         {
-            var fullRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(rootPath));
-            var cmp = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
-                ? StringComparison.OrdinalIgnoreCase
-                : StringComparison.Ordinal;
-
-            if (Path.IsPathRooted(effectivePath))
+            if (IsAbsolutePath(effectivePath))
             {
-                try
+                if (TryGetRelativeToRoot(rootPath, effectivePath, out var relativePath))
                 {
-                    var fullFile = Path.GetFullPath(effectivePath);
-                    if (fullFile.StartsWith(fullRoot + Path.DirectorySeparatorChar, cmp))
-                    {
-                        effectivePath = Path.GetRelativePath(fullRoot, fullFile);
-                    }
-                    else
-                    {
-                        effectiveBaseId = null;
-                    }
+                    effectivePath = relativePath;
                 }
-                catch
+                else
                 {
                     effectiveBaseId = null;
                 }
@@ -519,22 +506,152 @@ public static class SarifExporter
                     // Per SARIF 2.1.0 §3.4.3/§3.4.4, avoid dot-segment relative URIs paired with uriBaseId.
                     try
                     {
-                        effectivePath = Path.GetFullPath(Path.Combine(fullRoot, effectivePath));
+                        effectivePath = CombineWithRoot(rootPath, effectivePath);
                     }
                     catch { }
                     effectiveBaseId = null;
                 }
             }
         }
-        else if (Path.IsPathRooted(effectivePath))
+        else if (IsAbsolutePath(effectivePath))
         {
             effectiveBaseId = null;
         }
 
         var uri = EncodeArtifactUri(effectivePath);
         return new SarifPhysicalLocation(
-            new SarifArtifactLocation(uri, Path.IsPathRooted(effectivePath) ? null : effectiveBaseId),
+            new SarifArtifactLocation(uri, IsAbsolutePath(effectivePath) ? null : effectiveBaseId),
             new SarifRegion(Math.Max(1, loc.Line), Math.Max(1, loc.Column)));
+    }
+
+    private static bool IsWindowsAbsolutePath(string path) =>
+        (path.Length >= 3 &&
+         char.IsLetter(path[0]) &&
+         path[1] == ':' &&
+         (path[2] == '\\' || path[2] == '/')) ||
+        path.StartsWith(@"\\", StringComparison.Ordinal);
+
+    private static bool IsAbsolutePath(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return false;
+        }
+
+        if (IsWindowsAbsolutePath(path) || path[0] == '/')
+        {
+            return true;
+        }
+
+        try
+        {
+            return Path.IsPathRooted(path);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Normalizes an absolute Windows or POSIX path to forward slashes and resolves dot segments without
+    /// depending on the host OS, so Windows-style source paths exported on Linux still map to relative URIs.
+    /// </summary>
+    private static string NormalizeAbsolutePath(string path)
+    {
+        var normalized = path.Replace('\\', '/');
+        string prefix;
+        string remainder;
+
+        if (normalized.Length >= 2 && char.IsLetter(normalized[0]) && normalized[1] == ':')
+        {
+            prefix = char.ToUpperInvariant(normalized[0]) + ":";
+            remainder = normalized.Length > 2 ? normalized[2..] : string.Empty;
+        }
+        else if (normalized.StartsWith("//", StringComparison.Ordinal))
+        {
+            var parts = normalized[2..].Split('/', StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length >= 2)
+            {
+                prefix = "//" + parts[0] + "/" + parts[1];
+                remainder = parts.Length > 2 ? "/" + string.Join('/', parts.Skip(2)) : string.Empty;
+            }
+            else
+            {
+                prefix = "//" + string.Join('/', parts);
+                remainder = string.Empty;
+            }
+        }
+        else
+        {
+            prefix = string.Empty;
+            remainder = normalized.StartsWith('/') ? normalized : "/" + normalized;
+        }
+
+        var segments = new List<string>();
+        foreach (var segment in remainder.Split('/', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (segment == ".")
+            {
+                continue;
+            }
+
+            if (segment == "..")
+            {
+                if (segments.Count > 0)
+                {
+                    segments.RemoveAt(segments.Count - 1);
+                }
+                continue;
+            }
+
+            segments.Add(segment);
+        }
+
+        return prefix + "/" + string.Join('/', segments);
+    }
+
+    private static StringComparison PathComparisonFor(string path) =>
+        IsWindowsAbsolutePath(path) || OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+
+    private static bool TryGetRelativeToRoot(string rootPath, string filePath, out string relativePath)
+    {
+        relativePath = string.Empty;
+        if (!IsAbsolutePath(filePath))
+        {
+            return false;
+        }
+
+        var normalizedRoot = NormalizeAbsolutePath(IsAbsolutePath(rootPath) ? rootPath : Path.GetFullPath(rootPath));
+        if (IsWindowsAbsolutePath(rootPath) != IsWindowsAbsolutePath(filePath))
+        {
+            return false;
+        }
+
+        var normalizedFile = NormalizeAbsolutePath(filePath);
+        var comparison = PathComparisonFor(rootPath);
+        if (normalizedFile.Equals(normalizedRoot, comparison))
+        {
+            relativePath = ".";
+            return true;
+        }
+
+        var rootPrefix = normalizedRoot.EndsWith('/') ? normalizedRoot : normalizedRoot + "/";
+        if (!normalizedFile.StartsWith(rootPrefix, comparison))
+        {
+            return false;
+        }
+
+        relativePath = normalizedFile[rootPrefix.Length..];
+        return true;
+    }
+
+    private static string CombineWithRoot(string rootPath, string relativePath)
+    {
+        var normalizedRoot = NormalizeAbsolutePath(IsAbsolutePath(rootPath) ? rootPath : Path.GetFullPath(rootPath));
+        return NormalizeAbsolutePath(normalizedRoot + "/" + relativePath.Replace('\\', '/'));
     }
 
     /// <summary>
@@ -542,15 +659,24 @@ public static class SarifExporter
     /// </summary>
     private static string EncodeArtifactUri(string rawPath)
     {
-        if (Path.IsPathRooted(rawPath))
+        if (IsAbsolutePath(rawPath))
         {
-            try
+            var isWindowsPath = IsWindowsAbsolutePath(rawPath);
+            if (!isWindowsPath || OperatingSystem.IsWindows())
             {
-                return new Uri(Path.GetFullPath(rawPath)).AbsoluteUri;
+                try
+                {
+                    return new Uri(Path.GetFullPath(rawPath)).AbsoluteUri;
+                }
+                catch
+                {
+                    // Fall through to portable encoding
+                }
             }
-            catch
+
+            if (isWindowsPath)
             {
-                // Fall back to segment encoding
+                return EncodeWindowsAbsoluteUri(NormalizeAbsolutePath(rawPath));
             }
         }
 
@@ -562,6 +688,33 @@ public static class SarifExporter
         }
 
         return string.Join("/", segments);
+    }
+
+    private static string EncodeWindowsAbsoluteUri(string normalizedPath)
+    {
+        if (normalizedPath.StartsWith("//", StringComparison.Ordinal))
+        {
+            var body = normalizedPath[2..];
+            var slash = body.IndexOf('/');
+            var host = slash >= 0 ? body[..slash] : body;
+            var rest = slash >= 0 ? body[slash..] : "/";
+            return "file://" + Uri.EscapeDataString(host) + EscapeUriPath(rest);
+        }
+
+        var drive = normalizedPath[..2];
+        var path = normalizedPath.Length > 2 ? normalizedPath[2..] : "/";
+        return "file:///" + drive + EscapeUriPath(path);
+    }
+
+    private static string EscapeUriPath(string path)
+    {
+        var segments = path.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        for (var i = 0; i < segments.Length; i++)
+        {
+            segments[i] = Uri.EscapeDataString(segments[i]);
+        }
+
+        return "/" + string.Join('/', segments);
     }
 
     private sealed record SarifLog(
