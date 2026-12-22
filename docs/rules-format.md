@@ -138,6 +138,8 @@ Forbids types (or project references) matching the source selector from dependin
 
 Internal edges where both source and target match the same forbidden pattern are excluded, so a layer rule does not flag dependencies inside the layer. Project-reference edges are checked separately.
 
+Dependencies on types outside the analyzed solution (BCL, NuGet packages, and other referenced assemblies) are matched against `to` using their fully qualified type names, so rules can forbid external packages or namespaces such as `Microsoft.EntityFrameworkCore.*`, `Newtonsoft.Json.*`, or `System.Net.Http.*`. Closed generic external types are normalized to arity placeholders (for example `System.Collections.Generic.Dictionary<T1, T2>` and `System.Collections.Generic.List<T>`), so target patterns should match the open generic type name. External dependencies are not filtered by `to_project` and are reported with `targetNodeId` omitted. Trivial BCL primitives/object/array/value-type types, common BCL delegate targets (such as `System.Action`/`System.Func` and BCL event-handler delegates), and compiler-generated plumbing are excluded consistently by both extractors; attribute argument types and generic constraints (including method generic parameters) are included by both backends.
+
 ```yaml
 - id: ARCH-001
   name: Domain must not depend on Infrastructure

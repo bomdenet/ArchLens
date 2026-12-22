@@ -20,6 +20,8 @@ public sealed class MetricsEngine
         _customCalculators = customCalculators?.ToList() ?? [];
     }
 
+    public IReadOnlyList<ICustomMetricCalculator> CustomCalculators => _customCalculators;
+
     internal HashSet<string> GetRegisteredCustomMetricNames(IEnumerable<ICustomMetricCalculator>? extraCalculators = null)
     {
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -53,8 +55,8 @@ public sealed class MetricsEngine
             var ca = incomingCounts.GetValueOrDefault(node.Id, 0);
             var instability = (ca + ce) == 0 ? 0.0 : Math.Round((double)ce / (ca + ce), 3);
 
-            var maxMethodComplexity = ParseMetadataInt(node, "maxMethodComplexity", node.CyclomaticComplexity);
-            var maxMethodCognitive = ParseMetadataInt(node, "maxMethodCognitiveComplexity", node.CognitiveComplexity);
+            var maxMethodComplexity = ParseMetadataInt(node, MetadataKeys.MaxMethodComplexity, node.CyclomaticComplexity);
+            var maxMethodCognitive = ParseMetadataInt(node, MetadataKeys.MaxMethodCognitiveComplexity, node.CognitiveComplexity);
 
             string? peakComplexityMethodName = null;
             string? peakCognitiveMethodName = null;
@@ -79,10 +81,8 @@ public sealed class MetricsEngine
                 peakCognitiveMethodName = peakCog?.Name;
             }
 
-            peakComplexityMethodName ??= GetNonEmptyMetadata(node, "peakComplexityMethod")
-                ?? GetNonEmptyMetadata(node, "peakComplexityMethodName");
-            peakCognitiveMethodName ??= GetNonEmptyMetadata(node, "peakCognitiveMethod")
-                ?? GetNonEmptyMetadata(node, "peakCognitiveMethodName");
+            peakComplexityMethodName ??= node.PeakComplexityMethodName;
+            peakCognitiveMethodName ??= node.PeakCognitiveMethodName;
 
             result[node.Id] = new NodeMetrics(
                 NodeId: node.Id,
@@ -121,7 +121,7 @@ public sealed class MetricsEngine
 
         var fromMethodNodes = graph.GetNodes(NodeKind.Method)
             .Where(m => string.Equals(m.ContainingTypeId, typeNodeId, StringComparison.Ordinal) &&
-                        !EntryPointDetectors.HasMetadataFlag(m, "isCompilerSynthesizedCtor"))
+                        !EntryPointDetectors.HasMetadataFlag(m, MetadataKeys.IsCompilerSynthesizedCtor))
             .OrderByDescending(m => m.CognitiveComplexity)
             .ThenByDescending(m => m.CyclomaticComplexity)
             .ThenByDescending(m => m.LineCount)
@@ -144,7 +144,7 @@ public sealed class MetricsEngine
 
         var typeNode = graph.FindNode(typeNodeId);
         if (typeNode?.Metadata is not null &&
-            typeNode.Metadata.TryGetValue("topMethods", out var rawTopMethods) &&
+            typeNode.Metadata.TryGetValue(MetadataKeys.TopMethods, out var rawTopMethods) &&
             !string.IsNullOrWhiteSpace(rawTopMethods))
         {
             try
@@ -182,7 +182,7 @@ public sealed class MetricsEngine
 
         var typeNode = graph.FindNode(typeNodeId);
         if (typeNode?.Metadata is not null &&
-            typeNode.Metadata.TryGetValue("lcom4Clusters", out var rawClusters) &&
+            typeNode.Metadata.TryGetValue(MetadataKeys.Lcom4Clusters, out var rawClusters) &&
             !string.IsNullOrWhiteSpace(rawClusters))
         {
             var trimmed = rawClusters.TrimStart();
@@ -245,8 +245,8 @@ public sealed class MetricsEngine
         var methods = graph.GetNodes(NodeKind.Method)
             .Where(m => string.Equals(m.ContainingTypeId, typeNodeId, StringComparison.Ordinal) &&
                         !m.IsStatic &&
-                        !EntryPointDetectors.HasMetadataFlag(m, "isCompilerSynthesizedCtor") &&
-                        m.Metadata?.GetValueOrDefault("methodKind") is not ("Constructor" or "StaticConstructor" or "PropertyGet" or "PropertySet" or "EventAdd" or "EventRemove") &&
+                        !EntryPointDetectors.HasMetadataFlag(m, MetadataKeys.IsCompilerSynthesizedCtor) &&
+                        m.Metadata?.GetValueOrDefault(MetadataKeys.MethodKind) is not ("Constructor" or "StaticConstructor" or "PropertyGet" or "PropertySet" or "EventAdd" or "EventRemove") &&
                         !string.Equals(m.Name, ".ctor", StringComparison.Ordinal) &&
                         !string.Equals(m.Name, ".cctor", StringComparison.Ordinal))
             .OrderBy(m => m.Name, StringComparer.Ordinal)
@@ -431,9 +431,9 @@ public sealed class MetricsEngine
             var distance = Math.Round(Math.Abs(abstractness + instability - 1.0), 3);
 
             var totalComplexity = types.Sum(t => t.CyclomaticComplexity);
-            var maxMethod = types.Max(t => ParseMetadataInt(t, "maxMethodComplexity", t.CyclomaticComplexity));
+            var maxMethod = types.Max(t => ParseMetadataInt(t, MetadataKeys.MaxMethodComplexity, t.CyclomaticComplexity));
             var totalCognitive = types.Sum(t => t.CognitiveComplexity);
-            var maxMethodCognitive = types.Max(t => ParseMetadataInt(t, "maxMethodCognitiveComplexity", t.CognitiveComplexity));
+            var maxMethodCognitive = types.Max(t => ParseMetadataInt(t, MetadataKeys.MaxMethodCognitiveComplexity, t.CognitiveComplexity));
             var maxLcom4 = types.Max(t => t.Lcom4);
             var totalLines = types.Sum(t => t.LineCount);
             var maxCtor = types.Max(t => t.ConstructorParameterCount);

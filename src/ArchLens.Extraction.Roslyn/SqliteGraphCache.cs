@@ -14,15 +14,11 @@ namespace ArchLens.Extraction.Roslyn;
 /// </summary>
 public sealed class SqliteGraphCache : IPersistentGraphCache, IDisposable
 {
-    private const int BaseSchemaVersion = 37;
-    private static readonly int CurrentSchemaVersion = ComputeEffectiveSchemaVersion();
-
-    private static int ComputeEffectiveSchemaVersion()
-    {
-        var v = typeof(SqliteGraphCache).Assembly.GetName().Version;
-        if (v is null) return BaseSchemaVersion;
-        return BaseSchemaVersion * 1_000_000 + (v.Major % 100) * 10_000 + (v.Minor % 100) * 100 + (v.Build % 100);
-    }
+    // Serialization format version. Bump this only when the persisted snapshot DTO or table layout changes;
+    // assembly version (including patch bumps) must not invalidate persisted baselines.
+    private const int BaseSchemaVersion = 38;
+    private static readonly int CurrentSchemaVersion = BaseSchemaVersion;
+    public const int DefaultMaxSnapshotRows = 64;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -34,11 +30,23 @@ public sealed class SqliteGraphCache : IPersistentGraphCache, IDisposable
 
     private readonly string _connectionString;
     private readonly object _syncLock = new();
+    private readonly int _maxSnapshotRows;
+    private readonly TimeProvider _timeProvider;
     private bool _available;
     private int _disposed;
 
-    public SqliteGraphCache(string? databasePath = null)
+    public SqliteGraphCache(
+        string? databasePath = null,
+        int maxSnapshotRows = DefaultMaxSnapshotRows,
+        TimeProvider? timeProvider = null)
     {
+        if (maxSnapshotRows < 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxSnapshotRows), "At least one snapshot cache row must be retained.");
+        }
+
+        _maxSnapshotRows = maxSnapshotRows;
+        _timeProvider = timeProvider ?? TimeProvider.System;
         DatabasePath = string.IsNullOrWhiteSpace(databasePath)
             ? GetDefaultDatabasePath()
             : Path.GetFullPath(databasePath);
@@ -56,6 +64,7 @@ public sealed class SqliteGraphCache : IPersistentGraphCache, IDisposable
 
     public string DatabasePath { get; }
     public bool IsAvailable => _available && Volatile.Read(ref _disposed) == 0;
+    public int MaxSnapshotRows => _maxSnapshotRows;
 
     public static string GetDefaultDatabasePath()
     {
@@ -92,7 +101,12 @@ public sealed class SqliteGraphCache : IPersistentGraphCache, IDisposable
                 cmd.Parameters.AddWithValue("$fp", contentFingerprint);
 
                 var raw = cmd.ExecuteScalar();
-                return raw is byte[] compressed && TryDeserializeSnapshot(compressed, out snapshot);
+                var success = raw is byte[] compressed && TryDeserializeSnapshot(compressed, out snapshot);
+                if (success)
+                {
+                    TouchSnapshotRow(conn, cacheKey);
+                }
+                return success;
             }
             catch
             {
@@ -184,6 +198,10 @@ public sealed class SqliteGraphCache : IPersistentGraphCache, IDisposable
                 cmd.Parameters.AddWithValue("$ver", CurrentSchemaVersion);
                 cmd.Parameters.AddWithValue("$fp", currentFingerprint);
                 compressed = cmd.ExecuteScalar() as byte[];
+                if (compressed is not null)
+                {
+                    TouchSnapshotRow(conn, cacheKey);
+                }
             }
             catch
             {
@@ -230,14 +248,15 @@ public sealed class SqliteGraphCache : IPersistentGraphCache, IDisposable
                 using var conn = OpenConnection();
                 using var cmd = conn.CreateCommand();
                 cmd.CommandText = """
-                    INSERT INTO snapshot_cache (cache_key, schema_version, fingerprint, watched_roots, extra_files, captured_at, payload)
-                    VALUES ($key, $ver, $fp, $roots, $extras, $at, $payload)
+                    INSERT INTO snapshot_cache (cache_key, schema_version, fingerprint, watched_roots, extra_files, captured_at, last_accessed_at, payload)
+                    VALUES ($key, $ver, $fp, $roots, $extras, $at, $accessed, $payload)
                     ON CONFLICT(cache_key) DO UPDATE SET
                         schema_version = excluded.schema_version,
                         fingerprint = excluded.fingerprint,
                         watched_roots = excluded.watched_roots,
                         extra_files = excluded.extra_files,
                         captured_at = excluded.captured_at,
+                        last_accessed_at = excluded.last_accessed_at,
                         payload = excluded.payload;
                     """;
                 cmd.Parameters.AddWithValue("$key", cacheKey);
@@ -245,9 +264,11 @@ public sealed class SqliteGraphCache : IPersistentGraphCache, IDisposable
                 cmd.Parameters.AddWithValue("$fp", contentFingerprint);
                 cmd.Parameters.AddWithValue("$roots", rootsJson);
                 cmd.Parameters.AddWithValue("$extras", extrasJson);
-                cmd.Parameters.AddWithValue("$at", snapshot.CapturedAt.ToString("O"));
+                cmd.Parameters.AddWithValue("$at", snapshot.CapturedAt.ToUniversalTime().ToString("O"));
+                cmd.Parameters.AddWithValue("$accessed", _timeProvider.GetUtcNow().ToString("O"));
                 cmd.Parameters.Add("$payload", SqliteType.Blob).Value = compressed;
                 cmd.ExecuteNonQuery();
+                PruneCacheRows(conn, vacuumIfStale: false);
             }
             catch
             {
@@ -369,6 +390,7 @@ public sealed class SqliteGraphCache : IPersistentGraphCache, IDisposable
                 cmd.Parameters.AddWithValue("$git", (object?)gitHead ?? DBNull.Value);
                 cmd.Parameters.AddWithValue("$payload", payloadJson);
                 cmd.ExecuteNonQuery();
+                PruneCacheRows(conn, vacuumIfStale: false);
             }
             catch
             {
@@ -427,7 +449,10 @@ public sealed class SqliteGraphCache : IPersistentGraphCache, IDisposable
             AnalyzersLoadedCount: snapshot.Graph.AnalyzersLoadedCount,
             AvailableAnalyzerCategories: snapshot.Graph.AvailableAnalyzerCategories?.ToList(),
             RuleConfigurationFingerprint: snapshot.RuleConfigurationFingerprint,
-            RawAnalyzerDiagnostics: rawDiagnostics);
+            RawAnalyzerDiagnostics: rawDiagnostics,
+            ExternalDependencies: snapshot.Graph.ExternalDependencies.Count > 0
+                ? snapshot.Graph.ExternalDependencies.ToList()
+                : null);
     }
 
     private bool TryInitializeSchema()
@@ -453,6 +478,7 @@ public sealed class SqliteGraphCache : IPersistentGraphCache, IDisposable
                         watched_roots TEXT NOT NULL DEFAULT '[]',
                         extra_files TEXT NOT NULL DEFAULT '[]',
                         captured_at TEXT NOT NULL,
+                        last_accessed_at TEXT NOT NULL DEFAULT '',
                         payload BLOB NOT NULL
                     );
                     CREATE TABLE IF NOT EXISTS baselines (
@@ -462,12 +488,22 @@ public sealed class SqliteGraphCache : IPersistentGraphCache, IDisposable
                         git_head TEXT,
                         payload_json TEXT NOT NULL
                     );
+                    CREATE INDEX IF NOT EXISTS idx_snapshot_cache_captured_at ON snapshot_cache(captured_at DESC);
                     """;
                 cmd.ExecuteNonQuery();
 
                 // Migrate v1 table if columns are missing
                 EnsureColumnExists(conn, "watched_roots", "TEXT NOT NULL DEFAULT '[]'");
                 EnsureColumnExists(conn, "extra_files", "TEXT NOT NULL DEFAULT '[]'");
+                EnsureColumnExists(conn, "last_accessed_at", "TEXT NOT NULL DEFAULT ''");
+                using (var accessIndex = conn.CreateCommand())
+                {
+                    accessIndex.CommandText = "CREATE INDEX IF NOT EXISTS idx_snapshot_cache_last_accessed ON snapshot_cache(last_accessed_at DESC);";
+                    accessIndex.ExecuteNonQuery();
+                }
+
+                // Purge rows written by older schema/serialization formats and enforce the snapshot cache cap.
+                PruneCacheRows(conn, vacuumIfStale: true);
                 return true;
             }
             catch
@@ -476,6 +512,59 @@ public sealed class SqliteGraphCache : IPersistentGraphCache, IDisposable
                 return false;
             }
         }
+    }
+
+    private void PruneCacheRows(SqliteConnection conn, bool vacuumIfStale)
+    {
+        var staleDeleted = 0;
+        staleDeleted += DeleteRowsWithStaleSchema(conn, "snapshot_cache");
+        staleDeleted += DeleteRowsWithStaleSchema(conn, "baselines");
+
+        using (var trim = conn.CreateCommand())
+        {
+            trim.CommandText = """
+                DELETE FROM snapshot_cache
+                WHERE cache_key NOT IN (
+                    SELECT cache_key FROM snapshot_cache
+                    ORDER BY CASE WHEN last_accessed_at = '' THEN captured_at ELSE last_accessed_at END DESC, captured_at DESC, rowid DESC
+                    LIMIT $max
+                );
+                """;
+            trim.Parameters.AddWithValue("$max", _maxSnapshotRows);
+            trim.ExecuteNonQuery();
+        }
+
+        if (vacuumIfStale && staleDeleted > 0)
+        {
+            try
+            {
+                using var vacuum = conn.CreateCommand();
+                vacuum.CommandText = "VACUUM;";
+                vacuum.ExecuteNonQuery();
+            }
+            catch
+            {
+                // Reclaiming space is best-effort; stale rows are already deleted.
+            }
+        }
+    }
+
+    private void TouchSnapshotRow(SqliteConnection conn, string cacheKey)
+    {
+        using var touch = conn.CreateCommand();
+        touch.CommandText = "UPDATE snapshot_cache SET last_accessed_at = $accessed WHERE cache_key = $key AND schema_version = $ver;";
+        touch.Parameters.AddWithValue("$accessed", _timeProvider.GetUtcNow().ToString("O"));
+        touch.Parameters.AddWithValue("$key", cacheKey);
+        touch.Parameters.AddWithValue("$ver", CurrentSchemaVersion);
+        touch.ExecuteNonQuery();
+    }
+
+    private static int DeleteRowsWithStaleSchema(SqliteConnection conn, string table)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = $"DELETE FROM {table} WHERE schema_version <> $ver;";
+        cmd.Parameters.AddWithValue("$ver", CurrentSchemaVersion);
+        return cmd.ExecuteNonQuery();
     }
 
     private static void EnsureColumnExists(SqliteConnection conn, string columnName, string columnDef)
@@ -544,7 +633,8 @@ public sealed class SqliteGraphCache : IPersistentGraphCache, IDisposable
             excludedTestProjectCount: dto.ExcludedTestProjectCount,
             methodsIncluded: dto.MethodsIncluded,
             analyzersLoadedCount: dto.AnalyzersLoadedCount,
-            availableAnalyzerCategories: dto.AvailableAnalyzerCategories);
+            availableAnalyzerCategories: dto.AvailableAnalyzerCategories,
+            externalDependencies: dto.ExternalDependencies);
 
         if (dto.RawAnalyzerDiagnostics is not null)
         {
@@ -618,5 +708,6 @@ public sealed class SqliteGraphCache : IPersistentGraphCache, IDisposable
         int? AnalyzersLoadedCount = null,
         List<string>? AvailableAnalyzerCategories = null,
         string? RuleConfigurationFingerprint = null,
-        List<RawAnalyzerDiagnostic>? RawAnalyzerDiagnostics = null);
+        List<RawAnalyzerDiagnostic>? RawAnalyzerDiagnostics = null,
+        List<ExternalDependency>? ExternalDependencies = null);
 }

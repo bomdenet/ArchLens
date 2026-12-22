@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using ArchLens.Model;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
@@ -649,6 +650,112 @@ internal static class SymbolDependencyExtractor
     [ThreadStatic]
     private static bool s_skipUserDefinedConversionChecks;
 
+    private static readonly ConditionalWeakTable<
+        Dictionary<(string From, string To, DependencyKind Kind), (int Weight, SourceLocation? Location)>,
+        ExternalDependencyBag> s_externalDependencyBags = new();
+
+    internal static IReadOnlyList<ExternalDependency> DrainExternalDependencies(
+        Dictionary<(string From, string To, DependencyKind Kind), (int Weight, SourceLocation? Location)> aggregator)
+    {
+        if (!s_externalDependencyBags.TryGetValue(aggregator, out var bag))
+        {
+            return [];
+        }
+
+        s_externalDependencyBags.Remove(aggregator);
+        return bag.ToList();
+    }
+
+    private static void RecordExternalDependency(
+        string sourceId,
+        INamedTypeSymbol targetType,
+        DependencyKind kind,
+        SourceLocation? location,
+        Dictionary<(string From, string To, DependencyKind Kind), (int Weight, SourceLocation? Location)> aggregator)
+    {
+        if (string.IsNullOrWhiteSpace(sourceId) || sourceId.StartsWith("project:", StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        var original = targetType.OriginalDefinition;
+        if (original.TypeKind == Microsoft.CodeAnalysis.TypeKind.Error ||
+            original.TypeKind == Microsoft.CodeAnalysis.TypeKind.Delegate ||
+            original.IsAnonymousType ||
+            IsIgnoredBclType(original))
+        {
+            return;
+        }
+
+        var externalName = GetTypeId(original);
+        if (string.IsNullOrWhiteSpace(externalName) ||
+            externalName.StartsWith('<') ||
+            !externalName.Contains('.', StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        externalName = TypeNameNormalizer.NormalizeGenericPlaceholders(externalName);
+        s_externalDependencyBags.GetOrCreateValue(aggregator).Add(sourceId, externalName, kind, location);
+    }
+
+    private static bool IsIgnoredBclType(INamedTypeSymbol original)
+    {
+        return original.SpecialType is
+            SpecialType.System_Object or
+            SpecialType.System_Void or
+            SpecialType.System_Boolean or
+            SpecialType.System_Char or
+            SpecialType.System_SByte or
+            SpecialType.System_Byte or
+            SpecialType.System_Int16 or
+            SpecialType.System_UInt16 or
+            SpecialType.System_Int32 or
+            SpecialType.System_UInt32 or
+            SpecialType.System_Int64 or
+            SpecialType.System_UInt64 or
+            SpecialType.System_Single or
+            SpecialType.System_Double or
+            SpecialType.System_Decimal or
+            SpecialType.System_String or
+            SpecialType.System_IntPtr or
+            SpecialType.System_UIntPtr or
+            SpecialType.System_Array or
+            SpecialType.System_ValueType or
+            SpecialType.System_Enum or
+            SpecialType.System_Delegate or
+            SpecialType.System_MulticastDelegate;
+    }
+
+    private sealed class ExternalDependencyBag
+    {
+        private readonly object _sync = new();
+        private readonly Dictionary<(string SourceId, string Target, DependencyKind Kind), SourceLocation?> _items = new();
+
+        public void Add(string sourceId, string targetName, DependencyKind kind, SourceLocation? location)
+        {
+            lock (_sync)
+            {
+                var key = (sourceId, targetName, kind);
+                if (!_items.TryGetValue(key, out var existing) ||
+                    (existing is null && location is not null))
+                {
+                    _items[key] = existing ?? location;
+                }
+            }
+        }
+
+        public List<ExternalDependency> ToList()
+        {
+            lock (_sync)
+            {
+                return _items
+                    .Select(kvp => new ExternalDependency(kvp.Key.SourceId, kvp.Key.Target, kvp.Key.Kind, kvp.Value))
+                    .ToList();
+            }
+        }
+    }
+
     public static void ExtractTypeDependencies(
         INamedTypeSymbol sourceType,
         string sourceId,
@@ -700,11 +807,8 @@ internal static class SymbolDependencyExtractor
 
         foreach (var attr in sourceType.GetAttributes())
         {
-            if (attr.AttributeClass is not null)
-            {
-                var attrLoc = GetAttributeLocation(attr, primaryLoc, rootDir, includeGenerated);
-                RecordReferencedType(sourceId, attr.AttributeClass, DependencyKind.Attribute, attrLoc, knownTypeIds, aggregator);
-            }
+            var attrLoc = GetAttributeLocation(attr, primaryLoc, rootDir, includeGenerated);
+            RecordAttributeDependencies(attr, sourceId, attrLoc, knownTypeIds, aggregator);
         }
 
         ExtractMemberSignatureDependencies(sourceType, sourceId, primaryLoc, knownTypeIds, rootDir, aggregator, includeGenerated);
@@ -1447,6 +1551,51 @@ internal static class SymbolDependencyExtractor
         return fallback;
     }
 
+    private static void RecordAttributeDependencies(
+        AttributeData attr,
+        string sourceId,
+        SourceLocation? location,
+        HashSet<string> knownTypeIds,
+        Dictionary<(string From, string To, DependencyKind Kind), (int Weight, SourceLocation? Location)> aggregator)
+    {
+        if (attr.AttributeClass is not null)
+        {
+            RecordReferencedType(sourceId, attr.AttributeClass, DependencyKind.Attribute, location, knownTypeIds, aggregator);
+        }
+
+        foreach (var arg in attr.ConstructorArguments)
+        {
+            RecordTypedConstantTypeDependencies(arg, sourceId, location, knownTypeIds, aggregator);
+        }
+
+        foreach (var named in attr.NamedArguments)
+        {
+            RecordTypedConstantTypeDependencies(named.Value, sourceId, location, knownTypeIds, aggregator);
+        }
+    }
+
+    private static void RecordTypedConstantTypeDependencies(
+        TypedConstant constant,
+        string sourceId,
+        SourceLocation? location,
+        HashSet<string> knownTypeIds,
+        Dictionary<(string From, string To, DependencyKind Kind), (int Weight, SourceLocation? Location)> aggregator)
+    {
+        if (constant.Kind == TypedConstantKind.Type && constant.Value is ITypeSymbol typeSymbol)
+        {
+            RecordReferencedType(sourceId, typeSymbol, DependencyKind.TypeReference, location, knownTypeIds, aggregator);
+            return;
+        }
+
+        if (constant.Kind == TypedConstantKind.Array)
+        {
+            foreach (var element in constant.Values)
+            {
+                RecordTypedConstantTypeDependencies(element, sourceId, location, knownTypeIds, aggregator);
+            }
+        }
+    }
+
     private static void ExtractMemberSignatureDependencies(
         INamedTypeSymbol sourceType,
         string sourceId,
@@ -1461,11 +1610,12 @@ internal static class SymbolDependencyExtractor
             var tpLoc = GetPrimaryLocation(tp, rootDir, includeGenerated) ?? primaryLoc;
             foreach (var attr in tp.GetAttributes())
             {
-                if (attr.AttributeClass is not null)
-                {
-                    var attrLoc = GetAttributeLocation(attr, tpLoc, rootDir, includeGenerated);
-                    RecordReferencedType(sourceId, attr.AttributeClass, DependencyKind.Attribute, attrLoc, knownTypeIds, aggregator);
-                }
+                var attrLoc = GetAttributeLocation(attr, tpLoc, rootDir, includeGenerated);
+                RecordAttributeDependencies(attr, sourceId, attrLoc, knownTypeIds, aggregator);
+            }
+            foreach (var constraint in tp.ConstraintTypes)
+            {
+                RecordReferencedType(sourceId, constraint, DependencyKind.TypeReference, tpLoc, knownTypeIds, aggregator);
             }
         }
 
@@ -1478,22 +1628,20 @@ internal static class SymbolDependencyExtractor
                 RecordReferencedType(sourceId, extParam.Type, DependencyKind.Parameter, extParamLoc, knownTypeIds, aggregator);
                 foreach (var attr in extParam.GetAttributes())
                 {
-                    if (attr.AttributeClass is not null)
-                    {
-                        var attrLoc = GetAttributeLocation(attr, extParamLoc, rootDir, includeGenerated);
-                        RecordReferencedType(sourceId, attr.AttributeClass, DependencyKind.Attribute, attrLoc, knownTypeIds, aggregator);
-                    }
+                    var attrLoc = GetAttributeLocation(attr, extParamLoc, rootDir, includeGenerated);
+                    RecordAttributeDependencies(attr, sourceId, attrLoc, knownTypeIds, aggregator);
                 }
                 foreach (var tp in nested.TypeParameters)
                 {
                     var tpLoc = GetPrimaryLocation(tp, rootDir, includeGenerated) ?? extLoc;
                     foreach (var attr in tp.GetAttributes())
                     {
-                        if (attr.AttributeClass is not null)
-                        {
-                            var attrLoc = GetAttributeLocation(attr, tpLoc, rootDir, includeGenerated);
-                            RecordReferencedType(sourceId, attr.AttributeClass, DependencyKind.Attribute, attrLoc, knownTypeIds, aggregator);
-                        }
+                        var attrLoc = GetAttributeLocation(attr, tpLoc, rootDir, includeGenerated);
+                        RecordAttributeDependencies(attr, sourceId, attrLoc, knownTypeIds, aggregator);
+                    }
+                    foreach (var constraint in tp.ConstraintTypes)
+                    {
+                        RecordReferencedType(sourceId, constraint, DependencyKind.TypeReference, tpLoc, knownTypeIds, aggregator);
                     }
                 }
             }
@@ -1519,11 +1667,8 @@ internal static class SymbolDependencyExtractor
 
             foreach (var attr in member.GetAttributes())
             {
-                if (attr.AttributeClass is not null)
-                {
-                    var attrLoc = GetAttributeLocation(attr, memberLoc, rootDir, includeGenerated);
-                    RecordReferencedType(sourceId, attr.AttributeClass, DependencyKind.Attribute, attrLoc, knownTypeIds, aggregator);
-                }
+                var attrLoc = GetAttributeLocation(attr, memberLoc, rootDir, includeGenerated);
+                RecordAttributeDependencies(attr, sourceId, attrLoc, knownTypeIds, aggregator);
             }
 
             switch (member)
@@ -1539,11 +1684,8 @@ internal static class SymbolDependencyExtractor
                         RecordReferencedType(sourceId, param.Type, DependencyKind.Parameter, paramLoc, knownTypeIds, aggregator);
                         foreach (var attr in param.GetAttributes())
                         {
-                            if (attr.AttributeClass is not null)
-                            {
-                                var attrLoc = GetAttributeLocation(attr, paramLoc, rootDir, includeGenerated);
-                                RecordReferencedType(sourceId, attr.AttributeClass, DependencyKind.Attribute, attrLoc, knownTypeIds, aggregator);
-                            }
+                            var attrLoc = GetAttributeLocation(attr, paramLoc, rootDir, includeGenerated);
+                            RecordAttributeDependencies(attr, sourceId, attrLoc, knownTypeIds, aggregator);
                         }
                     }
                     break;
@@ -1557,11 +1699,8 @@ internal static class SymbolDependencyExtractor
                     }
                     foreach (var attr in method.GetReturnTypeAttributes())
                     {
-                        if (attr.AttributeClass is not null)
-                        {
-                            var attrLoc = GetAttributeLocation(attr, memberLoc, rootDir, includeGenerated);
-                            RecordReferencedType(sourceId, attr.AttributeClass, DependencyKind.Attribute, attrLoc, knownTypeIds, aggregator);
-                        }
+                        var attrLoc = GetAttributeLocation(attr, memberLoc, rootDir, includeGenerated);
+                        RecordAttributeDependencies(attr, sourceId, attrLoc, knownTypeIds, aggregator);
                     }
                     foreach (var param in method.Parameters)
                     {
@@ -1569,11 +1708,21 @@ internal static class SymbolDependencyExtractor
                         RecordReferencedType(sourceId, param.Type, DependencyKind.Parameter, paramLoc, knownTypeIds, aggregator);
                         foreach (var attr in param.GetAttributes())
                         {
-                            if (attr.AttributeClass is not null)
-                            {
-                                var attrLoc = GetAttributeLocation(attr, paramLoc, rootDir, includeGenerated);
-                                RecordReferencedType(sourceId, attr.AttributeClass, DependencyKind.Attribute, attrLoc, knownTypeIds, aggregator);
-                            }
+                            var attrLoc = GetAttributeLocation(attr, paramLoc, rootDir, includeGenerated);
+                            RecordAttributeDependencies(attr, sourceId, attrLoc, knownTypeIds, aggregator);
+                        }
+                    }
+                    foreach (var methodTypeParameter in method.TypeParameters)
+                    {
+                        var tpLoc = GetPrimaryLocation(methodTypeParameter, rootDir, includeGenerated) ?? memberLoc;
+                        foreach (var attr in methodTypeParameter.GetAttributes())
+                        {
+                            var attrLoc = GetAttributeLocation(attr, tpLoc, rootDir, includeGenerated);
+                            RecordAttributeDependencies(attr, sourceId, attrLoc, knownTypeIds, aggregator);
+                        }
+                        foreach (var constraint in methodTypeParameter.ConstraintTypes)
+                        {
+                            RecordReferencedType(sourceId, constraint, DependencyKind.TypeReference, tpLoc, knownTypeIds, aggregator);
                         }
                     }
                     break;
@@ -1859,6 +2008,17 @@ internal static class SymbolDependencyExtractor
                 {
                     AddEdge(aggregator, sourceId, targetId, kind, location);
                 }
+            }
+
+            var belongsToSolutionProject = origAsm is not null &&
+                                           s_projectByAssemblyName is { Count: > 0 } &&
+                                           s_projectByAssemblyName.ContainsKey(origAsm);
+            var declaredInSource = original.Locations.Any(l => l.IsInSource);
+            if (!belongsToSolutionProject &&
+                !declaredInSource &&
+                !knownTypeIds.Contains(GetTypeId(original)))
+            {
+                RecordExternalDependency(sourceId, original, kind, location, aggregator);
             }
 
             for (var cur = named; cur is not null; cur = cur.ContainingType)

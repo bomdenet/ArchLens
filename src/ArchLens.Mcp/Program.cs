@@ -58,7 +58,7 @@ builder.Services.AddSingleton<IRuleSetProvider, YamlRuleSetProvider>();
 var serverVersion = typeof(ArchLensTools).Assembly
     .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion?.Split('+')[0]
     ?? typeof(ArchLensTools).Assembly.GetName().Version?.ToString(3)
-    ?? "0.18.0";
+    ?? "0.0.0";
 
 builder.Services
     .AddMcpServer(options =>
@@ -72,7 +72,7 @@ builder.Services
     })
     .WithRequestFilters(filters =>
     {
-        var toolAllowedParams = BuildAllowedToolParameterMap(typeof(ArchLensTools));
+        var toolAllowedParams = ToolArgumentValidator.BuildAllowedToolParameterMap(typeof(ArchLensTools));
         filters.AddListToolsFilter(next => async (context, cancellationToken) =>
         {
             var result = await next(context, cancellationToken);
@@ -85,113 +85,16 @@ builder.Services
             if (context.Params?.Arguments is { Count: > 0 } providedArgs &&
                 toolAllowedParams.TryGetValue(toolName, out var allowedParams))
             {
-                var unknown = providedArgs.Keys
-                    .Where(k => !allowedParams.ContainsKey(k))
-                    .OrderBy(k => k, StringComparer.Ordinal)
-                    .ToList();
-                if (unknown.Count > 0)
+                var validationError = ToolArgumentValidator.Validate(
+                    toolName, providedArgs, allowedParams, out var normalizedIntegralArgs);
+                if (validationError is not null)
                 {
-                    var supported = string.Join(", ", allowedParams.Keys.OrderBy(k => k, StringComparer.Ordinal));
                     return McpResponseFormatter.Error(
                         "invalid_argument",
-                        $"Unknown parameter(s) for '{toolName}': {string.Join(", ", unknown)}. Supported parameters: {supported}.",
-                        hint: "Parameter names are case-sensitive camelCase. Inspect tools/list for exact names.");
+                        validationError.Message,
+                        hint: validationError.Hint);
                 }
 
-                // Enforce strict JSON value types matching tools/list schema (prevent stringified integers/booleans or null for non-nullable params)
-                Dictionary<string, System.Text.Json.JsonElement>? normalizedIntegralArgs = null;
-                foreach (var (paramName, jsonVal) in providedArgs)
-                {
-                    if (!allowedParams.TryGetValue(paramName, out var paramInfo)) continue;
-                    var coreType = Nullable.GetUnderlyingType(paramInfo.ParamType) ?? paramInfo.ParamType;
-                    if (jsonVal.ValueKind == System.Text.Json.JsonValueKind.Null)
-                    {
-                        if (paramInfo.IsRequired)
-                        {
-                            return McpResponseFormatter.Error(
-                                "invalid_argument",
-                                $"Parameter '{paramName}' on '{toolName}' is required and cannot be null.",
-                                hint: "Pass a non-null value matching the parameter type in tools/list.");
-                        }
-                        if (paramInfo.IsNonNullable)
-                        {
-                            var expectedKind = coreType == typeof(int)
-                                ? "JSON integer"
-                                : coreType == typeof(bool)
-                                    ? "JSON boolean"
-                                    : coreType == typeof(string)
-                                        ? "JSON string"
-                                        : coreType.Name;
-                            return McpResponseFormatter.Error(
-                                "invalid_argument",
-                                $"Invalid type for parameter '{paramName}' on '{toolName}': expected {expectedKind} (cannot be null; omit the parameter to use its default).",
-                                hint: $"Omit '{paramName}' or pass a valid {expectedKind}.");
-                        }
-                        continue;
-                    }
-                    if (coreType == typeof(int))
-                    {
-                        if (jsonVal.ValueKind != System.Text.Json.JsonValueKind.Number)
-                        {
-                            return McpResponseFormatter.Error(
-                                "invalid_argument",
-                                $"Invalid type for parameter '{paramName}' on '{toolName}': expected JSON integer, got {jsonVal.ValueKind.ToString().ToLowerInvariant()}.",
-                                hint: "Pass a 32-bit JSON integer (not a quoted string) for integer parameters.");
-                        }
-                        if (!jsonVal.TryGetInt32(out _))
-                        {
-                            var rawText = jsonVal.GetRawText();
-                            if (jsonVal.TryGetDecimal(out var decVal))
-                            {
-                                if (decVal != decimal.Truncate(decVal))
-                                {
-                                    return McpResponseFormatter.Error(
-                                        "invalid_argument",
-                                        $"Invalid type for parameter '{paramName}' on '{toolName}': expected JSON integer, got non-integer number '{rawText}'.",
-                                        hint: "Pass a whole 32-bit JSON integer for integer parameters.");
-                                }
-                                if (decVal < int.MinValue || decVal > int.MaxValue)
-                                {
-                                    return McpResponseFormatter.Error(
-                                        "invalid_argument",
-                                        $"Value '{rawText}' for parameter '{paramName}' on '{toolName}' is out of 32-bit integer range ({int.MinValue}..{int.MaxValue}).",
-                                        hint: "Pass a 32-bit signed integer within range.");
-                                }
-                                normalizedIntegralArgs ??= new Dictionary<string, System.Text.Json.JsonElement>(providedArgs);
-                                normalizedIntegralArgs[paramName] = System.Text.Json.JsonSerializer.SerializeToElement((int)decVal);
-                            }
-                            else if (jsonVal.TryGetDouble(out var dblVal) && double.IsFinite(dblVal) && Math.Truncate(dblVal) == dblVal)
-                            {
-                                return McpResponseFormatter.Error(
-                                    "invalid_argument",
-                                    $"Value '{rawText}' for parameter '{paramName}' on '{toolName}' is out of 32-bit integer range ({int.MinValue}..{int.MaxValue}).",
-                                    hint: "Pass a 32-bit signed integer within range.");
-                            }
-                            else
-                            {
-                                return McpResponseFormatter.Error(
-                                    "invalid_argument",
-                                    $"Invalid type for parameter '{paramName}' on '{toolName}': expected JSON integer, got non-integer number '{rawText}'.",
-                                    hint: "Pass a 32-bit JSON integer for integer parameters.");
-                            }
-                        }
-                    }
-                    if (coreType == typeof(bool) &&
-                        jsonVal.ValueKind is not (System.Text.Json.JsonValueKind.True or System.Text.Json.JsonValueKind.False))
-                    {
-                        return McpResponseFormatter.Error(
-                            "invalid_argument",
-                            $"Invalid type for parameter '{paramName}' on '{toolName}': expected JSON boolean, got {jsonVal.ValueKind.ToString().ToLowerInvariant()}.",
-                            hint: "Pass a JSON boolean (true or false) for boolean parameters.");
-                    }
-                    if (coreType == typeof(string) && jsonVal.ValueKind != System.Text.Json.JsonValueKind.String)
-                    {
-                        return McpResponseFormatter.Error(
-                            "invalid_argument",
-                            $"Invalid type for parameter '{paramName}' on '{toolName}': expected JSON string, got {jsonVal.ValueKind.ToString().ToLowerInvariant()}.",
-                            hint: "Pass a JSON string for string parameters.");
-                    }
-                }
                 if (normalizedIntegralArgs is not null && context.Params is not null)
                 {
                     context.Params.Arguments = normalizedIntegralArgs;
@@ -249,35 +152,3 @@ builder.Services
     .WithResourcesFromAssembly();
 
 await builder.Build().RunAsync();
-
-static Dictionary<string, Dictionary<string, (Type ParamType, bool IsRequired, bool IsNonNullable)>> BuildAllowedToolParameterMap(params Type[] toolTypes)
-{
-    var nullabilityCtx = new NullabilityInfoContext();
-    var map = new Dictionary<string, Dictionary<string, (Type ParamType, bool IsRequired, bool IsNonNullable)>>(StringComparer.Ordinal);
-    foreach (var type in toolTypes)
-    {
-        foreach (var method in type.GetMethods(BindingFlags.Public | BindingFlags.Instance | BindingFlags.Static))
-        {
-            var attr = method.GetCustomAttribute<McpServerToolAttribute>();
-            if (attr is null || string.IsNullOrWhiteSpace(attr.Name))
-            {
-                continue;
-            }
-
-            var paramMap = method.GetParameters()
-                .Where(p => p.ParameterType != typeof(CancellationToken) && !string.IsNullOrWhiteSpace(p.Name))
-                .ToDictionary(
-                    p => p.Name!,
-                    p =>
-                    {
-                        var isNonNullable = Nullable.GetUnderlyingType(p.ParameterType) is null &&
-                            nullabilityCtx.Create(p).ReadState != NullabilityState.Nullable;
-                        var isRequired = !p.HasDefaultValue && isNonNullable;
-                        return (p.ParameterType, isRequired, isNonNullable);
-                    },
-                    StringComparer.Ordinal);
-            map[attr.Name] = paramMap;
-        }
-    }
-    return map;
-}

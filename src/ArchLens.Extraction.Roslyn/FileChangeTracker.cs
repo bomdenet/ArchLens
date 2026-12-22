@@ -36,7 +36,9 @@ internal sealed class FileChangeTracker : IDisposable
     private readonly ConcurrentDictionary<string, byte> _watcherDirtyPaths;
     private readonly List<FileSystemWatcher> _watchers = [];
     private Dictionary<string, (long LastWriteUtcTicks, long Length, string ContentHash)> _fileSnapshot;
+    private long _contentHashComputations;
     private int _overflowed;
+    private int _hasUnbaselinedPaths;
     private int _disposed;
 
     public FileChangeTracker(string rootDirectory, bool watchBinaries = false)
@@ -73,16 +75,36 @@ internal sealed class FileChangeTracker : IDisposable
     {
         var overflow = Interlocked.Exchange(ref _overflowed, 0) != 0;
         var changed = new HashSet<string>(PathComparer);
+        var forceHashPaths = new HashSet<string>(PathComparer);
 
         foreach (var path in _watcherDirtyPaths.Keys.ToList())
         {
             if (_watcherDirtyPaths.TryRemove(path, out _))
             {
                 changed.Add(path);
+                forceHashPaths.Add(path);
             }
         }
 
-        var currentScan = ScanAllFiles();
+        // Reuse cached content hashes for files whose mtime and length did not change.
+        Dictionary<string, (long LastWriteUtcTicks, long Length, string ContentHash)> currentScan;
+        try
+        {
+            currentScan = ScanAllFiles(_fileSnapshot, forceHashPaths);
+        }
+        catch
+        {
+            // Preserve watcher hints so a failed scan can be retried on the next call.
+            if (overflow)
+            {
+                Interlocked.Exchange(ref _overflowed, 1);
+            }
+            foreach (var dirtyPath in forceHashPaths)
+            {
+                _watcherDirtyPaths[dirtyPath] = 0;
+            }
+            throw;
+        }
 
         foreach (var (path, stamp) in currentScan)
         {
@@ -104,6 +126,7 @@ internal sealed class FileChangeTracker : IDisposable
         }
 
         _fileSnapshot = currentScan;
+        Interlocked.Exchange(ref _hasUnbaselinedPaths, 0);
         return (changed, overflow);
     }
 
@@ -117,6 +140,67 @@ internal sealed class FileChangeTracker : IDisposable
 
     public IReadOnlyList<string> RootDirectories => _rootDirectories;
     public IReadOnlyList<string> ExtraFiles => _extraFiles;
+    internal bool HasUnbaselinedPaths => Volatile.Read(ref _hasUnbaselinedPaths) != 0;
+
+    /// <summary>
+    /// Builds a tracker for a wider watch scope while preserving the original pre-extraction snapshot
+    /// and any watcher events observed for the previous scope.
+    /// </summary>
+    internal FileChangeTracker ExpandScope(
+        IEnumerable<string> rootDirectories,
+        IEnumerable<string>? extraFiles,
+        bool watchBinaries,
+        bool enableWatchers = true)
+    {
+        var mergedRoots = DeduplicateRoots(_rootDirectories.Concat(rootDirectories));
+        var mergedExtras = _extraFiles
+            .Concat(extraFiles ?? [])
+            .Where(f => !string.IsNullOrWhiteSpace(f))
+            .Select(Path.GetFullPath)
+            .Distinct(PathComparer)
+            .ToList();
+        var expanded = new FileChangeTracker(mergedRoots, mergedExtras, watchBinaries, enableWatchers);
+        var oldSnapshot = _fileSnapshot;
+        var expandedSnapshot = expanded._fileSnapshot;
+
+        foreach (var kvp in oldSnapshot)
+        {
+            expandedSnapshot[kvp.Key] = kvp.Value;
+        }
+
+        // Paths discovered only by the post-expansion scan were never part of the extraction-time
+        // baseline; omit them so the next change check reports them instead of silently trusting
+        // content scanned after extraction/validation.
+        var strippedAny = false;
+        foreach (var path in expandedSnapshot.Keys.ToList())
+        {
+            if (!oldSnapshot.ContainsKey(path))
+            {
+                expandedSnapshot.Remove(path);
+                strippedAny = true;
+            }
+        }
+
+        if (strippedAny)
+        {
+            Interlocked.Exchange(ref expanded._hasUnbaselinedPaths, 1);
+        }
+
+        foreach (var kvp in _watcherDirtyPaths)
+        {
+            expanded._watcherDirtyPaths[kvp.Key] = 0;
+        }
+
+        if (Volatile.Read(ref _overflowed) != 0)
+        {
+            Interlocked.Exchange(ref expanded._overflowed, 1);
+        }
+
+        return expanded;
+    }
+
+    /// <summary>Number of SHA-256 file hashes computed so far (diagnostics/tests).</summary>
+    internal long ContentHashComputations => Interlocked.Read(ref _contentHashComputations);
 
     public void MarkForceFullReload()
     {
@@ -188,9 +272,10 @@ internal sealed class FileChangeTracker : IDisposable
             return null;
         }
 
+        FileSystemWatcher? watcher = null;
         try
         {
-            var watcher = new FileSystemWatcher(rootDir)
+            watcher = new FileSystemWatcher(rootDir)
             {
                 IncludeSubdirectories = true,
                 NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.CreationTime
@@ -203,10 +288,13 @@ internal sealed class FileChangeTracker : IDisposable
             watcher.Renamed += OnRenamedEvent;
             watcher.Error += OnWatcherError;
             watcher.EnableRaisingEvents = true;
-            return watcher;
+            var created = watcher;
+            watcher = null;
+            return created;
         }
         catch
         {
+            watcher?.Dispose();
             return null;
         }
     }
@@ -251,32 +339,58 @@ internal sealed class FileChangeTracker : IDisposable
         Interlocked.Exchange(ref _overflowed, 1);
     }
 
-    private Dictionary<string, (long LastWriteUtcTicks, long Length, string ContentHash)> ScanAllFiles()
+    private Dictionary<string, (long LastWriteUtcTicks, long Length, string ContentHash)> ScanAllFiles(
+        Dictionary<string, (long LastWriteUtcTicks, long Length, string ContentHash)>? previous = null,
+        HashSet<string>? forceHashPaths = null)
     {
         var result = new Dictionary<string, (long, long, string)>(PathComparer);
         foreach (var root in _rootDirectories)
         {
-            ScanDirectory(root, result);
+            ScanDirectory(root, result, previous, forceHashPaths);
         }
 
         foreach (var extra in _extraFiles)
         {
             if (File.Exists(extra))
             {
-                TryRecordFileStamp(extra, result);
+                TryRecordFileStamp(extra, result, previous, forceHashPaths);
             }
         }
 
         return result;
     }
 
-    private static void TryRecordFileStamp(string path, Dictionary<string, (long LastWriteUtcTicks, long Length, string ContentHash)> result)
+    private void TryRecordFileStamp(
+        string path,
+        Dictionary<string, (long LastWriteUtcTicks, long Length, string ContentHash)> result,
+        Dictionary<string, (long LastWriteUtcTicks, long Length, string ContentHash)>? previous = null,
+        HashSet<string>? forceHashPaths = null)
     {
         try
         {
             var info = new FileInfo(path);
-            var contentHash = ComputeFileContentHash(info.FullName);
-            result[info.FullName] = (info.LastWriteTimeUtc.Ticks, info.Length, contentHash);
+            var fullName = info.FullName;
+            var ticks = info.LastWriteTimeUtc.Ticks;
+            var length = info.Length;
+
+            if (previous is not null &&
+                previous.TryGetValue(fullName, out var prev) &&
+                prev.LastWriteUtcTicks == ticks &&
+                prev.Length == length &&
+                (forceHashPaths is null || !forceHashPaths.Contains(fullName)))
+            {
+                result[fullName] = prev;
+                return;
+            }
+
+            Interlocked.Increment(ref _contentHashComputations);
+            var contentHash = ComputeFileContentHash(fullName);
+            if (string.IsNullOrEmpty(contentHash))
+            {
+                // Transient IO/locking errors must not be cached as a valid empty content hash.
+                return;
+            }
+            result[fullName] = (ticks, length, contentHash);
         }
         catch
         {
@@ -298,7 +412,11 @@ internal sealed class FileChangeTracker : IDisposable
         }
     }
 
-    private void ScanDirectory(string rootDir, Dictionary<string, (long, long, string)> result)
+    private void ScanDirectory(
+        string rootDir,
+        Dictionary<string, (long, long, string)> result,
+        Dictionary<string, (long LastWriteUtcTicks, long Length, string ContentHash)>? previous,
+        HashSet<string>? forceHashPaths)
     {
         if (!Directory.Exists(rootDir))
         {
@@ -311,10 +429,10 @@ internal sealed class FileChangeTracker : IDisposable
         while (stack.Count > 0)
         {
             var dir = stack.Pop();
-            IEnumerable<string> subDirs;
+            List<string> subDirs;
             try
             {
-                subDirs = Directory.EnumerateDirectories(dir);
+                subDirs = Directory.EnumerateDirectories(dir).ToList();
             }
             catch
             {
@@ -335,15 +453,15 @@ internal sealed class FileChangeTracker : IDisposable
                     var assetsPath = Path.Combine(sub, "project.assets.json");
                     if (File.Exists(assetsPath))
                     {
-                        TryRecordFileStamp(assetsPath, result);
+                        TryRecordFileStamp(assetsPath, result, previous, forceHashPaths);
                     }
                 }
             }
 
-            IEnumerable<string> files;
+            List<string> files;
             try
             {
-                files = Directory.EnumerateFiles(dir);
+                files = Directory.EnumerateFiles(dir).ToList();
             }
             catch
             {
@@ -357,7 +475,7 @@ internal sealed class FileChangeTracker : IDisposable
                     continue;
                 }
 
-                TryRecordFileStamp(file, result);
+                TryRecordFileStamp(file, result, previous, forceHashPaths);
             }
         }
     }

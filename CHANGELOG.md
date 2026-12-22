@@ -6,6 +6,34 @@ Earlier releases are available in the git history.
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-22
+
+### Added
+
+- Added external package and BCL namespace matching to `forbid_dependency` rules (`ExternalDependency` model, Roslyn/IL extraction, baseline and SQLite cache round-tripping, and documentation).
+- Added `MetadataKeys` constants and typed, JSON-ignored metadata accessors on `CodeNode` for stable extractor-to-analysis contracts.
+- Added enforced `.archlens.yaml` boundary rules `ARCH-008` and `ARCH-009` for `ArchLens.Rules.Yaml` namespace and project-reference isolation.
+
+### Changed
+
+- `WorkspaceSessionManager` now uses bounded LRU/TTL session eviction, ref-counted per-key locks with semaphore disposal, and separate bounded retention for implicit session baselines.
+- Warm Roslyn workspace sessions are now bounded by LRU capacity and idle timeout.
+- `SqliteGraphCache` now decouples its schema format version from assembly patch versions (bumped to 38 for external dependency round-tripping) and prunes stale-schema and overflow rows.
+- `GraphSqlQueryEngine` now caches in-memory SQLite projections per graph and custom-metric fingerprint with a small LRU cap.
+- `FileChangeTracker` now reuses cached content hashes when file mtime and length are unchanged.
+- Extracted MCP tool argument validation into `ToolArgumentValidator` and removed stale hard-coded version fallbacks.
+- Removed duplicated project properties from `.csproj` files, enabled `TreatWarningsAsErrors`, and enabled `RollForward=Major` for global tools.
+
+### Fixed
+
+- Eliminated full-repository SHA-256 re-hashing on warm session-cache hits.
+- Fixed unbounded growth of session caches, warm workspaces, per-key locks, and stale SQLite cache rows.
+- Fixed external dependency extraction drift between the Roslyn and IL backends (generic constraints, attribute argument types, trivial BCL/delegate/compiler-plumbing filtering, and invocation signature noise) and restored UTF-8 encoding of project files after bulk metadata refactoring.
+- Fixed analyzer diagnostic reprojection dropping `externalDependencies` from cached/workspace snapshots.
+- Fixed baseline overwrite validation and strengthened `externalDependencies` baseline validation for enum kinds and known source node IDs.
+- Fixed warm-session incremental updates injecting files excluded by `<Compile Remove>` / non-default compile items, and preserved pre-expansion watch baselines across late watch-scope expansion.
+- Fixed SQLite snapshot pruning to use UTC timestamps and last-access LRU ordering.
+
 ## [0.18.0] - 2026-12-22
 
 ### Removed

@@ -1,4 +1,5 @@
 using System.Xml.Linq;
+using ArchLens.Model;
 using Microsoft.CodeAnalysis;
 
 namespace ArchLens.Extraction.Roslyn;
@@ -371,6 +372,52 @@ internal static class CsprojMetadataReader
             if (File.Exists(props))
             {
                 results.Add(props);
+            }
+            dir = dir.Parent;
+        }
+
+        return results;
+    }
+
+    /// <summary>
+    /// Collects ancestor MSBuild files that can change project evaluation (Directory.Build.props/targets and Directory.Packages.props).
+    /// </summary>
+    public static IReadOnlyList<string> FindAncestorMsBuildFiles(string startPath)
+    {
+        var results = new List<string>();
+        var dir = Directory.Exists(startPath)
+            ? new DirectoryInfo(startPath)
+            : new FileInfo(startPath).Directory;
+
+        while (dir is not null)
+        {
+            foreach (var fileName in new[] { "Directory.Build.props", "Directory.Build.targets", "Directory.Packages.props", "global.json" })
+            {
+                var candidate = Path.Combine(dir.FullName, fileName);
+                if (File.Exists(candidate))
+                {
+                    results.Add(candidate);
+                }
+            }
+            dir = dir.Parent;
+        }
+
+        return results;
+    }
+
+    public static IReadOnlyList<string> FindAncestorDirectoryBuildTargets(string startPath)
+    {
+        var results = new List<string>();
+        var dir = Directory.Exists(startPath)
+            ? new DirectoryInfo(startPath)
+            : new FileInfo(startPath).Directory;
+
+        while (dir is not null)
+        {
+            var targets = Path.Combine(dir.FullName, "Directory.Build.targets");
+            if (File.Exists(targets))
+            {
+                results.Add(targets);
             }
             dir = dir.Parent;
         }

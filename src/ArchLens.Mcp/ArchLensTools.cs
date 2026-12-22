@@ -29,6 +29,7 @@ public sealed class ArchLensTools(
     PluginHostOptions? pluginHostOptions = null,
     IPersistentGraphCache? persistentCache = null)
 {
+    private static readonly CodeGraph EmptyGraph = new(string.Empty, [], []);
     private readonly PluginHostOptions _pluginOptions = pluginHostOptions ?? new PluginHostOptions();
 
     [McpServerTool(Name = "overview", Title = "Solution Overview", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
@@ -328,7 +329,7 @@ public sealed class ArchLensTools(
                 GraphSqlQueryEngine.ValidateReadOnlySql(sql!);
                 if (GraphSqlQueryEngine.IsSchemaInfoOnlyQuery(sql!))
                 {
-                    var schemaResult = sqlEngine.Execute(new CodeGraph(string.Empty, [], []), sql!, maxRows, cancellationToken: cancellationToken);
+                    var schemaResult = sqlEngine.Execute(EmptyGraph, sql!, maxRows, cancellationToken: cancellationToken);
                     return McpResponseFormatter.Ok(new
                     {
                         schemaResult.Columns,

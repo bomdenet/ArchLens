@@ -22,7 +22,7 @@ public static class SarifExporter
         typeof(SarifExporter).Assembly
             .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion?.Split('+')[0]
         ?? typeof(SarifExporter).Assembly.GetName().Version?.ToString(3)
-        ?? "0.11.0";
+        ?? "0.0.0";
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {

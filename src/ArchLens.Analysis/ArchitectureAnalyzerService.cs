@@ -996,7 +996,7 @@ public sealed class ArchitectureAnalyzerService
             foreach (var t in graph.GetNodes(NodeKind.Type))
             {
                 if (t.Metadata is not null &&
-                    t.Metadata.TryGetValue("declarationSpans", out var rawSpans) &&
+                    t.Metadata.TryGetValue(MetadataKeys.DeclarationSpans, out var rawSpans) &&
                     !string.IsNullOrWhiteSpace(rawSpans))
                 {
                     var parsedAny = false;

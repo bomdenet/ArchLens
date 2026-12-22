@@ -703,7 +703,7 @@ public static class ArchitectureTopologyInferrer
         var hasExplicitOutputKind = effectiveProjects.Any(p =>
             projectNodesByName.TryGetValue(p.Name, out var pn) &&
             pn.Metadata is not null &&
-            pn.Metadata.ContainsKey("outputKind"));
+            pn.Metadata.ContainsKey(MetadataKeys.OutputKind));
 
         var exeProjects = new List<ProjectInfo>();
         var companionToolExeCount = 0;
@@ -751,7 +751,7 @@ public static class ArchitectureTopologyInferrer
             {
                 return (false, isLibraryHeavy, false);
             }
-            var isLib = effectiveProjects.Count >= 1 && !prodTypes.Any(t => EntryPointDetectors.HasMetadataFlag(t, "isEntryPointMain"));
+            var isLib = effectiveProjects.Count >= 1 && !prodTypes.Any(t => EntryPointDetectors.HasMetadataFlag(t, MetadataKeys.IsEntryPointMain));
             return (isLib, isLib || isLibraryHeavy, false);
         }
 
@@ -762,7 +762,7 @@ public static class ArchitectureTopologyInferrer
 
     private static bool IsCompanionToolProject(ProjectInfo proj, CodeNode? projNode)
     {
-        if (projNode is not null && EntryPointDetectors.HasMetadataFlag(projNode, "isPackAsTool"))
+        if (projNode is not null && EntryPointDetectors.HasMetadataFlag(projNode, MetadataKeys.IsPackAsTool))
         {
             return true;
         }
@@ -785,22 +785,22 @@ public static class ArchitectureTopologyInferrer
     }
 
     private static bool IsReusableLibraryProject(CodeNode? projNode, IReadOnlyList<CodeNode> projTypes) =>
-        (projNode is not null && EntryPointDetectors.HasMetadataFlag(projNode, "isReusableLibrary")) ||
-        projTypes.Any(t => EntryPointDetectors.HasMetadataFlag(t, "isReusableLibrary"));
+        (projNode is not null && EntryPointDetectors.HasMetadataFlag(projNode, MetadataKeys.IsReusableLibrary)) ||
+        projTypes.Any(t => EntryPointDetectors.HasMetadataFlag(t, MetadataKeys.IsReusableLibrary));
 
     private static bool IsExecutableProject(ProjectInfo proj, CodeNode? projNode, IReadOnlyList<CodeNode> projTypes)
     {
         if (projNode?.Metadata is not null &&
-            projNode.Metadata.TryGetValue("outputKind", out var ok) &&
+            projNode.Metadata.TryGetValue(MetadataKeys.OutputKind, out var ok) &&
             (ok.Equals("ConsoleApplication", StringComparison.OrdinalIgnoreCase) ||
              ok.Equals("WindowsApplication", StringComparison.OrdinalIgnoreCase)))
         {
             return true;
         }
 
-        if (projTypes.Any(t => EntryPointDetectors.HasMetadataFlag(t, "isEntryPointMain") ||
+        if (projTypes.Any(t => EntryPointDetectors.HasMetadataFlag(t, MetadataKeys.IsEntryPointMain) ||
                                (t.Metadata is not null &&
-                                t.Metadata.TryGetValue("outputKind", out var tok) &&
+                                t.Metadata.TryGetValue(MetadataKeys.OutputKind, out var tok) &&
                                 (tok.Equals("ConsoleApplication", StringComparison.OrdinalIgnoreCase) ||
                                  tok.Equals("WindowsApplication", StringComparison.OrdinalIgnoreCase)))))
         {
@@ -1251,8 +1251,8 @@ public static class ArchitectureTopologyInferrer
     private static bool IsTestProject(string name, string? filePath, CodeNode? projNode)
     {
         if (projNode is not null &&
-            (EntryPointDetectors.HasMetadataFlag(projNode, "isTestProject") ||
-             EntryPointDetectors.HasMetadataFlag(projNode, "isTestSupportProject")))
+            (EntryPointDetectors.HasMetadataFlag(projNode, MetadataKeys.IsTestProject) ||
+             EntryPointDetectors.HasMetadataFlag(projNode, MetadataKeys.IsTestSupportProject)))
         {
             return true;
         }

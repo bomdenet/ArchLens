@@ -231,7 +231,7 @@ public static class CycleDetector
         }
 
         if (string.Equals(node.Name, "Program", StringComparison.Ordinal) &&
-            EntryPointDetectors.HasMetadataFlag(node, "isEntryPointMain"))
+            EntryPointDetectors.HasMetadataFlag(node, MetadataKeys.IsEntryPointMain))
         {
             return $"(global)::Program::{node.ProjectName}";
         }

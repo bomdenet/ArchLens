@@ -254,7 +254,7 @@ public static class ImpactAnalyzer
                         }
                         if (isExtractedContract && edge.Kind == DependencyKind.Inherits &&
                             contractNode!.CyclomaticComplexity == 0 &&
-                            (EntryPointDetectors.HasMetadataFlag(contractNode, "isDataType") ||
+                            (EntryPointDetectors.HasMetadataFlag(contractNode, MetadataKeys.IsDataType) ||
                              (!contractNode.IsAbstract && contractNode.MemberCount == 0)))
                         {
                             continue;
@@ -548,8 +548,8 @@ public static class ImpactAnalyzer
 
     private static bool IsTestOrSupportNode(CodeNode node)
     {
-        if (EntryPointDetectors.HasMetadataFlag(node, "isTestProject") ||
-            EntryPointDetectors.HasMetadataFlag(node, "isTestSupportProject"))
+        if (EntryPointDetectors.HasMetadataFlag(node, MetadataKeys.IsTestProject) ||
+            EntryPointDetectors.HasMetadataFlag(node, MetadataKeys.IsTestSupportProject))
         {
             return true;
         }
@@ -584,7 +584,7 @@ public static class ImpactAnalyzer
                 contractTypeIds.Add(e.ToId);
             }
         }
-        foreach (var bt in EntryPointDetectors.SplitMetadataList(ownerType, "baseTypes"))
+        foreach (var bt in EntryPointDetectors.SplitMetadataList(ownerType, MetadataKeys.BaseTypes))
         {
             contractTypeIds.Add(StripGenericArgs(bt));
             contractTypeIds.Add(bt);

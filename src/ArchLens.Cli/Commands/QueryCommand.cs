@@ -29,7 +29,7 @@ internal static class QueryCommand
     public static int Run(CliContext ctx, ArchitectureSnapshot snapshot, LoadedPlugins plugins)
     {
         var req = ctx.Request;
-        var sqlEngine = new GraphSqlQueryEngine();
+        using var sqlEngine = new GraphSqlQueryEngine();
         var maxRows = int.TryParse(req.Options.GetValueOrDefault("max-rows"), NumberStyles.Integer, CultureInfo.InvariantCulture, out var mr) ? mr : 100;
         var result = sqlEngine.Execute(snapshot.Graph, req.Positionals[1], maxRows, plugins.MetricCalculators);
         var capNote = maxRows > 500

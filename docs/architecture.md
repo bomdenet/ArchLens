@@ -23,8 +23,9 @@ The analysis engine operates on an immutable canonical graph model: `CodeGraph` 
                                 ▼
 ┌────────────────────────────────────────────────────────────────────┐
 │  ArchLens.Model (Zero external dependencies)                       │
-│   CodeGraph, CodeNode, DependencyEdge, NodeMetrics,                │
-│   and the extension contracts listed below                         │
+│   CodeGraph, CodeNode, DependencyEdge, ExternalDependency,         │
+│   NodeMetrics, MetadataKeys, TypeNameNormalizer, and the           │
+│   extension contracts listed below                                 │
 └───────────────────────────────▲────────────────────────────────────┘
                                 │
 ┌───────────────────────────────┴────────────────────────────────────┐
@@ -59,10 +60,9 @@ The project references are listed below. The enforced self-check rules live in [
 - `ArchLens.Analysis` must not reference extraction, rules, query, MCP, or CLI projects.
 - `ArchLens.Extraction.*` must not reference analysis, rules, query, MCP, or CLI projects.
 - `ArchLens.Query` must not reference extraction, rules, MCP, or CLI projects.
+- `ArchLens.Rules.Yaml` must not reference extraction, query, MCP, or CLI projects (enforced for both namespaces and project references).
 - The namespace graph must remain acyclic.
 - Complexity and efferent-coupling warnings are calibrated for the repository.
-
-The `ArchLens.Rules.Yaml` adapter boundary is maintained by project references and review; it is not currently encoded as a separate `.archlens.yaml` rule.
 
 ---
 
@@ -94,6 +94,7 @@ Opening a C# solution through `MSBuildWorkspace` takes seconds on medium-to-larg
 - Structural changes such as `.csproj`, `.sln`, `.props`, or `.targets` edits trigger a full reload; ordinary source edits use the warm incremental path.
 - CLI uses the persistent SQLite cache and can reuse a snapshot within a single process (for example `archlens batch`), but it intentionally creates `RoslynCodeGraphExtractor(keepWorkspacesWarm: false)`, so the warm-session tier is MCP-only.
 - Subsequent MCP calls reuse the snapshot and avoid a full reload when no files changed; only `refresh: true` forces re-extraction.
+- In-memory snapshot cache entries and warm Roslyn workspace sessions are bounded by LRU capacity and idle timeout. Implicit session baselines are retained separately (bounded to 64 per process), and persistent SQLite baselines are pruned when the serialization format version changes.
 
 ## Related Documentation
 

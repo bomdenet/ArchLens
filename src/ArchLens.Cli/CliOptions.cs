@@ -702,7 +702,7 @@ internal static class CliHelp
         typeof(ArchitectureAnalyzerService).Assembly
             .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion?.Split('+')[0]
         ?? typeof(ArchitectureAnalyzerService).Assembly.GetName().Version?.ToString(3)
-        ?? "0.16.0";
+        ?? "0.0.0";
 
     public static void PrintHelp()
     {

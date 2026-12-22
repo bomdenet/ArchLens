@@ -1,3 +1,7 @@
+using System.Collections;
+using System.Globalization;
+using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Text;
 using ArchLens.Analysis;
 using ArchLens.Model;
@@ -18,7 +22,7 @@ public sealed record SqlQueryResult(
 /// Enforces multi-layer read-only protection: SQL tokenizer, SQLite engine authorizer,
 /// PRAGMA query_only = ON, and progress-handler / interrupt timeout enforcement.
 /// </summary>
-public sealed class GraphSqlQueryEngine
+public sealed class GraphSqlQueryEngine : IDisposable
 {
     private static readonly HashSet<string> ForbiddenKeywords = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -253,11 +257,41 @@ public sealed class GraphSqlQueryEngine
         - Find cross-project edges: `SELECT a.project_name AS from_proj, b.project_name AS to_proj, COUNT(*) AS edge_count FROM edges e JOIN nodes a ON e.from_id = a.id JOIN nodes b ON e.to_id = b.id WHERE a.kind = 'Type' AND b.kind = 'Type' AND a.project_name != b.project_name GROUP BY from_proj, to_proj ORDER BY edge_count DESC`
         """;
 
-    private readonly MetricsEngine _metricsEngine;
+    public const int DefaultMaxCachedProjections = 2;
 
-    public GraphSqlQueryEngine(MetricsEngine? metricsEngine = null)
+    // Capture the initial configuration state of a calculator instance once. Runtime counters mutated
+    // by Calculate must not invalidate cached projections for the same instance, while fresh plugin
+    // instances with identical configuration share the same initial-state fingerprint.
+    private static readonly ConditionalWeakTable<object, StrongBox<string>> CalculatorStateFingerprints = new();
+
+    private readonly MetricsEngine _metricsEngine;
+    private readonly int _maxCachedProjections;
+    private readonly object _projectionLock = new();
+    private readonly List<CachedProjection> _projectionCache = [];
+    private long _projectionAccessSequence;
+    private int _disposed;
+
+    public GraphSqlQueryEngine(MetricsEngine? metricsEngine = null, int maxCachedProjections = DefaultMaxCachedProjections)
     {
+        if (maxCachedProjections < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxCachedProjections), "Projection cache capacity cannot be negative.");
+        }
+
         _metricsEngine = metricsEngine ?? new MetricsEngine();
+        _maxCachedProjections = maxCachedProjections;
+    }
+
+    /// <summary>Number of in-memory SQLite projections currently cached.</summary>
+    public int CachedProjectionCount
+    {
+        get
+        {
+            lock (_projectionLock)
+            {
+                return _projectionCache.Count;
+            }
+        }
     }
 
     public SqlQueryResult Execute(
@@ -276,16 +310,34 @@ public sealed class GraphSqlQueryEngine
             ? timeout.Value
             : TimeSpan.FromSeconds(5);
 
-        using var conn = new SqliteConnection("Data Source=:memory:");
+        var extraList = extraMetricCalculators?.ToList();
+        var metricFingerprint = ComputeMetricFingerprint(extraList);
+        var projection = AcquireProjection(graph, extraList, metricFingerprint, cancellationToken);
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return ExecuteOnProjection(projection, sql, clampedMaxRows, effectiveTimeout, cancellationToken);
+        }
+        finally
+        {
+            projection.Release();
+        }
+    }
+
+    private SqlQueryResult ExecuteOnProjection(
+        CachedProjection projection,
+        string sql,
+        int clampedMaxRows,
+        TimeSpan effectiveTimeout,
+        CancellationToken cancellationToken)
+    {
+        using var conn = new SqliteConnection(projection.ConnectionString);
         conn.Open();
 
-        CreateSchema(conn);
-        PopulateDatabase(conn, graph, extraMetricCalculators, cancellationToken);
-
-        // Layer 1: SQLite query_only lock
+        // Layer 1: SQLite query_only lock (per connection; the cached keeper database stays read-only for queries)
         using (var lockCmd = conn.CreateCommand())
         {
-            lockCmd.CommandText = "PRAGMA query_only = ON;";
+            lockCmd.CommandText = "PRAGMA query_only = ON; PRAGMA busy_timeout = 5000;";
             lockCmd.ExecuteNonQuery();
         }
 
@@ -444,6 +496,592 @@ public sealed class GraphSqlQueryEngine
         {
             try { raw.sqlite3_progress_handler(handle, 0, null, null); } catch { }
             try { raw.sqlite3_set_authorizer(handle, (strdelegate_authorizer?)null, null); } catch { }
+        }
+    }
+
+    private CachedProjection AcquireProjection(
+        CodeGraph graph,
+        List<ICustomMetricCalculator>? extraCalculators,
+        string metricFingerprint,
+        CancellationToken cancellationToken)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        // Schema-only/empty graphs are cheap to project and must not evict warmed workspace projections.
+        if (!IsCacheableGraph(graph) || _maxCachedProjections == 0)
+        {
+            return BuildProjection(graph, extraCalculators, metricFingerprint, cancellationToken);
+        }
+
+        lock (_projectionLock)
+        {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+            if (TryGetCachedProjectionLocked(graph, metricFingerprint) is { } cached)
+            {
+                return cached;
+            }
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        var created = BuildProjection(graph, extraCalculators, metricFingerprint, cancellationToken);
+
+        lock (_projectionLock)
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                created.Release();
+                throw new ObjectDisposedException(nameof(GraphSqlQueryEngine));
+            }
+
+            if (TryGetCachedProjectionLocked(graph, metricFingerprint) is { } raced)
+            {
+                created.Release();
+                return raced;
+            }
+
+            created.LastAccessSequence = ++_projectionAccessSequence;
+            _projectionCache.Add(created);
+
+            while (_projectionCache.Count > _maxCachedProjections)
+            {
+                var oldestIndex = 0;
+                for (var i = 1; i < _projectionCache.Count; i++)
+                {
+                    if (_projectionCache[i].LastAccessSequence < _projectionCache[oldestIndex].LastAccessSequence)
+                    {
+                        oldestIndex = i;
+                    }
+                }
+                var oldest = _projectionCache[oldestIndex];
+                _projectionCache.RemoveAt(oldestIndex);
+                oldest.Release();
+            }
+
+            // Hand a query reference to the caller while the cache keeps its own reference.
+            created.TryAddRef();
+            return created;
+        }
+    }
+
+    private CachedProjection? TryGetCachedProjectionLocked(CodeGraph graph, string metricFingerprint)
+    {
+        var existingIndex = _projectionCache.FindIndex(p =>
+            ReferenceEquals(p.Graph, graph) &&
+            string.Equals(p.MetricFingerprint, metricFingerprint, StringComparison.Ordinal));
+        if (existingIndex < 0)
+        {
+            return null;
+        }
+
+        var existing = _projectionCache[existingIndex];
+        existing.LastAccessSequence = ++_projectionAccessSequence;
+        if (existingIndex != _projectionCache.Count - 1)
+        {
+            _projectionCache.RemoveAt(existingIndex);
+            _projectionCache.Add(existing);
+        }
+
+        return existing.TryAddRef() ? existing : null;
+    }
+
+    private static bool IsCacheableGraph(CodeGraph graph) =>
+        graph.Nodes.Count > 0 ||
+        graph.Edges.Count > 0 ||
+        graph.Projects.Count > 0 ||
+        graph.DiRegistrations.Count > 0 ||
+        graph.AnalyzerDiagnostics.Count > 0 ||
+        graph.ExternalDependencies.Count > 0;
+
+    private CachedProjection BuildProjection(
+        CodeGraph graph,
+        List<ICustomMetricCalculator>? extraCalculators,
+        string metricFingerprint,
+        CancellationToken cancellationToken)
+    {
+        var connectionString = new SqliteConnectionStringBuilder
+        {
+            DataSource = $"archlens-projection-{Guid.NewGuid():N}",
+            Mode = SqliteOpenMode.Memory,
+            Cache = SqliteCacheMode.Shared,
+            Pooling = false
+        }.ConnectionString;
+
+        var keeper = new SqliteConnection(connectionString);
+        try
+        {
+            keeper.Open();
+            CreateSchema(keeper);
+            PopulateDatabase(keeper, graph, extraCalculators, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+
+            using var lockCmd = keeper.CreateCommand();
+            lockCmd.CommandText = "PRAGMA query_only = ON;";
+            lockCmd.ExecuteNonQuery();
+
+            return new CachedProjection(graph, metricFingerprint, connectionString, keeper);
+        }
+        catch
+        {
+            keeper.Dispose();
+            throw;
+        }
+    }
+
+    private string ComputeMetricFingerprint(List<ICustomMetricCalculator>? calculators)
+    {
+        var allCalculators = new List<ICustomMetricCalculator>();
+        foreach (var configured in _metricsEngine.CustomCalculators)
+        {
+            if (configured is not null)
+            {
+                allCalculators.Add(configured);
+            }
+        }
+        if (calculators is not null)
+        {
+            foreach (var calculator in calculators)
+            {
+                if (calculator is not null)
+                {
+                    allCalculators.Add(calculator);
+                }
+            }
+        }
+
+        if (allCalculators.Count == 0)
+        {
+            return string.Empty;
+        }
+
+        var parts = new List<string>(allCalculators.Count);
+        foreach (var calculator in allCalculators)
+        {
+            var stateFingerprint = CalculatorStateFingerprints.GetValue(
+                calculator,
+                static c => new StrongBox<string>(ComputeCalculatorStateFingerprintSafe((ICustomMetricCalculator)c))).Value;
+            parts.Add($"{calculator.GetType().FullName}|{calculator.MetricName}|{calculator.Description}|state={stateFingerprint}");
+        }
+        return string.Join("\n", parts);
+    }
+
+    private static string ComputeCalculatorStateFingerprintSafe(ICustomMetricCalculator calculator)
+    {
+        try
+        {
+            return ComputeCalculatorStateFingerprint(calculator);
+        }
+        catch
+        {
+            return $"<unreadable:{calculator.GetType().FullName}>";
+        }
+    }
+
+    private static string ComputeCalculatorStateFingerprint(ICustomMetricCalculator calculator)
+    {
+        var type = calculator.GetType();
+        var sb = new StringBuilder();
+        try
+        {
+            sb.Append(type.Assembly.GetName().Name)
+                .Append('@')
+                .Append(type.Assembly.ManifestModule.ModuleVersionId);
+        }
+        catch
+        {
+            sb.Append(type.Assembly.FullName);
+        }
+
+        var fields = new List<FieldInfo>();
+        for (var current = type; current is not null && current != typeof(object); current = current.BaseType)
+        {
+            fields.AddRange(current.GetFields(
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly));
+        }
+
+        foreach (var field in fields
+                     .OrderBy(f => f.DeclaringType?.FullName, StringComparer.Ordinal)
+                     .ThenBy(f => f.Name, StringComparer.Ordinal))
+        {
+            object? value;
+            try
+            {
+                value = field.GetValue(calculator);
+            }
+            catch
+            {
+                value = "<unreadable>";
+            }
+
+            sb.Append('|')
+                .Append(field.DeclaringType?.FullName)
+                .Append('.')
+                .Append(field.Name)
+                .Append('=');
+            try
+            {
+                AppendStableValue(sb, value, depth: 0, new HashSet<object>(ReferenceEqualityComparer.Instance));
+            }
+            catch
+            {
+                sb.Append("<unreadable>");
+            }
+        }
+
+        return sb.ToString();
+    }
+
+    private static void AppendStableValue(
+        StringBuilder sb,
+        object? value,
+        int depth,
+        HashSet<object> seen)
+    {
+        if (value is null)
+        {
+            sb.Append("null");
+            return;
+        }
+
+        switch (value)
+        {
+            case string s:
+                AppendQuotedString(sb, s);
+                return;
+            case char c:
+                sb.Append('\'').Append(c).Append('\'');
+                return;
+            case bool b:
+                sb.Append(b ? "true" : "false");
+                return;
+            case Enum e:
+                sb.Append(e.GetType().FullName).Append('.').Append(e);
+                return;
+            case Type t:
+                sb.Append(t.FullName);
+                return;
+            case Delegate d:
+                AppendMethodIdentity(sb, d.Method);
+                sb.Append("->");
+                AppendStableValue(sb, d.Target, depth + 1, seen);
+                return;
+            case DateTime or DateTimeOffset or TimeSpan or Guid or decimal:
+                sb.Append(Convert.ToString(value, CultureInfo.InvariantCulture));
+                return;
+        }
+
+        var valueType = value.GetType();
+        if (valueType.IsPrimitive || valueType.IsEnum)
+        {
+            sb.Append(Convert.ToString(value, CultureInfo.InvariantCulture));
+            return;
+        }
+
+        if (depth >= 32)
+        {
+            sb.Append(valueType.FullName);
+            return;
+        }
+
+        if (!valueType.IsValueType)
+        {
+            if (!seen.Add(value))
+            {
+                sb.Append("<cycle>");
+                return;
+            }
+
+            try
+            {
+                if (value is IDictionary dictionary)
+                {
+                    var dictionaryEntries = new List<(object? Key, object? Value)>();
+                    var enumerator = dictionary.GetEnumerator();
+                    while (enumerator.MoveNext())
+                    {
+                        dictionaryEntries.Add((enumerator.Key, enumerator.Value));
+                    }
+                    AppendDictionary(sb, dictionaryEntries, depth, seen);
+                    AppendComparerIdentity(sb, value, valueType, depth, seen);
+                    return;
+                }
+
+                if (IsReadOnlyDictionary(valueType))
+                {
+                    var entries = new List<(object? Key, object? Value)>();
+                    foreach (var entry in (IEnumerable)value)
+                    {
+                        var entryType = entry?.GetType();
+                        if (entryType is not null &&
+                            entryType.IsGenericType &&
+                            entryType.GetGenericTypeDefinition() == typeof(KeyValuePair<,>))
+                        {
+                            entries.Add((
+                                entryType.GetProperty("Key")?.GetValue(entry),
+                                entryType.GetProperty("Value")?.GetValue(entry)));
+                        }
+                    }
+                    AppendDictionary(sb, entries, depth, seen);
+                    AppendComparerIdentity(sb, value, valueType, depth, seen);
+                    return;
+                }
+
+                if (value is IEnumerable enumerable)
+                {
+                    sb.Append('[');
+                    var first = true;
+                    var count = 0;
+                    foreach (var item in enumerable)
+                    {
+                        if (count++ >= 256)
+                        {
+                            sb.Append(",<truncated>");
+                            break;
+                        }
+                        if (!first)
+                        {
+                            sb.Append(',');
+                        }
+                        first = false;
+                        AppendStableValue(sb, item, depth + 1, seen);
+                    }
+                    sb.Append(']');
+                    AppendComparerIdentity(sb, value, valueType, depth, seen);
+                    return;
+                }
+
+                var toStringMethod = valueType.GetMethod(nameof(ToString), Type.EmptyTypes);
+                if (toStringMethod?.DeclaringType is not null &&
+                    toStringMethod.DeclaringType != typeof(object) &&
+                    toStringMethod.DeclaringType != typeof(ValueType))
+                {
+                    sb.Append(valueType.FullName)
+                        .Append(':')
+                        .Append(Convert.ToString(value, CultureInfo.InvariantCulture));
+                    return;
+                }
+
+                AppendFields(sb, value, valueType, depth, seen);
+                return;
+            }
+            finally
+            {
+                seen.Remove(value);
+            }
+        }
+
+        AppendFields(sb, value, valueType, depth, seen);
+    }
+
+    private static void AppendFields(
+        StringBuilder sb,
+        object value,
+        Type valueType,
+        int depth,
+        HashSet<object> seen)
+    {
+        sb.Append(valueType.FullName).Append('{');
+        var first = true;
+        foreach (var field in valueType
+                     .GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
+                     .OrderBy(f => f.Name, StringComparer.Ordinal))
+        {
+            object? fieldValue;
+            try
+            {
+                fieldValue = field.GetValue(value);
+            }
+            catch
+            {
+                fieldValue = "<unreadable>";
+            }
+            if (!first)
+            {
+                sb.Append(',');
+            }
+            first = false;
+            sb.Append(field.Name).Append('=');
+            AppendStableValue(sb, fieldValue, depth + 1, seen);
+        }
+        sb.Append('}');
+    }
+
+    private static void AppendMethodIdentity(StringBuilder sb, MethodInfo method)
+    {
+        sb.Append(method.DeclaringType?.FullName).Append('.').Append(method.Name);
+        var genericArguments = method.IsGenericMethod ? method.GetGenericArguments() : [];
+        if (genericArguments.Length > 0)
+        {
+            sb.Append('<');
+            for (var i = 0; i < genericArguments.Length; i++)
+            {
+                if (i > 0) sb.Append(',');
+                sb.Append(genericArguments[i].FullName);
+            }
+            sb.Append('>');
+        }
+        sb.Append('(');
+        var parameters = method.GetParameters();
+        for (var i = 0; i < parameters.Length; i++)
+        {
+            if (i > 0) sb.Append(',');
+            sb.Append(parameters[i].ParameterType.FullName);
+        }
+        sb.Append(')');
+    }
+
+    private static void AppendComparerIdentity(
+        StringBuilder sb,
+        object value,
+        Type valueType,
+        int depth,
+        HashSet<object> seen)
+    {
+        try
+        {
+            foreach (var propertyName in new[] { "Comparer", "KeyComparer", "ValueComparer" })
+            {
+                var comparerProperty = valueType.GetProperty(
+                    propertyName,
+                    BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                if (comparerProperty?.GetIndexParameters().Length == 0)
+                {
+                    sb.Append('|').Append(propertyName).Append('=');
+                    AppendStableValue(sb, comparerProperty.GetValue(value), depth + 1, seen);
+                }
+            }
+
+            foreach (var field in valueType
+                         .GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
+                         .Where(f => f.Name.Contains("comparer", StringComparison.OrdinalIgnoreCase))
+                         .OrderBy(f => f.Name, StringComparer.Ordinal))
+            {
+                sb.Append('|').Append(field.Name).Append('=');
+                AppendStableValue(sb, field.GetValue(value), depth + 1, seen);
+            }
+        }
+        catch
+        {
+            sb.Append("|comparer=<unreadable>");
+        }
+    }
+
+    private static void AppendQuotedString(StringBuilder sb, string value)
+    {
+        sb.Append('"');
+        foreach (var c in value)
+        {
+            switch (c)
+            {
+                case '\\': sb.Append("\\\\"); break;
+                case '"': sb.Append("\\\""); break;
+                case '\n': sb.Append("\\n"); break;
+                case '\r': sb.Append("\\r"); break;
+                case '\t': sb.Append("\\t"); break;
+                default: sb.Append(c); break;
+            }
+        }
+        sb.Append('"');
+    }
+
+    private static void AppendDictionary(
+        StringBuilder sb,
+        IEnumerable<(object? Key, object? Value)> entries,
+        int depth,
+        HashSet<object> seen)
+    {
+        var formatted = new List<(string Key, string Value)>();
+        foreach (var (key, value) in entries)
+        {
+            var keySb = new StringBuilder();
+            AppendStableValue(keySb, key, depth + 1, seen);
+            var valueSb = new StringBuilder();
+            AppendStableValue(valueSb, value, depth + 1, seen);
+            formatted.Add((keySb.ToString(), valueSb.ToString()));
+        }
+
+        formatted.Sort((a, b) =>
+        {
+            var keyComparison = StringComparer.Ordinal.Compare(a.Key, b.Key);
+            return keyComparison != 0 ? keyComparison : StringComparer.Ordinal.Compare(a.Value, b.Value);
+        });
+
+        sb.Append('{');
+        for (var i = 0; i < formatted.Count; i++)
+        {
+            if (i > 0)
+            {
+                sb.Append(',');
+            }
+            sb.Append(formatted[i].Key).Append(':').Append(formatted[i].Value);
+        }
+        sb.Append('}');
+    }
+
+    private static bool IsReadOnlyDictionary(Type type) =>
+        type.GetInterfaces().Any(i =>
+            i.IsGenericType && i.GetGenericTypeDefinition() == typeof(IReadOnlyDictionary<,>));
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        List<CachedProjection> toRelease;
+        lock (_projectionLock)
+        {
+            toRelease = new List<CachedProjection>(_projectionCache);
+            _projectionCache.Clear();
+        }
+
+        foreach (var projection in toRelease)
+        {
+            projection.Release();
+        }
+    }
+
+    private sealed class CachedProjection
+    {
+        private readonly SqliteConnection _keeper;
+        private int _refCount = 1;
+
+        public CachedProjection(CodeGraph graph, string metricFingerprint, string connectionString, SqliteConnection keeper)
+        {
+            Graph = graph;
+            MetricFingerprint = metricFingerprint;
+            ConnectionString = connectionString;
+            _keeper = keeper;
+        }
+
+        public CodeGraph Graph { get; }
+        public string MetricFingerprint { get; }
+        public string ConnectionString { get; }
+        public long LastAccessSequence { get; set; }
+
+        public bool TryAddRef()
+        {
+            while (true)
+            {
+                var current = Volatile.Read(ref _refCount);
+                if (current <= 0)
+                {
+                    return false;
+                }
+                if (Interlocked.CompareExchange(ref _refCount, current + 1, current) == current)
+                {
+                    return true;
+                }
+            }
+        }
+
+        public void Release()
+        {
+            if (Interlocked.Decrement(ref _refCount) == 0)
+            {
+                try { _keeper.Dispose(); } catch { }
+            }
         }
     }
 

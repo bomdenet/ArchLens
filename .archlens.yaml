@@ -55,6 +55,32 @@ rules:
       - "ArchLens.Mcp.*"
       - "ArchLens.Cli.*"
 
+  - id: ARCH-008
+    name: Rules.Yaml depends only on Model and Analysis
+    description: ArchLens.Rules.Yaml must stay independent of extraction, query, and transport adapters.
+    severity: error
+    type: forbid_dependency
+    from: "ArchLens.Rules.Yaml.*"
+    to:
+      - "ArchLens.Extraction.*"
+      - "ArchLens.Query.*"
+      - "ArchLens.Mcp.*"
+      - "ArchLens.Cli.*"
+
+  - id: ARCH-009
+    name: Rules.Yaml project references stay within Model and Analysis
+    description: ArchLens.Rules.Yaml must not add project references to extraction, query, or transport adapter projects.
+    severity: error
+    type: forbid_dependency
+    from: "*"
+    from_projects:
+      - "ArchLens.Rules.Yaml"
+    to_projects:
+      - "ArchLens.Extraction.*"
+      - "ArchLens.Query"
+      - "ArchLens.Mcp"
+      - "ArchLens.Cli"
+
   - id: ARCH-004
     name: No cyclic dependencies between namespaces
     description: Namespace graph must remain a DAG.

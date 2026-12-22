@@ -308,7 +308,7 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
                     {
                         if (context.AssemblyAttrReferencedTypes.Contains(existing.Id))
                         {
-                            EnsureMeta()["referencedByAssemblyAttribute"] = "true";
+                            EnsureMeta()[MetadataKeys.ReferencedByAssemblyAttribute] = "true";
                         }
                         if (context.RazorViewReferencedTypes.Contains(existing.Id))
                         {
@@ -323,10 +323,10 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
                              context.CalledFromMemberBodyByTarget.TryGetValue(existing.Id, out var callerTypes))
                     {
                         var m = EnsureMeta();
-                        m["calledFromMemberBodyBy"] = string.Join(";", callerTypes);
+                        m[MetadataKeys.CalledFromMemberBodyBy] = string.Join(";", callerTypes);
                         if (existing.ContainingTypeId is not null && callerTypes.Contains(existing.ContainingTypeId))
                         {
-                            m["calledFromMemberBody"] = "true";
+                            m[MetadataKeys.CalledFromMemberBody] = "true";
                         }
                     }
 
@@ -383,11 +383,15 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
                 DegradedProjects: degradedProjects,
                 ExcludedSyntheticTypeCount: excludedSyntheticCount > 0 ? excludedSyntheticCount : null);
 
+            var externalDependencies = context.ExternalDependencies
+                .Select(kvp => new ExternalDependency(kvp.Key.From, kvp.Key.Target, kvp.Key.Kind, kvp.Value))
+                .ToList();
             var graph = new CodeGraph(
                 rootDir, context.Nodes, edges, context.ProjectInfos, diagnostics,
                 loadStatus: loadStatus,
                 excludedTestProjectCount: discovery.ExcludedTestProjects,
-                methodsIncluded: options.IncludeMethods);
+                methodsIncluded: options.IncludeMethods,
+                externalDependencies: externalDependencies);
             var snapshot = new ArchitectureSnapshot(
                 SnapshotId: $"il-{DateTimeOffset.UtcNow:yyyyMMdd-HHmmss}-{Guid.NewGuid().ToString("N")[..6]}",
                 TargetPath: fullTarget,
@@ -507,14 +511,14 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
 
         var projMetadata = new Dictionary<string, string>(StringComparer.Ordinal)
         {
-            ["outputKind"] = outputKind,
+            [MetadataKeys.OutputKind] = outputKind,
             ["extractor"] = "IL"
         };
         if (hasCsprojPath && !string.IsNullOrWhiteSpace(csprojFilePath))
         {
             var (isReusableLib, isPackAsTool) = ReadIlPackagingMetadata(projectName, relProjectPath, outputKind, csprojFilePath, tfm);
-            if (isReusableLib) projMetadata["isReusableLibrary"] = "true";
-            if (isPackAsTool) projMetadata["isPackAsTool"] = "true";
+            if (isReusableLib) projMetadata[MetadataKeys.IsReusableLibrary] = "true";
+            if (isPackAsTool) projMetadata[MetadataKeys.IsPackAsTool] = "true";
         }
 
         ctx.Nodes.Add(new CodeNode(
@@ -1180,6 +1184,8 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
         var mName = reader.GetString(md.Name);
         var isCtor = mName == ".ctor";
         var isCctor = mName == ".cctor";
+        var isRecordBoilerplate = typeKind == ModelTypeKind.Record && RecordBoilerplateMethods.Contains(mName);
+        var isCompilerGeneratedMethod = HasCompilerGeneratedAttribute(reader, md.GetCustomAttributes());
 
         var rawMethodDoc = TryGetMethodRawPdbDocumentPath(asm.PdbReader, mh);
         var isGeneratedPdbMethod = !ctx.Options.IncludeGeneratedCode &&
@@ -1227,14 +1233,39 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
         }
 
         var edgeLoc = methodLoc ?? stats.PrimaryLocation;
-        var mAttrs = CollectCustomAttributes(reader, md.GetCustomAttributes(), typeId, ctx);
+        var skipSyntheticExternalDependencies = !ctx.Options.IncludeGeneratedCode &&
+            (isRecordBoilerplate || isCompilerGeneratedMethod);
+        var mAttrs = skipSyntheticExternalDependencies
+            ? []
+            : CollectCustomAttributes(reader, md.GetCustomAttributes(), typeId, ctx);
         foreach (var a in mAttrs) methodAttrNames.Add(a);
 
-        // Also scan custom attributes on return value (SequenceNumber == 0) and method parameters
-        foreach (var ph in md.GetParameters())
+        if (!skipSyntheticExternalDependencies)
         {
-            var param = reader.GetParameter(ph);
-            CollectCustomAttributes(reader, param.GetCustomAttributes(), typeId, ctx);
+            // Also scan custom attributes on return value (SequenceNumber == 0) and method parameters
+            foreach (var ph in md.GetParameters())
+            {
+                var param = reader.GetParameter(ph);
+                CollectCustomAttributes(reader, param.GetCustomAttributes(), typeId, ctx);
+            }
+
+            foreach (var gph in md.GetGenericParameters())
+            {
+                var genericParameter = reader.GetGenericParameter(gph);
+                CollectCustomAttributes(reader, genericParameter.GetCustomAttributes(), typeId, ctx);
+                foreach (var constraintHandle in genericParameter.GetConstraints())
+                {
+                    var constraint = reader.GetGenericParameterConstraint(constraintHandle);
+                    var constraintId = DemangleFileLocalTypeId(
+                        MetadataNameFormatter.FormatEntityHandleType(reader, constraint.Type),
+                        ctx.FileLocalRawToCanonical);
+                    if (!string.IsNullOrEmpty(constraintId) &&
+                        constraintId is not ("System.Object" or "System.ValueType" or "System.Enum"))
+                    {
+                        RecordFormattedTypeWithGenericArgs(typeId, constraintId, DependencyKind.TypeReference, edgeLoc, ctx);
+                    }
+                }
+            }
         }
 
         // Decode method signature WITHOUT emitting bogus Parameter edges for the return type!
@@ -1242,7 +1273,7 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
         try
         {
             decodedSig = md.DecodeSignature(new SignatureTypeProvider(), null);
-            if (!isGeneratedPdbMethod)
+            if (!isGeneratedPdbMethod && !skipSyntheticExternalDependencies)
             {
                 if (!string.IsNullOrEmpty(decodedSig.Value.ReturnType) && decodedSig.Value.ReturnType != "void")
                 {
@@ -1287,9 +1318,12 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
 
                 if (!isGeneratedPdbMethod)
                 {
-                    foreach (var (token, depKind) in ilResult.References)
+                    if (!skipSyntheticExternalDependencies)
                     {
-                        ResolveAndRecordIlToken(reader, typeId, token, depKind, edgeLoc, ctx);
+                        foreach (var (token, depKind) in ilResult.References)
+                        {
+                            ResolveAndRecordIlToken(reader, typeId, token, depKind, edgeLoc, ctx);
+                        }
                     }
                 }
                 else
@@ -1339,8 +1373,6 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
             localCalls.UnionWith(nameFolded.LocalMethods);
         }
 
-        var isRecordBoilerplate = typeKind == ModelTypeKind.Record && RecordBoilerplateMethods.Contains(mName);
-        var isCompilerGeneratedMethod = HasCompilerGeneratedAttribute(reader, md.GetCustomAttributes());
         var ctorParamCount = isCtor ? (decodedSig?.ParameterTypes.Length ?? 0) : 0;
         var isCompilerSynthesizedCtor = isCtor && ctorParamCount == 0 && methodLoc is null &&
             ilByteLength is > 0 and <= 8 && localFields.Count == 0 && localCalls.Count == 0;
@@ -1433,13 +1465,13 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
 
             var mMeta = new Dictionary<string, string>(StringComparer.Ordinal)
             {
-                ["containingType"] = typeId,
-                ["methodKind"] = isCctor ? "StaticConstructor" : isCtor ? "Constructor" : "Ordinary",
-                ["outputKind"] = outputKind
+                [MetadataKeys.ContainingType] = typeId,
+                [MetadataKeys.MethodKind] = isCctor ? "StaticConstructor" : isCtor ? "Constructor" : "Ordinary",
+                [MetadataKeys.OutputKind] = outputKind
             };
             if (isDelegateInvoke) mMeta["isDelegateInvoke"] = "true";
-            if (mAttrs.Count > 0) mMeta["attributes"] = string.Join(",", mAttrs);
-            if (mName is "Main" or "<Main>$" && md.Attributes.HasFlag(MethodAttributes.Static)) mMeta["isEntryPointMain"] = "true";
+            if (mAttrs.Count > 0) mMeta[MetadataKeys.Attributes] = string.Join(",", mAttrs);
+            if (mName is "Main" or "<Main>$" && md.Attributes.HasFlag(MethodAttributes.Static)) mMeta[MetadataKeys.IsEntryPointMain] = "true";
             if (isCtor && ctorParamCount == 0 && ilByteLength is > 0 and <= 8 && localFields.Count == 0 && localCalls.Count == 0)
             {
                 mMeta["isEmptyConstructor"] = "true";
@@ -1448,7 +1480,7 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
             string? resolvedBaseOverrideMethodId = null;
             if (isOverride)
             {
-                mMeta["isOverride"] = "true";
+                mMeta[MetadataKeys.IsOverride] = "true";
                 var isObjectVirtual = (mName == "ToString" && methodParamCount == 0) ||
                                       (mName == "GetHashCode" && methodParamCount == 0) ||
                                       (mName == "Equals" && methodParamCount == 1) ||
@@ -1459,12 +1491,12 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
                     var baseLookupId = ResolveTypeForMethodLookup(baseTypeFormattedId);
                     ctx.MethodIdsBySimpleKey.TryGetValue((baseLookupId, mName, methodGenCount, methodParamCount), out resolvedBaseOverrideMethodId);
                 }
-                mMeta["implementsExternalContract"] = (isObjectVirtual || !isBaseInSolution) ? "true" : "false";
+                mMeta[MetadataKeys.ImplementsExternalContract] = (isObjectVirtual || !isBaseInSolution) ? "true" : "false";
             }
 
             if (isExplicitInterfaceImpl || isImplicitInterfaceImpl)
             {
-                mMeta["implementsInterface"] = "true";
+                mMeta[MetadataKeys.ImplementsInterface] = "true";
                 bool isExternalContract;
                 if (isExplicitInterfaceImpl && !string.IsNullOrEmpty(explicitImplInterface))
                 {
@@ -1474,9 +1506,9 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
                 {
                     isExternalContract = !matchesInSolutionInterface && hasExternalInterfaces;
                 }
-                if (isExternalContract || !mMeta.ContainsKey("implementsExternalContract"))
+                if (isExternalContract || !mMeta.ContainsKey(MetadataKeys.ImplementsExternalContract))
                 {
-                    mMeta["implementsExternalContract"] = isExternalContract ? "true" : "false";
+                    mMeta[MetadataKeys.ImplementsExternalContract] = isExternalContract ? "true" : "false";
                 }
             }
 
@@ -1686,26 +1718,26 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
     {
         var meta = new Dictionary<string, string>(StringComparer.Ordinal)
         {
-            ["maxMethodComplexity"] = stats.MaxMethodCc.ToString(),
-            ["outputKind"] = outputKind,
+            [MetadataKeys.MaxMethodComplexity] = stats.MaxMethodCc.ToString(),
+            [MetadataKeys.OutputKind] = outputKind,
             ["extractor"] = "IL"
         };
-        if (typeAttrNames.Count > 0) meta["attributes"] = string.Join(",", typeAttrNames);
-        if (baseTypesList.Count > 0) meta["baseTypes"] = string.Join(";", baseTypesList.Distinct(StringComparer.Ordinal));
+        if (typeAttrNames.Count > 0) meta[MetadataKeys.Attributes] = string.Join(",", typeAttrNames);
+        if (baseTypesList.Count > 0) meta[MetadataKeys.BaseTypes] = string.Join(";", baseTypesList.Distinct(StringComparer.Ordinal));
         if (!isAbstract && !isStatic && typeKind is ModelTypeKind.Class or ModelTypeKind.Struct or ModelTypeKind.Record)
         {
-            meta["ctorParamTypes"] = stats.BestCtorParams ?? string.Empty;
+            meta[MetadataKeys.CtorParamTypes] = stats.BestCtorParams ?? string.Empty;
         }
-        if (stats.HasEntryPoint) meta["isEntryPointMain"] = "true";
-        if (methodAttrNames.Any(IsTestAttributeName)) meta["hasTestMethods"] = "true";
-        if (methodAttrNames.Any(IsBenchmarkAttributeName)) meta["hasBenchmarkMethods"] = "true";
-        if (methodAttrNames.Any(IsEndpointAttributeName)) meta["hasEndpointMethods"] = "true";
+        if (stats.HasEntryPoint) meta[MetadataKeys.IsEntryPointMain] = "true";
+        if (methodAttrNames.Any(IsTestAttributeName)) meta[MetadataKeys.HasTestMethods] = "true";
+        if (methodAttrNames.Any(IsBenchmarkAttributeName)) meta[MetadataKeys.HasBenchmarkMethods] = "true";
+        if (methodAttrNames.Any(IsEndpointAttributeName)) meta[MetadataKeys.HasEndpointMethods] = "true";
         if (isSyntheticTopLevel)
         {
-            meta["isSynthetic"] = "true";
-            meta["syntheticKind"] = "compilationUnit";
+            meta[MetadataKeys.IsSynthetic] = "true";
+            meta[MetadataKeys.SyntheticKind] = "compilationUnit";
         }
-        if (isDataType) meta["isDataType"] = "true";
+        if (isDataType) meta[MetadataKeys.IsDataType] = "true";
         return meta;
     }
 
@@ -1839,19 +1871,6 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
                     var md = reader.GetMethodDefinition((MethodDefinitionHandle)token);
                     var declId = MetadataNameFormatter.FormatTypeDefinition(reader, md.GetDeclaringType());
                     RecordTypeEdge(sourceTypeId, declId, kind, location, ctx);
-                    try
-                    {
-                        var sig = md.DecodeSignature(new SignatureTypeProvider(), null);
-                        if (!string.IsNullOrEmpty(sig.ReturnType) && sig.ReturnType != "void")
-                        {
-                            RecordFormattedTypeWithGenericArgs(sourceTypeId, sig.ReturnType, DependencyKind.TypeReference, location, ctx);
-                        }
-                        foreach (var pType in sig.ParameterTypes)
-                        {
-                            RecordFormattedTypeWithGenericArgs(sourceTypeId, pType, DependencyKind.TypeReference, location, ctx);
-                        }
-                    }
-                    catch { }
                     break;
                 }
 
@@ -1874,27 +1893,6 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
                     var mr = reader.GetMemberReference((MemberReferenceHandle)token);
                     var parentId = MetadataNameFormatter.FormatEntityHandleType(reader, mr.Parent);
                     RecordFormattedTypeWithGenericArgs(sourceTypeId, parentId, kind, location, ctx);
-                    try
-                    {
-                        if (mr.GetKind() == MemberReferenceKind.Method)
-                        {
-                            var sig = mr.DecodeMethodSignature(new SignatureTypeProvider(), null);
-                            if (!string.IsNullOrEmpty(sig.ReturnType) && sig.ReturnType != "void")
-                            {
-                                RecordFormattedTypeWithGenericArgs(sourceTypeId, sig.ReturnType, DependencyKind.TypeReference, location, ctx);
-                            }
-                            foreach (var pType in sig.ParameterTypes)
-                            {
-                                RecordFormattedTypeWithGenericArgs(sourceTypeId, pType, DependencyKind.TypeReference, location, ctx);
-                            }
-                        }
-                        else if (mr.GetKind() == MemberReferenceKind.Field)
-                        {
-                            var fType = mr.DecodeFieldSignature(new SignatureTypeProvider(), null);
-                            RecordFormattedTypeWithGenericArgs(sourceTypeId, fType, DependencyKind.TypeReference, location, ctx);
-                        }
-                    }
-                    catch { }
                     break;
                 }
 
@@ -2106,6 +2104,123 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
                 cursor = enclosing;
             }
         }
+        else if (!string.Equals(sourceTypeId, normalized, StringComparison.Ordinal) &&
+                 IsExternalDependencyCandidate(sourceTypeId, normalized, kind))
+        {
+            var externalName = TypeNameNormalizer.NormalizeGenericPlaceholders(normalized);
+            var key = (sourceTypeId, externalName, kind);
+            if (!ctx.ExternalDependencies.TryGetValue(key, out var existingLocation) ||
+                (existingLocation is null && location is not null))
+            {
+                ctx.ExternalDependencies[key] = existingLocation ?? location;
+            }
+        }
+    }
+
+    private static readonly HashSet<string> CompilerSynthesizedAttributes = new(StringComparer.Ordinal)
+    {
+        "System.Runtime.CompilerServices.CompilerGeneratedAttribute",
+        "System.Runtime.CompilerServices.EmbeddedAttribute",
+        "System.Runtime.CompilerServices.ExtensionAttribute",
+        "System.Runtime.CompilerServices.IsReadOnlyAttribute",
+        "System.Runtime.CompilerServices.IsByRefLikeAttribute",
+        "System.Runtime.CompilerServices.NullableAttribute",
+        "System.Runtime.CompilerServices.NullableContextAttribute",
+        "System.Runtime.CompilerServices.NullablePublicOnlyAttribute",
+        "System.Runtime.CompilerServices.ParamCollectionAttribute",
+        "System.Runtime.CompilerServices.RefSafetyRulesAttribute",
+        "System.Runtime.CompilerServices.RequiresLocationAttribute",
+        "System.Runtime.CompilerServices.ScopedRefAttribute",
+        "System.Runtime.CompilerServices.AsyncStateMachineAttribute",
+        "System.Runtime.CompilerServices.IteratorStateMachineAttribute",
+        "System.Runtime.CompilerServices.AsyncIteratorStateMachineAttribute"
+    };
+
+    private static readonly HashSet<string> IgnoredExternalBclTypes = new(StringComparer.Ordinal)
+    {
+        "System.Object", "System.Void", "System.Boolean", "System.Char", "System.SByte", "System.Byte",
+        "System.Int16", "System.UInt16", "System.Int32", "System.UInt32", "System.Int64", "System.UInt64",
+        "System.Single", "System.Double", "System.Decimal", "System.String", "System.IntPtr", "System.UIntPtr",
+        "System.Array", "System.ValueType", "System.Enum", "System.Delegate", "System.MulticastDelegate"
+    };
+
+    private static readonly string[] IgnoredCompilerPlumbingPrefixes =
+    [
+        "System.Runtime.CompilerServices.AsyncTaskMethodBuilder",
+        "System.Runtime.CompilerServices.AsyncVoidMethodBuilder",
+        "System.Runtime.CompilerServices.TaskAwaiter",
+        "System.Runtime.CompilerServices.ValueTaskAwaiter",
+        "System.Runtime.CompilerServices.ConfiguredTaskAwaitable",
+        "System.Runtime.CompilerServices.YieldAwaitable",
+        "System.Runtime.CompilerServices.IAsyncStateMachine",
+        "System.Runtime.CompilerServices.AsyncStateMachineAttribute",
+        "System.Runtime.CompilerServices.IteratorStateMachineAttribute",
+        "System.Runtime.CompilerServices.AsyncIteratorStateMachineAttribute"
+    ];
+
+    private static readonly HashSet<string> IgnoredExternalDelegateNames = new(StringComparer.Ordinal)
+    {
+        "System.Threading.WaitCallback",
+        "System.Threading.WaitOrTimerCallback",
+        "System.Threading.TimerCallback",
+        "System.Threading.ThreadStart",
+        "System.Threading.ParameterizedThreadStart",
+        "System.Threading.ContextCallback",
+        "System.Threading.SendOrPostCallback",
+        "System.Threading.IOCompletionCallback",
+        "System.AsyncCallback",
+        "System.ResolveEventHandler",
+        "System.IO.FileSystemEventHandler",
+        "System.IO.RenamedEventHandler",
+        "System.IO.ErrorEventHandler"
+    };
+
+    private static bool IsExternalDependencyCandidate(string sourceId, string targetName, DependencyKind kind)
+    {
+        if (string.IsNullOrWhiteSpace(sourceId) ||
+            sourceId.StartsWith("project:", StringComparison.Ordinal) ||
+            string.IsNullOrWhiteSpace(targetName) ||
+            targetName.StartsWith("project:", StringComparison.Ordinal) ||
+            targetName.Contains("::", StringComparison.Ordinal) ||
+            !targetName.Contains('.', StringComparison.Ordinal) ||
+            targetName.StartsWith('<') ||
+            targetName.StartsWith("__", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        if (IgnoredExternalBclTypes.Contains(targetName))
+        {
+            return false;
+        }
+
+        if (kind == DependencyKind.Attribute && CompilerSynthesizedAttributes.Contains(targetName))
+        {
+            return false;
+        }
+
+        if (IgnoredExternalDelegateNames.Contains(targetName) ||
+            targetName.StartsWith("System.Action", StringComparison.Ordinal) ||
+            targetName.StartsWith("System.Func", StringComparison.Ordinal) ||
+            targetName.StartsWith("System.Predicate", StringComparison.Ordinal) ||
+            targetName.StartsWith("System.Comparison", StringComparison.Ordinal) ||
+            targetName.StartsWith("System.EventHandler", StringComparison.Ordinal) ||
+            targetName.StartsWith("System.Converter", StringComparison.Ordinal) ||
+            (targetName.StartsWith("System.", StringComparison.Ordinal) &&
+             targetName.EndsWith("EventHandler", StringComparison.Ordinal)))
+        {
+            return false;
+        }
+
+        foreach (var prefix in IgnoredCompilerPlumbingPrefixes)
+        {
+            if (targetName.StartsWith(prefix, StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private static List<string> CollectCustomAttributes(
@@ -5178,6 +5293,7 @@ public sealed class MetadataCodeGraphExtractor : ICodeGraphExtractor
         public List<string> CurrentInternalRefs { get; set; } = [];
         public List<CodeNode> Nodes { get; } = [];
         public Dictionary<(string From, string To, DependencyKind Kind), (int Weight, SourceLocation? Location)> EdgeAggregator { get; } = [];
+        public Dictionary<(string From, string Target, DependencyKind Kind), SourceLocation?> ExternalDependencies { get; } = [];
         public List<ModelProjectInfo> ProjectInfos { get; } = [];
         public HashSet<string> NamespacesSeen { get; } = new(StringComparer.Ordinal);
         public HashSet<string> AssemblyAttrReferencedTypes { get; } = new(StringComparer.Ordinal);

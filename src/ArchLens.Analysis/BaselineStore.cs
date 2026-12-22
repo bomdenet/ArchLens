@@ -15,6 +15,7 @@ public static class BaselineStore
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        PropertyNameCaseInsensitive = true,
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
         WriteIndented = false,
         Converters = { new JsonStringEnumConverter(JsonNamingPolicy.CamelCase) }
@@ -53,7 +54,10 @@ public static class BaselineStore
             LoadStatus: snapshot.Graph.LoadStatus,
             ExcludedTestProjectCount: snapshot.Graph.ExcludedTestProjectCount,
             MethodsIncluded: snapshot.Graph.MethodsIncluded,
-            RuleConfigurationFingerprint: snapshot.RuleConfigurationFingerprint);
+            RuleConfigurationFingerprint: snapshot.RuleConfigurationFingerprint,
+            ExternalDependencies: snapshot.Graph.ExternalDependencies.Count > 0
+                ? snapshot.Graph.ExternalDependencies.ToList()
+                : null);
 
         var json = JsonSerializer.Serialize(dto, JsonOptions);
         File.WriteAllText(fullPath, json);
@@ -159,6 +163,27 @@ public static class BaselineStore
             throw new InvalidDataException($"Invalid baseline JSON in '{fullPath}': every analyzerDiagnostic entry must define non-empty 'id' and 'message'.");
         }
 
+        if (dto.ExternalDependencies is not null)
+        {
+            foreach (var dependency in dto.ExternalDependencies)
+            {
+                if (dependency is null ||
+                    string.IsNullOrWhiteSpace(dependency.FromNodeId) ||
+                    string.IsNullOrWhiteSpace(dependency.TargetFullName))
+                {
+                    throw new InvalidDataException($"Invalid baseline JSON in '{fullPath}': every externalDependency entry must define non-empty 'fromNodeId' and 'targetFullName'.");
+                }
+                if (!Enum.IsDefined(dependency.Kind))
+                {
+                    throw new InvalidDataException($"Invalid baseline JSON in '{fullPath}': externalDependency '{dependency.FromNodeId}' -> '{dependency.TargetFullName}' contains an undefined 'kind' value.");
+                }
+                if (!nodeIds.Contains(dependency.FromNodeId))
+                {
+                    throw new InvalidDataException($"Invalid baseline JSON in '{fullPath}': externalDependency '{dependency.FromNodeId}' -> '{dependency.TargetFullName}' references a node ID not present in 'nodes'.");
+                }
+            }
+        }
+
         var graph = new CodeGraph(
             rootPath: dto.RootPath ?? string.Empty,
             nodes: dto.Nodes,
@@ -169,7 +194,8 @@ public static class BaselineStore
             analyzerDiagnostics: dto.AnalyzerDiagnostics ?? [],
             loadStatus: dto.LoadStatus,
             excludedTestProjectCount: dto.ExcludedTestProjectCount,
-            methodsIncluded: dto.MethodsIncluded);
+            methodsIncluded: dto.MethodsIncluded,
+            externalDependencies: dto.ExternalDependencies);
 
         return new ArchitectureSnapshot(
             SnapshotId: dto.SnapshotId,
@@ -222,9 +248,9 @@ public static class BaselineStore
         }
 
         var baseHasTests = baseline.Graph.GetNodes(NodeKind.Project)
-            .Any(p => EntryPointDetectors.HasMetadataFlag(p, "isTestProject") || EntryPointDetectors.HasMetadataFlag(p, "isTestSupportProject"));
+            .Any(p => EntryPointDetectors.HasMetadataFlag(p, MetadataKeys.IsTestProject) || EntryPointDetectors.HasMetadataFlag(p, MetadataKeys.IsTestSupportProject));
         var currHasTests = current.Graph.GetNodes(NodeKind.Project)
-            .Any(p => EntryPointDetectors.HasMetadataFlag(p, "isTestProject") || EntryPointDetectors.HasMetadataFlag(p, "isTestSupportProject"));
+            .Any(p => EntryPointDetectors.HasMetadataFlag(p, MetadataKeys.IsTestProject) || EntryPointDetectors.HasMetadataFlag(p, MetadataKeys.IsTestSupportProject));
         if (baseHasTests != currHasTests ||
             (baseline.Graph.ExcludedTestProjectCount > 0 && current.Graph.ExcludedTestProjectCount == 0 && currHasTests) ||
             (current.Graph.ExcludedTestProjectCount > 0 && baseline.Graph.ExcludedTestProjectCount == 0 && baseHasTests))
@@ -283,7 +309,8 @@ public static class BaselineStore
     {
         "version", "snapshotId", "targetPath", "capturedAt", "rootPath",
         "nodes", "edges", "projects", "diRegistrations", "analyzerDiagnostics",
-        "loadStatus", "excludedTestProjectCount", "methodsIncluded", "ruleConfigurationFingerprint"
+        "loadStatus", "excludedTestProjectCount", "methodsIncluded", "ruleConfigurationFingerprint",
+        "externalDependencies"
     };
 
     private static void ValidateRawBaselineJson(string json, string fullPath, bool rejectExtraTopLevelKeys)
@@ -336,6 +363,18 @@ public static class BaselineStore
                     if (item.ValueKind == JsonValueKind.Object && !TryGetPropertyCaseInsensitive(item, "kind", out _))
                     {
                         throw new InvalidDataException($"Invalid baseline JSON in '{fullPath}': every edge entry must explicitly specify 'kind'.");
+                    }
+                }
+            }
+
+            if (TryGetPropertyCaseInsensitive(doc.RootElement, "externalDependencies", out var externalDepsEl) &&
+                externalDepsEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in externalDepsEl.EnumerateArray())
+                {
+                    if (item.ValueKind == JsonValueKind.Object && !TryGetPropertyCaseInsensitive(item, "kind", out _))
+                    {
+                        throw new InvalidDataException($"Invalid baseline JSON in '{fullPath}': every externalDependency entry must explicitly specify 'kind'.");
                     }
                 }
             }
@@ -432,5 +471,6 @@ public static class BaselineStore
         GraphLoadStatus? LoadStatus = null,
         int ExcludedTestProjectCount = 0,
         bool MethodsIncluded = false,
-        string? RuleConfigurationFingerprint = null);
+        string? RuleConfigurationFingerprint = null,
+        List<ExternalDependency>? ExternalDependencies = null);
 }

@@ -994,7 +994,7 @@ internal static partial class McpResponseFormatter
         var outTrunc = safeOutOffset + outPaged.Count < report.OutgoingDependencies.Count;
         var inTrunc = safeInOffset + inPaged.Count < report.IncomingDependents.Count;
 
-        var isSynthetic = node.Metadata?.TryGetValue("isSynthetic", out var syn) == true &&
+        var isSynthetic = node.Metadata?.TryGetValue(MetadataKeys.IsSynthetic, out var syn) == true &&
                           syn.Equals("true", StringComparison.OrdinalIgnoreCase);
 
         object? typeMethods = null;
@@ -1037,7 +1037,7 @@ internal static partial class McpResponseFormatter
             ["accessibility"] = node.Accessibility,
             ["isAbstract"] = node.IsAbstract ? true : null,
             ["isStatic"] = node.IsStatic ? true : null,
-            ["isSynthetic"] = isSynthetic ? true : null,
+            [MetadataKeys.IsSynthetic] = isSynthetic ? true : null,
             ["location"] = node.Location?.ToShortString(),
             ["lineCount"] = node.LineCount,
             ["memberCount"] = node.MemberCount > 0 ? node.MemberCount : null,
@@ -1055,7 +1055,7 @@ internal static partial class McpResponseFormatter
                 customMetrics = m.CustomMetrics
             },
             ["methods"] = typeMethods,
-            ["lcom4Clusters"] = lcom4Clusters,
+            [MetadataKeys.Lcom4Clusters] = lcom4Clusters,
             ["outgoingCount"] = report.OutgoingDependencies.Count,
             ["incomingCount"] = report.IncomingDependents.Count,
             ["offset"] = safeOutOffset > 0 ? safeOutOffset : null,
@@ -1079,7 +1079,7 @@ internal static partial class McpResponseFormatter
         {
             ["isAbstract"] = node.IsAbstract,
             ["isStatic"] = node.IsStatic,
-            ["isSynthetic"] = isSynthetic,
+            [MetadataKeys.IsSynthetic] = isSynthetic,
             ["memberCount"] = node.MemberCount,
             ["constructorParameterCount"] = node.ConstructorParameterCount,
             ["offset"] = safeOutOffset,
@@ -1308,8 +1308,8 @@ internal static partial class McpResponseFormatter
             case "god_class" or "godclass":
                 d["godClassScore"] = ArchitectureAnalyzerService.ComputeGodClassScore(m);
                 d["cyclomaticComplexity"] = m.CyclomaticComplexity;
-                d["maxMethodComplexity"] = m.MaxMethodComplexity;
-                if (!string.IsNullOrWhiteSpace(m.PeakComplexityMethodName)) d["peakComplexityMethod"] = m.PeakComplexityMethodName;
+                d[MetadataKeys.MaxMethodComplexity] = m.MaxMethodComplexity;
+                if (!string.IsNullOrWhiteSpace(m.PeakComplexityMethodName)) d[MetadataKeys.PeakComplexityMethod] = m.PeakComplexityMethodName;
                 d["efferentCoupling"] = m.EfferentCoupling;
                 break;
             case "cognitive" or "cognitive_complexity":
@@ -1323,7 +1323,7 @@ internal static partial class McpResponseFormatter
                     {
                         d["maxMethodCognitive"] = m.MaxMethodCognitiveComplexity;
                         d["cognitive"] = m.CognitiveComplexity;
-                        if (!string.IsNullOrWhiteSpace(m.PeakCognitiveMethodName)) d["peakCognitiveMethod"] = m.PeakCognitiveMethodName;
+                        if (!string.IsNullOrWhiteSpace(m.PeakCognitiveMethodName)) d[MetadataKeys.PeakCognitiveMethod] = m.PeakCognitiveMethodName;
                     }
                 }
                 break;
@@ -1334,7 +1334,7 @@ internal static partial class McpResponseFormatter
                     if (!isMethod)
                     {
                         d["maxMethodCognitive"] = m.MaxMethodCognitiveComplexity;
-                        if (!string.IsNullOrWhiteSpace(m.PeakCognitiveMethodName)) d["peakCognitiveMethod"] = m.PeakCognitiveMethodName;
+                        if (!string.IsNullOrWhiteSpace(m.PeakCognitiveMethodName)) d[MetadataKeys.PeakCognitiveMethod] = m.PeakCognitiveMethodName;
                     }
                 }
                 break;
@@ -1368,8 +1368,8 @@ internal static partial class McpResponseFormatter
                 }
                 else
                 {
-                    d["maxMethodComplexity"] = m.MaxMethodComplexity;
-                    if (!string.IsNullOrWhiteSpace(m.PeakComplexityMethodName)) d["peakComplexityMethod"] = m.PeakComplexityMethodName;
+                    d[MetadataKeys.MaxMethodComplexity] = m.MaxMethodComplexity;
+                    if (!string.IsNullOrWhiteSpace(m.PeakComplexityMethodName)) d[MetadataKeys.PeakComplexityMethod] = m.PeakComplexityMethodName;
                 }
                 break;
             case "ctor" or "constructor_params":
@@ -1380,8 +1380,8 @@ internal static partial class McpResponseFormatter
                 d["cyclomaticComplexity"] = m.CyclomaticComplexity;
                 if (!isMethod)
                 {
-                    d["maxMethodComplexity"] = m.MaxMethodComplexity;
-                    if (!string.IsNullOrWhiteSpace(m.PeakComplexityMethodName)) d["peakComplexityMethod"] = m.PeakComplexityMethodName;
+                    d[MetadataKeys.MaxMethodComplexity] = m.MaxMethodComplexity;
+                    if (!string.IsNullOrWhiteSpace(m.PeakComplexityMethodName)) d[MetadataKeys.PeakComplexityMethod] = m.PeakComplexityMethodName;
                 }
                 break;
             case "complexity" or "cyclomatic" or "cyclomatic_complexity":
@@ -1391,9 +1391,9 @@ internal static partial class McpResponseFormatter
                 }
                 else
                 {
-                    d["maxMethodComplexity"] = m.MaxMethodComplexity;
+                    d[MetadataKeys.MaxMethodComplexity] = m.MaxMethodComplexity;
                     d["cyclomaticComplexity"] = m.CyclomaticComplexity;
-                    if (!string.IsNullOrWhiteSpace(m.PeakComplexityMethodName)) d["peakComplexityMethod"] = m.PeakComplexityMethodName;
+                    if (!string.IsNullOrWhiteSpace(m.PeakComplexityMethodName)) d[MetadataKeys.PeakComplexityMethod] = m.PeakComplexityMethodName;
                 }
                 break;
             default:
@@ -1407,9 +1407,9 @@ internal static partial class McpResponseFormatter
                 }
                 else
                 {
-                    d["maxMethodComplexity"] = m.MaxMethodComplexity;
+                    d[MetadataKeys.MaxMethodComplexity] = m.MaxMethodComplexity;
                     d["cyclomaticComplexity"] = m.CyclomaticComplexity;
-                    if (!string.IsNullOrWhiteSpace(m.PeakComplexityMethodName)) d["peakComplexityMethod"] = m.PeakComplexityMethodName;
+                    if (!string.IsNullOrWhiteSpace(m.PeakComplexityMethodName)) d[MetadataKeys.PeakComplexityMethod] = m.PeakComplexityMethodName;
                 }
                 break;
         }
@@ -1431,16 +1431,16 @@ internal static partial class McpResponseFormatter
         d["cyclomaticComplexity"] = m.CyclomaticComplexity;
         if (!isMethod)
         {
-            d["maxMethodComplexity"] = m.MaxMethodComplexity;
-            if (!string.IsNullOrWhiteSpace(m.PeakComplexityMethodName)) d["peakComplexityMethod"] = m.PeakComplexityMethodName;
+            d[MetadataKeys.MaxMethodComplexity] = m.MaxMethodComplexity;
+            if (!string.IsNullOrWhiteSpace(m.PeakComplexityMethodName)) d[MetadataKeys.PeakComplexityMethod] = m.PeakComplexityMethodName;
         }
         if (!isApproximate)
         {
             d["cognitiveComplexity"] = m.CognitiveComplexity;
             if (!isMethod)
             {
-                d["maxMethodCognitiveComplexity"] = m.MaxMethodCognitiveComplexity;
-                if (!string.IsNullOrWhiteSpace(m.PeakCognitiveMethodName)) d["peakCognitiveMethod"] = m.PeakCognitiveMethodName;
+                d[MetadataKeys.MaxMethodCognitiveComplexity] = m.MaxMethodCognitiveComplexity;
+                if (!string.IsNullOrWhiteSpace(m.PeakCognitiveMethodName)) d[MetadataKeys.PeakCognitiveMethod] = m.PeakCognitiveMethodName;
             }
         }
         if (!isMethod)
@@ -1468,8 +1468,8 @@ internal static partial class McpResponseFormatter
     private static readonly HashSet<string> ValidInspectSymbolFields = new(StringComparer.OrdinalIgnoreCase)
     {
         "all", "id", "name", "kind", "typeKind", "project", "namespace", "accessibility",
-        "isAbstract", "isStatic", "isSynthetic", "location", "lineCount", "memberCount",
-        "constructorParameterCount", "metrics", "methods", "lcom4Clusters", "outgoingCount", "incomingCount",
+        "isAbstract", "isStatic", MetadataKeys.IsSynthetic, "location", "lineCount", "memberCount",
+        "constructorParameterCount", "metrics", "methods", MetadataKeys.Lcom4Clusters, "outgoingCount", "incomingCount",
         "offset", "incomingOffset", "outgoingDependencies", "incomingDependents",
         "outgoingTruncated", "incomingTruncated", "nextOffset", "incomingNextOffset",
         "truncated", "loadStatus"
@@ -1540,11 +1540,11 @@ internal static partial class McpResponseFormatter
                 case "abstractness": if (m.Abstractness.HasValue) d["abstractness"] = m.Abstractness.Value; break;
                 case "distance" or "distancefrommainsequence": if (m.DistanceFromMainSequence.HasValue) d["distanceFromMainSequence"] = m.DistanceFromMainSequence.Value; break;
                 case "cc" or "complexity" or "cyclomaticcomplexity": d["cyclomaticComplexity"] = m.CyclomaticComplexity; break;
-                case "maxcc" or "maxmethodcomplexity": d["maxMethodComplexity"] = m.MaxMethodComplexity; break;
+                case "maxcc" or "maxmethodcomplexity": d[MetadataKeys.MaxMethodComplexity] = m.MaxMethodComplexity; break;
                 case "cognitive" or "cognitivecomplexity": if (!isApproximate) d["cognitiveComplexity"] = m.CognitiveComplexity; break;
-                case "maxcognitive" or "maxmethodcognitive" or "maxmethodcognitivecomplexity": if (!isApproximate) d["maxMethodCognitiveComplexity"] = m.MaxMethodCognitiveComplexity; break;
-                case "peakcomplexitymethod": if (!string.IsNullOrWhiteSpace(m.PeakComplexityMethodName)) d["peakComplexityMethod"] = m.PeakComplexityMethodName; break;
-                case "peakcognitivemethod": if (!isApproximate && !string.IsNullOrWhiteSpace(m.PeakCognitiveMethodName)) d["peakCognitiveMethod"] = m.PeakCognitiveMethodName; break;
+                case "maxcognitive" or "maxmethodcognitive" or "maxmethodcognitivecomplexity": if (!isApproximate) d[MetadataKeys.MaxMethodCognitiveComplexity] = m.MaxMethodCognitiveComplexity; break;
+                case "peakcomplexitymethod": if (!string.IsNullOrWhiteSpace(m.PeakComplexityMethodName)) d[MetadataKeys.PeakComplexityMethod] = m.PeakComplexityMethodName; break;
+                case "peakcognitivemethod": if (!isApproximate && !string.IsNullOrWhiteSpace(m.PeakCognitiveMethodName)) d[MetadataKeys.PeakCognitiveMethod] = m.PeakCognitiveMethodName; break;
                 case "lcom4": d["lcom4"] = m.Lcom4; break;
                 case "lines" or "loc" or "linecount": d["lineCount"] = m.LineCount; break;
                 case "ctor" or "constructorparams" or "constructorparametercount": d["constructorParameterCount"] = m.ConstructorParameterCount; break;

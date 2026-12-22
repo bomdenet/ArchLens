@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Xml.Linq;
 using ArchLens.Model;
 using Microsoft.CodeAnalysis;
@@ -29,13 +30,53 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
             ? StringComparison.OrdinalIgnoreCase
             : StringComparison.Ordinal;
 
+    public const int DefaultMaxWarmSessions = 4;
+    public static readonly TimeSpan DefaultWarmSessionIdleTimeout = TimeSpan.FromMinutes(30);
+
     private readonly bool _keepWorkspacesWarm;
+    private readonly int _maxWarmSessions;
+    private readonly TimeSpan _warmSessionIdleTimeout;
+    private readonly TimeProvider _timeProvider;
     private readonly ConcurrentDictionary<string, WarmWorkspaceSession> _warmSessions = new(PathKeyComparer);
+    private long _warmSessionAccessSequence;
     private int _disposed;
 
-    public RoslynCodeGraphExtractor(bool keepWorkspacesWarm = true)
+    public RoslynCodeGraphExtractor(
+        bool keepWorkspacesWarm = true,
+        int maxWarmSessions = DefaultMaxWarmSessions,
+        TimeSpan? warmSessionIdleTimeout = null,
+        TimeProvider? timeProvider = null)
     {
+        if (maxWarmSessions < 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxWarmSessions), "At least one warm session must be allowed.");
+        }
+
         _keepWorkspacesWarm = keepWorkspacesWarm;
+        _maxWarmSessions = maxWarmSessions;
+        _warmSessionIdleTimeout = warmSessionIdleTimeout ?? DefaultWarmSessionIdleTimeout;
+        _timeProvider = timeProvider ?? TimeProvider.System;
+    }
+
+    /// <summary>Number of warm MSBuild workspace sessions currently retained.</summary>
+    public int WarmSessionCount => _warmSessions.Count;
+
+    internal void TouchWarmSession(string targetPath, ExtractionOptions? options = null)
+    {
+        try
+        {
+            var resolvedTarget = ResolveTargetFile(targetPath);
+            var warmKey = NormalizeWarmKey(resolvedTarget, options ?? new ExtractionOptions());
+            if (_warmSessions.TryGetValue(warmKey, out var session))
+            {
+                session.LastAccessSequence = Interlocked.Increment(ref _warmSessionAccessSequence);
+                session.LastAccessUtcTicks = _timeProvider.GetUtcNow().UtcTicks;
+            }
+        }
+        catch
+        {
+            // Warm-session access refresh is best-effort.
+        }
     }
 
     public string Name => "Roslyn";
@@ -121,6 +162,7 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
             var edges = edgeAggregator
                 .Select(kvp => new DependencyEdge(kvp.Key.From, kvp.Key.To, kvp.Key.Kind, kvp.Value.Location, kvp.Value.Weight))
                 .ToList();
+            var externalDependencies = SymbolDependencyExtractor.DrainExternalDependencies(edgeAggregator);
 
             var missingDeclaredProjects = FindMissingDeclaredSolutionProjects(resolvedTarget, options);
             var loadStatus = BuildRoslynLoadStatus(selectedProjects, compiled, diagnostics, razorComponentCount, missingDeclaredProjects, projectMetaByPath);
@@ -132,7 +174,11 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
                 var session = new WarmWorkspaceSession(
                     workspaces,
                     workspaces.Select(w => w.CurrentSolution).ToList(),
-                    projectMetaByPath);
+                    projectMetaByPath)
+                {
+                    LastAccessSequence = Interlocked.Increment(ref _warmSessionAccessSequence),
+                    LastAccessUtcTicks = _timeProvider.GetUtcNow().UtcTicks
+                };
 
                 WarmWorkspaceSession? oldSession = null;
                 _warmSessions.AddOrUpdate(
@@ -156,6 +202,7 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
                 else
                 {
                     keepWorkspacesAlive = true;
+                    TrimWarmSessions(excludeKey: warmKey);
                 }
             }
 
@@ -165,7 +212,8 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
                 excludedTestProjectCount: excludedTestCount,
                 methodsIncluded: options.IncludeMethods,
                 analyzersLoadedCount: analyzersLoadedCount,
-                availableAnalyzerCategories: availableAnalyzerCategories);
+                availableAnalyzerCategories: availableAnalyzerCategories,
+                externalDependencies: externalDependencies);
             if (options.IncludeAnalyzerDiagnostics)
             {
                 RoslynAnalyzerRunner.AttachRawBundle(graph, new CachedRawAnalyzerBundle(
@@ -204,6 +252,7 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
         var resolvedTarget = ResolveTargetFile(targetPath);
         var rootDir = previousSnapshot.Graph.RootPath;
         var warmKey = NormalizeWarmKey(resolvedTarget, options);
+        TrimWarmSessions();
 
         if (HasStructuralChange(changedFilePaths))
         {
@@ -229,6 +278,8 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
         // Fast path: update changed Documents directly inside the warm Roslyn Solution (ZERO MSBuild reload!)
         if (_warmSessions.TryGetValue(warmKey, out var warmSession) && warmSession.TryAcquire())
         {
+            warmSession.LastAccessSequence = Interlocked.Increment(ref _warmSessionAccessSequence);
+            warmSession.LastAccessUtcTicks = _timeProvider.GetUtcNow().UtcTicks;
             try
             {
                 var warmResult = await ExtractFromWarmWorkspaceAsync(
@@ -361,6 +412,10 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
                 mergedEdges.Add(new DependencyEdge(kvp.Key.From, kvp.Key.To, kvp.Key.Kind, kvp.Value.Location, kvp.Value.Weight));
             }
 
+            var mergedExternalDependencies = new List<ExternalDependency>(
+                previousSnapshot.Graph.ExternalDependencies.Where(d => preservedNodeIds.Contains(d.FromNodeId)));
+            mergedExternalDependencies.AddRange(SymbolDependencyExtractor.DrainExternalDependencies(edgeAggregator));
+
             var incrementalLoadStatus = BuildIncrementalLoadStatus(
                 previousSnapshot.Graph.LoadStatus, selectedDirty, compiledDirty, diagnostics, projectInfos, projectMetaByPath);
             var mergedDiagnostics = MergeIncrementalDiagnostics(
@@ -374,7 +429,8 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
                 excludedTestProjectCount: previousSnapshot.Graph.ExcludedTestProjectCount,
                 methodsIncluded: options.IncludeMethods,
                 analyzersLoadedCount: loadedCount,
-                availableAnalyzerCategories: availCats);
+                availableAnalyzerCategories: availCats,
+                externalDependencies: mergedExternalDependencies);
             if (options.IncludeAnalyzerDiagnostics && rawAnalyzerDiagnostics is not null &&
                 (unaffectedProjectSet.Count == 0 || RoslynAnalyzerRunner.TryGetRawBundle(previousSnapshot.Graph, out _)))
             {
@@ -2281,13 +2337,13 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
 
             var projMetadata = new Dictionary<string, string>(StringComparer.Ordinal)
             {
-                ["outputKind"] = outputKind
+                [MetadataKeys.OutputKind] = outputKind
             };
-            if (isTestProject) projMetadata["isTestProject"] = "true";
-            if (isTestSupportProject) projMetadata["isTestSupportProject"] = "true";
-            if (isReusableLibrary) projMetadata["isReusableLibrary"] = "true";
-            if (meta.PackAsTool) projMetadata["isPackAsTool"] = "true";
-            if (options.ScanTestReferences && !options.IncludeTestProjects) projMetadata["testReferencesScanned"] = "true";
+            if (isTestProject) projMetadata[MetadataKeys.IsTestProject] = "true";
+            if (isTestSupportProject) projMetadata[MetadataKeys.IsTestSupportProject] = "true";
+            if (isReusableLibrary) projMetadata[MetadataKeys.IsReusableLibrary] = "true";
+            if (meta.PackAsTool) projMetadata[MetadataKeys.IsPackAsTool] = "true";
+            if (options.ScanTestReferences && !options.IncludeTestProjects) projMetadata[MetadataKeys.TestReferencesScanned] = "true";
 
             nodes.Add(new CodeNode(
                 Id: $"project:{projectName}",
@@ -2421,12 +2477,12 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
                     if (assemblyAttrProjectsByTarget.TryGetValue(existing.Id, out var asmProjs) ||
                         assemblyAttrProjectsByTarget.TryGetValue(rawId, out asmProjs))
                     {
-                        MergeProvenance(EnsureMeta(), "referencedByAssemblyAttribute", "referencedByAssemblyAttributeBy", asmProjs);
+                        MergeProvenance(EnsureMeta(), MetadataKeys.ReferencedByAssemblyAttribute, "referencedByAssemblyAttributeBy", asmProjs);
                     }
                     if (minimalApiProjectsByTarget.TryGetValue(existing.Id, out var minProjs) ||
                         minimalApiProjectsByTarget.TryGetValue(rawId, out minProjs))
                     {
-                        MergeProvenance(EnsureMeta(), "isMinimalApiHandler", "isMinimalApiHandlerBy", minProjs);
+                        MergeProvenance(EnsureMeta(), MetadataKeys.IsMinimalApiHandler, "isMinimalApiHandlerBy", minProjs);
                     }
                     if (generatedCalledTypeProjects.TryGetValue(existing.Id, out var genProjs) ||
                         generatedCalledTypeProjects.TryGetValue(rawId, out genProjs))
@@ -2439,7 +2495,7 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
                     if (minimalApiProjectsByTarget.TryGetValue(existing.Id, out var minProjs) ||
                         minimalApiProjectsByTarget.TryGetValue(rawId, out minProjs))
                     {
-                        MergeProvenance(EnsureMeta(), "isMinimalApiHandler", "isMinimalApiHandlerBy", minProjs);
+                        MergeProvenance(EnsureMeta(), MetadataKeys.IsMinimalApiHandler, "isMinimalApiHandlerBy", minProjs);
                     }
                     if (generatedCalledMethodProjects.TryGetValue(existing.Id, out var genProjs) ||
                         generatedCalledMethodProjects.TryGetValue(rawId, out genProjs))
@@ -2451,7 +2507,7 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
                     {
                         var meta = EnsureMeta();
                         var combined = new HashSet<string>(StringComparer.Ordinal);
-                        if (meta.TryGetValue("calledFromMemberBodyBy", out var prev) && !string.IsNullOrWhiteSpace(prev))
+                        if (meta.TryGetValue(MetadataKeys.CalledFromMemberBodyBy, out var prev) && !string.IsNullOrWhiteSpace(prev))
                         {
                             foreach (var p in prev.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
                             {
@@ -2459,10 +2515,10 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
                             }
                         }
                         combined.UnionWith(bodyCallers);
-                        meta["calledFromMemberBodyBy"] = string.Join(";", combined);
+                        meta[MetadataKeys.CalledFromMemberBodyBy] = string.Join(";", combined);
                         if (existing.ContainingTypeId is not null && combined.Contains(existing.ContainingTypeId))
                         {
-                            meta["calledFromMemberBody"] = "true";
+                            meta[MetadataKeys.CalledFromMemberBody] = "true";
                         }
                     }
                 }
@@ -2500,21 +2556,21 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
                     var mergedMeta = existing.Metadata is not null
                         ? new Dictionary<string, string>(existing.Metadata, StringComparer.Ordinal)
                         : new Dictionary<string, string>(StringComparer.Ordinal);
-                    mergedMeta["isRazorComponent"] = "true";
+                    mergedMeta[MetadataKeys.IsRazorComponent] = "true";
                     if (comp.IsEntryPoint)
                     {
-                        mergedMeta["isUiEntryPoint"] = "true";
+                        mergedMeta[MetadataKeys.IsUiEntryPoint] = "true";
                     }
 
-                    var prevMaxCc = mergedMeta.TryGetValue("maxMethodComplexity", out var rawMaxCc) && int.TryParse(rawMaxCc, out var pmc) ? pmc : 0;
-                    var prevMaxCog = mergedMeta.TryGetValue("maxMethodCognitiveComplexity", out var rawMaxCog) && int.TryParse(rawMaxCog, out var pmcog) ? pmcog : 0;
-                    mergedMeta["maxMethodComplexity"] = Math.Max(prevMaxCc, codeStats.MaxMethodCyclomatic).ToString();
-                    mergedMeta["maxMethodCognitiveComplexity"] = Math.Max(prevMaxCog, codeStats.MaxMethodCognitive).ToString();
+                    var prevMaxCc = mergedMeta.TryGetValue(MetadataKeys.MaxMethodComplexity, out var rawMaxCc) && int.TryParse(rawMaxCc, out var pmc) ? pmc : 0;
+                    var prevMaxCog = mergedMeta.TryGetValue(MetadataKeys.MaxMethodCognitiveComplexity, out var rawMaxCog) && int.TryParse(rawMaxCog, out var pmcog) ? pmcog : 0;
+                    mergedMeta[MetadataKeys.MaxMethodComplexity] = Math.Max(prevMaxCc, codeStats.MaxMethodCyclomatic).ToString();
+                    mergedMeta[MetadataKeys.MaxMethodCognitiveComplexity] = Math.Max(prevMaxCog, codeStats.MaxMethodCognitive).ToString();
 
                     if (codeStats.Methods.Count > 0)
                     {
                         var mergedMethods = new List<MethodSummaryInfo>();
-                        if (mergedMeta.TryGetValue("topMethods", out var rawExistingTop) && !string.IsNullOrWhiteSpace(rawExistingTop))
+                        if (mergedMeta.TryGetValue(MetadataKeys.TopMethods, out var rawExistingTop) && !string.IsNullOrWhiteSpace(rawExistingTop))
                         {
                             try
                             {
@@ -2563,11 +2619,11 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
 
                     if (mergedLcom4 >= 2 && mergedClusters.Count >= 2)
                     {
-                        mergedMeta["lcom4Clusters"] = JsonSerializer.Serialize(mergedClusters);
+                        mergedMeta[MetadataKeys.Lcom4Clusters] = JsonSerializer.Serialize(mergedClusters);
                     }
                     else if (mergedLcom4 < 2)
                     {
-                        mergedMeta.Remove("lcom4Clusters");
+                        mergedMeta.Remove(MetadataKeys.Lcom4Clusters);
                     }
 
                     var effectiveLoc = existing.Location is { } exLoc && GeneratedCodeClassifier.IsRazorGeneratedFilePath(exLoc.FilePath)
@@ -2595,15 +2651,15 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
 
                 var compMeta = new Dictionary<string, string>(StringComparer.Ordinal)
                 {
-                    ["outputKind"] = comp.OutputKind,
-                    ["isRazorComponent"] = "true",
-                    ["baseTypes"] = "Microsoft.AspNetCore.Components.ComponentBase",
-                    ["maxMethodComplexity"] = codeStats.MaxMethodCyclomatic.ToString(),
-                    ["maxMethodCognitiveComplexity"] = codeStats.MaxMethodCognitive.ToString()
+                    [MetadataKeys.OutputKind] = comp.OutputKind,
+                    [MetadataKeys.IsRazorComponent] = "true",
+                    [MetadataKeys.BaseTypes] = "Microsoft.AspNetCore.Components.ComponentBase",
+                    [MetadataKeys.MaxMethodComplexity] = codeStats.MaxMethodCyclomatic.ToString(),
+                    [MetadataKeys.MaxMethodCognitiveComplexity] = codeStats.MaxMethodCognitive.ToString()
                 };
                 if (codeStats.Lcom4 >= 2 && codeStats.Lcom4Clusters is { Count: >= 2 })
                 {
-                    compMeta["lcom4Clusters"] = JsonSerializer.Serialize(codeStats.Lcom4Clusters);
+                    compMeta[MetadataKeys.Lcom4Clusters] = JsonSerializer.Serialize(codeStats.Lcom4Clusters);
                 }
                 if (codeStats.Methods.Count > 0)
                 {
@@ -2620,11 +2676,11 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
                 }
                 if (comp.IsEntryPoint)
                 {
-                    compMeta["isUiEntryPoint"] = "true";
+                    compMeta[MetadataKeys.IsUiEntryPoint] = "true";
                 }
-                if (directTestProjects.Contains(comp.ProjectName)) compMeta["isTestProject"] = "true";
-                if (testSupportProjects.Contains(comp.ProjectName)) compMeta["isTestSupportProject"] = "true";
-                if (reusableLibraryProjects.Contains(comp.ProjectName)) compMeta["isReusableLibrary"] = "true";
+                if (directTestProjects.Contains(comp.ProjectName)) compMeta[MetadataKeys.IsTestProject] = "true";
+                if (testSupportProjects.Contains(comp.ProjectName)) compMeta[MetadataKeys.IsTestSupportProject] = "true";
+                if (reusableLibraryProjects.Contains(comp.ProjectName)) compMeta[MetadataKeys.IsReusableLibrary] = "true";
 
                 nodes.Add(new CodeNode(
                     Id: comp.TypeId,
@@ -2683,24 +2739,24 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
 
                     var mMeta = new Dictionary<string, string>(StringComparer.Ordinal)
                     {
-                        ["containingType"] = comp.TypeId,
-                        ["methodKind"] = "Ordinary",
-                        ["outputKind"] = comp.OutputKind
+                        [MetadataKeys.ContainingType] = comp.TypeId,
+                        [MetadataKeys.MethodKind] = "Ordinary",
+                        [MetadataKeys.OutputKind] = comp.OutputKind
                     };
                     if (reusableLibraryProjects.Contains(comp.ProjectName))
                     {
-                        mMeta["isReusableLibrary"] = "true";
+                        mMeta[MetadataKeys.IsReusableLibrary] = "true";
                     }
                     if (rm.IsOverride || rm.IsBlazorLifecycle)
                     {
-                        mMeta["isOverride"] = "true";
+                        mMeta[MetadataKeys.IsOverride] = "true";
                     }
 
                     var extraCallers = new HashSet<string>(StringComparer.Ordinal);
                     if (codeStats.CalledFromPropertiesAndFields.Contains(rm.Name))
                     {
                         extraCallers.Add(comp.TypeId);
-                        mMeta["calledFromMemberBody"] = "true";
+                        mMeta[MetadataKeys.CalledFromMemberBody] = "true";
                     }
                     if (razorMethodCallersFromRoslyn.TryGetValue((comp.TypeId, rm.Name), out var roslynCallers))
                     {
@@ -2708,7 +2764,7 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
                     }
                     if (extraCallers.Count > 0)
                     {
-                        mMeta["calledFromMemberBodyBy"] = string.Join(";", extraCallers);
+                        mMeta[MetadataKeys.CalledFromMemberBodyBy] = string.Join(";", extraCallers);
                     }
 
                     nodes.Add(new CodeNode(
@@ -3661,32 +3717,32 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
 
         var typeMetadata = new Dictionary<string, string>(StringComparer.Ordinal)
         {
-            ["maxMethodComplexity"] = maxMethodComplexity.ToString(),
-            ["maxMethodCognitiveComplexity"] = maxMethodCognitive.ToString(),
-            ["outputKind"] = outputKind
+            [MetadataKeys.MaxMethodComplexity] = maxMethodComplexity.ToString(),
+            [MetadataKeys.MaxMethodCognitiveComplexity] = maxMethodCognitive.ToString(),
+            [MetadataKeys.OutputKind] = outputKind
         };
         if (!string.IsNullOrEmpty(syntaxStats.PeakComplexityMethod))
         {
-            typeMetadata["peakComplexityMethod"] = syntaxStats.PeakComplexityMethod;
+            typeMetadata[MetadataKeys.PeakComplexityMethod] = syntaxStats.PeakComplexityMethod;
         }
         if (!string.IsNullOrEmpty(syntaxStats.PeakCognitiveMethod))
         {
-            typeMetadata["peakCognitiveMethod"] = syntaxStats.PeakCognitiveMethod;
+            typeMetadata[MetadataKeys.PeakCognitiveMethod] = syntaxStats.PeakCognitiveMethod;
         }
         if (syntaxStats.TopMethods.Count > 0)
         {
-            typeMetadata["topMethods"] = JsonSerializer.Serialize(syntaxStats.TopMethods);
+            typeMetadata[MetadataKeys.TopMethods] = JsonSerializer.Serialize(syntaxStats.TopMethods);
         }
         if (lcom4 >= 2 && lcom4Clusters.Count >= 2)
         {
-            typeMetadata["lcom4Clusters"] = JsonSerializer.Serialize(lcom4Clusters);
+            typeMetadata[MetadataKeys.Lcom4Clusters] = JsonSerializer.Serialize(lcom4Clusters);
         }
 
         var attrs = FormatAttributes(type);
-        if (!string.IsNullOrEmpty(attrs)) typeMetadata["attributes"] = attrs;
+        if (!string.IsNullOrEmpty(attrs)) typeMetadata[MetadataKeys.Attributes] = attrs;
 
         var baseTypes = FormatBaseTypesAndInterfaces(type);
-        if (!string.IsNullOrEmpty(baseTypes)) typeMetadata["baseTypes"] = baseTypes;
+        if (!string.IsNullOrEmpty(baseTypes)) typeMetadata[MetadataKeys.BaseTypes] = baseTypes;
 
         var declSpans = new List<string>();
         foreach (var sref in type.DeclaringSyntaxReferences)
@@ -3699,7 +3755,7 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
         }
         if (declSpans.Count > 1)
         {
-            typeMetadata["declarationSpans"] = string.Join(";", declSpans);
+            typeMetadata[MetadataKeys.DeclarationSpans] = string.Join(";", declSpans);
         }
 
         // Always record ctorParamTypes (even empty "") for concrete classes/structs so DI analysis
@@ -3708,85 +3764,85 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
             type.TypeKind is Microsoft.CodeAnalysis.TypeKind.Class or Microsoft.CodeAnalysis.TypeKind.Struct)
         {
             var (chosenCtorParams, allCtorParamSets, activatorCtorParams) = FormatDiConstructorParamTypes(type);
-            typeMetadata["ctorParamTypes"] = chosenCtorParams;
+            typeMetadata[MetadataKeys.CtorParamTypes] = chosenCtorParams;
             if (allCtorParamSets is not null)
             {
-                typeMetadata["ctorParamSets"] = allCtorParamSets;
+                typeMetadata[MetadataKeys.CtorParamSets] = allCtorParamSets;
             }
             if (activatorCtorParams is not null)
             {
-                typeMetadata["activatorCtorParamTypes"] = activatorCtorParams;
+                typeMetadata[MetadataKeys.ActivatorCtorParamTypes] = activatorCtorParams;
             }
         }
 
         if (HasMethodWithAnyAttribute(type, TestMethodAttrNames))
         {
-            typeMetadata["hasTestMethods"] = "true";
+            typeMetadata[MetadataKeys.HasTestMethods] = "true";
         }
 
         if (HasMethodWithAnyAttribute(type, BenchmarkMethodAttrNames))
         {
-            typeMetadata["hasBenchmarkMethods"] = "true";
+            typeMetadata[MetadataKeys.HasBenchmarkMethods] = "true";
         }
 
         if (HasMethodWithAnyAttribute(type, EndpointMethodAttrNames))
         {
-            typeMetadata["hasEndpointMethods"] = "true";
+            typeMetadata[MetadataKeys.HasEndpointMethods] = "true";
         }
 
         if (HasMethodWithAnyAttribute(type, RuntimeEntryMethodAttrNames))
         {
-            typeMetadata["hasRuntimeEntryMethods"] = "true";
+            typeMetadata[MetadataKeys.HasRuntimeEntryMethods] = "true";
         }
 
         if (entryPointMethod is not null && SymbolEqualityComparer.Default.Equals(entryPointMethod.ContainingType, type))
         {
-            typeMetadata["isEntryPointMain"] = "true";
+            typeMetadata[MetadataKeys.IsEntryPointMain] = "true";
         }
 
         if (minimalApiHandlers.Contains(typeId) || minimalApiHandlers.Contains(SymbolDependencyExtractor.GetTypeId(type)))
         {
-            typeMetadata["isMinimalApiHandler"] = "true";
+            typeMetadata[MetadataKeys.IsMinimalApiHandler] = "true";
         }
 
         if (uiEntryPoints.Contains(typeId) || uiEntryPoints.Contains(SymbolDependencyExtractor.GetTypeId(type)))
         {
-            typeMetadata["isUiEntryPoint"] = "true";
+            typeMetadata[MetadataKeys.IsUiEntryPoint] = "true";
         }
 
         if (xamlClasses.Contains(typeId) || xamlClasses.Contains(SymbolDependencyExtractor.GetTypeId(type)))
         {
-            typeMetadata["isXamlClass"] = "true";
+            typeMetadata[MetadataKeys.IsXamlClass] = "true";
         }
 
         if (razorComponents.Contains(typeId) || razorComponents.Contains(SymbolDependencyExtractor.GetTypeId(type)))
         {
-            typeMetadata["isRazorComponent"] = "true";
+            typeMetadata[MetadataKeys.IsRazorComponent] = "true";
         }
 
         if (allDiWiringServicesByRegistrar.TryGetValue(typeId, out var wiringServices) ||
             allDiWiringServicesByRegistrar.TryGetValue(SymbolDependencyExtractor.GetTypeId(type), out wiringServices))
         {
-            typeMetadata["diWiringServices"] = string.Join(";", wiringServices);
+            typeMetadata[MetadataKeys.DiWiringServices] = string.Join(";", wiringServices);
         }
 
-        if (isTestProject) typeMetadata["isTestProject"] = "true";
-        if (isTestSupportProject) typeMetadata["isTestSupportProject"] = "true";
-        if (isReusableLibrary) typeMetadata["isReusableLibrary"] = "true";
-        if (GeneratedCodeClassifier.IsMigrationOrSnapshotType(type)) typeMetadata["isMigration"] = "true";
-        if (GeneratedCodeClassifier.IsDbContextType(type)) typeMetadata["isDbContext"] = "true";
-        if (GeneratedCodeClassifier.IsJsonSerializerContextType(type)) typeMetadata["isJsonSerializerContext"] = "true";
-        if (GeneratedCodeClassifier.HasAnyGeneratedPart(type)) typeMetadata["hasGeneratedParts"] = "true";
+        if (isTestProject) typeMetadata[MetadataKeys.IsTestProject] = "true";
+        if (isTestSupportProject) typeMetadata[MetadataKeys.IsTestSupportProject] = "true";
+        if (isReusableLibrary) typeMetadata[MetadataKeys.IsReusableLibrary] = "true";
+        if (GeneratedCodeClassifier.IsMigrationOrSnapshotType(type)) typeMetadata[MetadataKeys.IsMigration] = "true";
+        if (GeneratedCodeClassifier.IsDbContextType(type)) typeMetadata[MetadataKeys.IsDbContext] = "true";
+        if (GeneratedCodeClassifier.IsJsonSerializerContextType(type)) typeMetadata[MetadataKeys.IsJsonSerializerContext] = "true";
+        if (GeneratedCodeClassifier.HasAnyGeneratedPart(type)) typeMetadata[MetadataKeys.HasGeneratedParts] = "true";
 
         if (isSyntheticTopLevel)
         {
-            typeMetadata["isSynthetic"] = "true";
-            typeMetadata["syntheticKind"] = "compilationUnit";
+            typeMetadata[MetadataKeys.IsSynthetic] = "true";
+            typeMetadata[MetadataKeys.SyntheticKind] = "compilationUnit";
         }
 
         if (IsDataContainerType(type))
         {
-            typeMetadata["isDataType"] = "true";
+            typeMetadata[MetadataKeys.IsDataType] = "true";
         }
 
         string? containingTypeId = null;
@@ -3848,11 +3904,11 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
                     : SymbolDependencyExtractor.ComputeMethodSyntaxStats(impl, options.IncludeGeneratedCode || IsAuthoredRazorCodeMethod(impl), getSemanticModel);
                 var methodMeta = new Dictionary<string, string>(StringComparer.Ordinal)
                 {
-                    ["containingType"] = typeId,
-                    ["methodKind"] = impl.MethodKind.ToString(),
-                    ["outputKind"] = outputKind
+                    [MetadataKeys.ContainingType] = typeId,
+                    [MetadataKeys.MethodKind] = impl.MethodKind.ToString(),
+                    [MetadataKeys.OutputKind] = outputKind
                 };
-                if (isReusableLibrary) methodMeta["isReusableLibrary"] = "true";
+                if (isReusableLibrary) methodMeta[MetadataKeys.IsReusableLibrary] = "true";
                 if (isDelegateInvoke)
                 {
                     methodMeta["isDelegateInvoke"] = "true";
@@ -3863,17 +3919,17 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
                 }
 
                 var mAttrs = FormatAttributes(impl);
-                if (!string.IsNullOrEmpty(mAttrs)) methodMeta["attributes"] = mAttrs;
+                if (!string.IsNullOrEmpty(mAttrs)) methodMeta[MetadataKeys.Attributes] = mAttrs;
 
                 if (entryPointMethod is not null && SymbolEqualityComparer.Default.Equals(entryPointMethod, impl))
                 {
-                    methodMeta["isEntryPointMain"] = "true";
+                    methodMeta[MetadataKeys.IsEntryPointMain] = "true";
                 }
 
                 var implementsExternalContract = false;
                 if (impl.IsOverride)
                 {
-                    methodMeta["isOverride"] = "true";
+                    methodMeta[MetadataKeys.IsOverride] = "true";
                     // Link override -> base virtual/abstract method so live overrides keep base virtual methods reachable in method-scope dead code
                     for (var baseMethod = impl.OverriddenMethod; baseMethod is not null; baseMethod = baseMethod.OverriddenMethod)
                     {
@@ -3892,7 +3948,7 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
 
                 if (impl.ExplicitInterfaceImplementations.Length > 0 || interfaceImplMethods.Contains(impl))
                 {
-                    methodMeta["implementsInterface"] = "true";
+                    methodMeta[MetadataKeys.ImplementsInterface] = "true";
                     if (externalInterfaceImplMethods.Contains(impl) ||
                         impl.ExplicitInterfaceImplementations.Any(e => e.ContainingType is { } ect && !IsInSolutionType(ect, knownTypeIds, projectNameByAssemblyName)))
                     {
@@ -3900,14 +3956,14 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
                     }
                 }
 
-                if (methodMeta.ContainsKey("isOverride") || methodMeta.ContainsKey("implementsInterface"))
+                if (methodMeta.ContainsKey(MetadataKeys.IsOverride) || methodMeta.ContainsKey(MetadataKeys.ImplementsInterface))
                 {
-                    methodMeta["implementsExternalContract"] = implementsExternalContract ? "true" : "false";
+                    methodMeta[MetadataKeys.ImplementsExternalContract] = implementsExternalContract ? "true" : "false";
                 }
 
                 if (minimalApiHandlers.Contains(methodId) || minimalApiHandlers.Contains(SymbolDependencyExtractor.GetMethodId(impl)))
                 {
-                    methodMeta["isMinimalApiHandler"] = "true";
+                    methodMeta[MetadataKeys.IsMinimalApiHandler] = "true";
                 }
 
                 if (impl.MethodKind == MethodKind.Ordinary &&
@@ -3916,7 +3972,7 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
                      (xamlEventHandlers.TryGetValue(fullName, out var fullXamlHandlers) && fullXamlHandlers.Contains(impl.Name)) ||
                      (xamlEventHandlers.TryGetValue(SymbolDependencyExtractor.GetTypeId(type), out var rawXamlHandlers) && rawXamlHandlers.Contains(impl.Name))))
                 {
-                    methodMeta["isXamlEventHandler"] = "true";
+                    methodMeta[MetadataKeys.IsXamlEventHandler] = "true";
                 }
 
                 if (impl.MethodKind == MethodKind.Constructor)
@@ -3936,10 +3992,10 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
                 if (calledFromMemberBodyByTarget.TryGetValue(methodId, out var callerTypes) ||
                     calledFromMemberBodyByTarget.TryGetValue(SymbolDependencyExtractor.GetMethodId(impl), out callerTypes))
                 {
-                    methodMeta["calledFromMemberBodyBy"] = string.Join(";", callerTypes);
+                    methodMeta[MetadataKeys.CalledFromMemberBodyBy] = string.Join(";", callerTypes);
                     if (callerTypes.Contains(typeId))
                     {
-                        methodMeta["calledFromMemberBody"] = "true";
+                        methodMeta[MetadataKeys.CalledFromMemberBody] = "true";
                     }
                 }
 
@@ -3981,24 +4037,24 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
                     var lfCog = CognitiveComplexityWalker.Calculate(lfSyntax, lfSymbol.Name, lfSymbol.Parameters.Length, semModel, lfSymbol);
                     var lfMeta = new Dictionary<string, string>(StringComparer.Ordinal)
                     {
-                        ["containingType"] = typeId,
-                        ["methodKind"] = "LocalFunction",
-                        ["outputKind"] = outputKind
+                        [MetadataKeys.ContainingType] = typeId,
+                        [MetadataKeys.MethodKind] = "LocalFunction",
+                        [MetadataKeys.OutputKind] = outputKind
                     };
-                    if (isReusableLibrary) lfMeta["isReusableLibrary"] = "true";
+                    if (isReusableLibrary) lfMeta[MetadataKeys.IsReusableLibrary] = "true";
                     var lfAttrs = FormatAttributes(lfSymbol);
-                    if (!string.IsNullOrEmpty(lfAttrs)) lfMeta["attributes"] = lfAttrs;
+                    if (!string.IsNullOrEmpty(lfAttrs)) lfMeta[MetadataKeys.Attributes] = lfAttrs;
                     if (minimalApiHandlers.Contains(lfMethodId) || minimalApiHandlers.Contains(SymbolDependencyExtractor.GetMethodId(lfSymbol)))
                     {
-                        lfMeta["isMinimalApiHandler"] = "true";
+                        lfMeta[MetadataKeys.IsMinimalApiHandler] = "true";
                     }
                     if (calledFromMemberBodyByTarget.TryGetValue(lfMethodId, out var lfCallers) ||
                         calledFromMemberBodyByTarget.TryGetValue(SymbolDependencyExtractor.GetMethodId(lfSymbol), out lfCallers))
                     {
-                        lfMeta["calledFromMemberBodyBy"] = string.Join(";", lfCallers);
+                        lfMeta[MetadataKeys.CalledFromMemberBodyBy] = string.Join(";", lfCallers);
                         if (lfCallers.Contains(typeId))
                         {
-                            lfMeta["calledFromMemberBody"] = "true";
+                            lfMeta[MetadataKeys.CalledFromMemberBody] = "true";
                         }
                     }
 
@@ -4457,7 +4513,7 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
             .FirstOrDefault()?.Name;
         if (!string.IsNullOrEmpty(peakCc))
         {
-            metadata["peakComplexityMethod"] = peakCc;
+            metadata[MetadataKeys.PeakComplexityMethod] = peakCc;
         }
 
         var peakCog = methods
@@ -4469,7 +4525,7 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
             .FirstOrDefault()?.Name;
         if (!string.IsNullOrEmpty(peakCog))
         {
-            metadata["peakCognitiveMethod"] = peakCog;
+            metadata[MetadataKeys.PeakCognitiveMethod] = peakCog;
         }
 
         var top10 = methods
@@ -4482,7 +4538,7 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
             .ToList();
         if (top10.Count > 0)
         {
-            metadata["topMethods"] = JsonSerializer.Serialize(top10);
+            metadata[MetadataKeys.TopMethods] = JsonSerializer.Serialize(top10);
         }
     }
 
@@ -4494,6 +4550,182 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
             Kind: NodeKind.Namespace,
             ProjectName: projectName,
             Namespace: ns);
+
+    private static bool IsImplicitlyCompiledDocument(Project project, string projDir, string fullPath)
+    {
+        var csprojPath = project.FilePath;
+        if (string.IsNullOrWhiteSpace(csprojPath) || !File.Exists(csprojPath))
+        {
+            // Conservative fallback: without project metadata, do not inject a new document into the warm solution.
+            return false;
+        }
+
+        try
+        {
+            var inputs = new List<string> { csprojPath };
+            inputs.AddRange(CsprojMetadataReader.FindAncestorMsBuildFiles(csprojPath));
+            inputs.AddRange(CsprojMetadataReader.ReadImportedProjectFiles(csprojPath));
+
+            var defaultCompileItems = true;
+            var includePatterns = new List<string>();
+            var removePatterns = new List<string>();
+
+            var unknownRemovePattern = false;
+            foreach (var input in inputs.Distinct(PathKeyComparer))
+            {
+                if (!File.Exists(input)) continue;
+                XDocument document;
+                try
+                {
+                    document = XDocument.Load(input);
+                }
+                catch
+                {
+                    continue;
+                }
+
+                var isProjectFile = string.Equals(input, csprojPath, PathComparison);
+                foreach (var element in document.Descendants())
+                {
+                    if (element.Name.LocalName.Equals("EnableDefaultCompileItems", StringComparison.OrdinalIgnoreCase) ||
+                        element.Name.LocalName.Equals("EnableDefaultItems", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var raw = element.Value.Trim();
+                        if (raw.Contains("$(", StringComparison.Ordinal) ||
+                            (bool.TryParse(raw, out var enabled) && !enabled))
+                        {
+                            defaultCompileItems = false;
+                        }
+                        continue;
+                    }
+
+                    if (!element.Name.LocalName.Equals("Compile", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    var include = (string?)element.Attribute("Include");
+                    if (isProjectFile &&
+                        !string.IsNullOrWhiteSpace(include) &&
+                        !HasCondition(element))
+                    {
+                        includePatterns.AddRange(include.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
+                    }
+
+                    var remove = (string?)element.Attribute("Remove");
+                    if (!string.IsNullOrWhiteSpace(remove))
+                    {
+                        var patterns = remove.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                        if (patterns.Any(p => p.Contains("$(", StringComparison.Ordinal)))
+                        {
+                            unknownRemovePattern = true;
+                        }
+                        removePatterns.AddRange(patterns);
+                    }
+
+                    var exclude = (string?)element.Attribute("Exclude");
+                    if (!string.IsNullOrWhiteSpace(exclude))
+                    {
+                        var patterns = exclude.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                        if (patterns.Any(p => p.Contains("$(", StringComparison.Ordinal)))
+                        {
+                            unknownRemovePattern = true;
+                        }
+                        removePatterns.AddRange(patterns);
+                    }
+                }
+            }
+
+            if (unknownRemovePattern)
+            {
+                return false;
+            }
+
+            var relativePath = Path.GetRelativePath(projDir, fullPath).Replace('\\', '/');
+            if (removePatterns.Any(pattern => GlobMatches(relativePath, pattern)))
+            {
+                return false;
+            }
+
+            if (defaultCompileItems)
+            {
+                return true;
+            }
+
+            return includePatterns.Any(pattern => GlobMatches(relativePath, pattern));
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool HasCondition(XElement element)
+    {
+        for (var current = element; current is not null; current = current.Parent)
+        {
+            if (current.Attribute("Condition") is not null)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool GlobMatches(string relativePath, string rawPattern)
+    {
+        var pattern = rawPattern.Trim();
+        if (pattern.Length == 0 || pattern.Contains("$(", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        pattern = pattern.Replace('\\', '/');
+        if (pattern.StartsWith("./", StringComparison.Ordinal))
+        {
+            pattern = pattern[2..];
+        }
+        if (pattern.StartsWith('/'))
+        {
+            return false;
+        }
+
+        var regex = new StringBuilder("^");
+        for (var i = 0; i < pattern.Length; i++)
+        {
+            var c = pattern[i];
+            if (c == '*')
+            {
+                if (i + 1 < pattern.Length && pattern[i + 1] == '*')
+                {
+                    i++;
+                    if (i + 1 < pattern.Length && pattern[i + 1] == '/')
+                    {
+                        i++;
+                        regex.Append("(?:.*/)?");
+                    }
+                    else
+                    {
+                        regex.Append(".*");
+                    }
+                }
+                else
+                {
+                    regex.Append("[^/]*");
+                }
+            }
+            else if (c == '?')
+            {
+                regex.Append("[^/]");
+            }
+            else
+            {
+                regex.Append(Regex.Escape(c.ToString()));
+            }
+        }
+        regex.Append('$');
+        return Regex.IsMatch(relativePath, regex.ToString(), RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    }
 
     private static bool HasStructuralChange(IReadOnlySet<string> changedFilePaths) =>
         changedFilePaths.Any(path =>
@@ -5056,6 +5288,11 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
                                 var maxLen = matchingProjects.Max(x => x.Prefix.Length);
                                 foreach (var match in matchingProjects.Where(x => x.Prefix.Length == maxLen))
                                 {
+                                    if (!IsImplicitlyCompiledDocument(match.Project, match.ProjDir, fullPath))
+                                    {
+                                        continue;
+                                    }
+
                                     var relFolder = Path.GetDirectoryName(Path.GetRelativePath(match.ProjDir, fullPath));
                                     var folders = string.IsNullOrEmpty(relFolder)
                                         ? null
@@ -5198,6 +5435,10 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
             mergedEdges.Add(new DependencyEdge(kvp.Key.From, kvp.Key.To, kvp.Key.Kind, kvp.Value.Location, kvp.Value.Weight));
         }
 
+        var warmMergedExternalDependencies = new List<ExternalDependency>(
+            previousSnapshot.Graph.ExternalDependencies.Where(d => preservedNodeIds.Contains(d.FromNodeId)));
+        warmMergedExternalDependencies.AddRange(SymbolDependencyExtractor.DrainExternalDependencies(edgeAggregator));
+
         var incrementalLoadStatus = BuildIncrementalLoadStatus(
             previousSnapshot.Graph.LoadStatus, selectedDirty, compiledDirty, diagnostics, projectInfos, warm.ProjectMetaByPath);
         var mergedDiagnostics = MergeIncrementalDiagnostics(
@@ -5211,7 +5452,8 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
             excludedTestProjectCount: previousSnapshot.Graph.ExcludedTestProjectCount,
             methodsIncluded: options.IncludeMethods,
             analyzersLoadedCount: warmLoadedCount,
-            availableAnalyzerCategories: warmAvailCats);
+            availableAnalyzerCategories: warmAvailCats,
+            externalDependencies: warmMergedExternalDependencies);
         if (options.IncludeAnalyzerDiagnostics && warmRawAnalyzerDiagnostics is not null &&
             (unaffectedProjectSet.Count == 0 || RoslynAnalyzerRunner.TryGetRawBundle(previousSnapshot.Graph, out _)))
         {
@@ -5305,18 +5547,18 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
             if (node.Metadata is null) continue;
 
             var hasCrossProjectKeys =
-                node.Metadata.ContainsKey("referencedByAssemblyAttribute") ||
-                node.Metadata.ContainsKey("isMinimalApiHandler") ||
+                node.Metadata.ContainsKey(MetadataKeys.ReferencedByAssemblyAttribute) ||
+                node.Metadata.ContainsKey(MetadataKeys.IsMinimalApiHandler) ||
                 node.Metadata.ContainsKey("calledByGeneratedCode") ||
-                node.Metadata.ContainsKey("calledFromMemberBodyBy");
+                node.Metadata.ContainsKey(MetadataKeys.CalledFromMemberBodyBy);
             if (!hasCrossProjectKeys) continue;
 
             var updated = new Dictionary<string, string>(node.Metadata, StringComparer.Ordinal);
-            StripProvenanceFlag(updated, "referencedByAssemblyAttribute", "referencedByAssemblyAttributeBy", dirtyProjectNames);
-            StripProvenanceFlag(updated, "isMinimalApiHandler", "isMinimalApiHandlerBy", dirtyProjectNames);
+            StripProvenanceFlag(updated, MetadataKeys.ReferencedByAssemblyAttribute, "referencedByAssemblyAttributeBy", dirtyProjectNames);
+            StripProvenanceFlag(updated, MetadataKeys.IsMinimalApiHandler, "isMinimalApiHandlerBy", dirtyProjectNames);
             StripProvenanceFlag(updated, "calledByGeneratedCode", "calledByGeneratedCodeBy", dirtyProjectNames);
 
-            if (updated.TryGetValue("calledFromMemberBodyBy", out var callersRaw) && !string.IsNullOrWhiteSpace(callersRaw))
+            if (updated.TryGetValue(MetadataKeys.CalledFromMemberBodyBy, out var callersRaw) && !string.IsNullOrWhiteSpace(callersRaw))
             {
                 var remainingCallers = callersRaw
                     .Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
@@ -5324,16 +5566,16 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
                     .ToList();
                 if (remainingCallers.Count > 0)
                 {
-                    updated["calledFromMemberBodyBy"] = string.Join(";", remainingCallers);
+                    updated[MetadataKeys.CalledFromMemberBodyBy] = string.Join(";", remainingCallers);
                     if (node.ContainingTypeId is null || !remainingCallers.Contains(node.ContainingTypeId))
                     {
-                        updated.Remove("calledFromMemberBody");
+                        updated.Remove(MetadataKeys.CalledFromMemberBody);
                     }
                 }
                 else
                 {
-                    updated.Remove("calledFromMemberBodyBy");
-                    updated.Remove("calledFromMemberBody");
+                    updated.Remove(MetadataKeys.CalledFromMemberBodyBy);
+                    updated.Remove(MetadataKeys.CalledFromMemberBody);
                 }
             }
 
@@ -5346,6 +5588,50 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
         if (_warmSessions.TryRemove(warmKey, out var old))
         {
             old.Release();
+        }
+    }
+
+    private void TrimWarmSessions(string? excludeKey = null)
+    {
+        var nowTicks = _timeProvider.GetUtcNow().UtcTicks;
+        var idleTicks = _warmSessionIdleTimeout.Ticks;
+
+        foreach (var kvp in _warmSessions.ToArray())
+        {
+            if (excludeKey is not null && PathKeyComparer.Equals(kvp.Key, excludeKey))
+            {
+                continue;
+            }
+
+            if (idleTicks > 0 && nowTicks - kvp.Value.LastAccessUtcTicks >= idleTicks)
+            {
+                EvictWarmSession(kvp.Key);
+            }
+        }
+
+        var count = _warmSessions.Count;
+        if (count <= _maxWarmSessions)
+        {
+            return;
+        }
+
+        foreach (var kvp in _warmSessions.ToArray().OrderBy(k => k.Value.LastAccessSequence))
+        {
+            if (count <= _maxWarmSessions)
+            {
+                break;
+            }
+
+            if (excludeKey is not null && PathKeyComparer.Equals(kvp.Key, excludeKey))
+            {
+                continue;
+            }
+
+            if (_warmSessions.TryRemove(kvp.Key, out var removed))
+            {
+                removed.Release();
+                count--;
+            }
         }
     }
 
@@ -5383,6 +5669,8 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
         public object SyncLock { get; } = new();
         public List<Solution> Solutions { get; } = solutions;
         public Dictionary<string, CsprojMetadata> ProjectMetaByPath { get; } = projectMetaByPath;
+        public long LastAccessSequence { get; set; }
+        public long LastAccessUtcTicks { get; set; }
 
         public bool TryAcquire()
         {

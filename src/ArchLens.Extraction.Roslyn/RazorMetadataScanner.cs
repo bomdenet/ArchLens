@@ -2030,7 +2030,7 @@ internal static partial class RazorMetadataScanner
                 : new Dictionary<string, string>(StringComparer.Ordinal);
 
             var mergedCallers = new HashSet<string>(callers, StringComparer.Ordinal);
-            if (updatedMeta.TryGetValue("calledFromMemberBodyBy", out var prev) && !string.IsNullOrWhiteSpace(prev))
+            if (updatedMeta.TryGetValue(MetadataKeys.CalledFromMemberBodyBy, out var prev) && !string.IsNullOrWhiteSpace(prev))
             {
                 foreach (var item in prev.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
                 {
@@ -2038,10 +2038,10 @@ internal static partial class RazorMetadataScanner
                 }
             }
 
-            updatedMeta["calledFromMemberBodyBy"] = string.Join(";", mergedCallers);
+            updatedMeta[MetadataKeys.CalledFromMemberBodyBy] = string.Join(";", mergedCallers);
             if (existing.ContainingTypeId is not null && mergedCallers.Contains(existing.ContainingTypeId))
             {
-                updatedMeta["calledFromMemberBody"] = "true";
+                updatedMeta[MetadataKeys.CalledFromMemberBody] = "true";
             }
 
             nodes[nodeIdx] = existing with { Metadata = updatedMeta };

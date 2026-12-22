@@ -438,11 +438,11 @@ public sealed class V0163ExtractionTests
     }
 
     [Fact]
-    public void SqliteGraphCache_BaseSchemaVersion_Is37()
+    public void SqliteGraphCache_BaseSchemaVersion_Is38()
     {
         var schemaField = typeof(SqliteGraphCache).GetField("BaseSchemaVersion", BindingFlags.NonPublic | BindingFlags.Static);
         Assert.NotNull(schemaField);
-        Assert.Equal(37, (int)schemaField!.GetRawConstantValue()!);
+        Assert.Equal(38, (int)schemaField!.GetRawConstantValue()!);
     }
 
     private sealed class CountingExtractor(ICodeGraphExtractor inner) : ICodeGraphExtractor

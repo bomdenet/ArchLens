@@ -73,7 +73,7 @@ public sealed class DeadCodeAnalyzer
                 entryPoints.Add(node.Id);
             }
             else if (effectiveScope == NodeKind.Method &&
-                     EntryPointDetectors.HasMetadataFlag(node, "isCompilerSynthesizedCtor"))
+                     EntryPointDetectors.HasMetadataFlag(node, MetadataKeys.IsCompilerSynthesizedCtor))
             {
                 skippedImplicitConstructors.Add(node.Id);
             }
@@ -157,7 +157,7 @@ public sealed class DeadCodeAnalyzer
         }
 
         var testReferencesScanned = graph.Nodes.Any(n =>
-            EntryPointDetectors.HasMetadataFlag(n, "testReferencesScanned") ||
+            EntryPointDetectors.HasMetadataFlag(n, MetadataKeys.TestReferencesScanned) ||
             EntryPointDetectors.HasMetadataFlag(n, "referencedByTests"));
 
         var directTestOnlyRoots = new HashSet<string>(StringComparer.Ordinal);
@@ -321,7 +321,7 @@ public sealed class DeadCodeAnalyzer
             string.Equals(profile, "auto", StringComparison.OrdinalIgnoreCase) &&
             totalEvaluated >= 20 &&
             ordered.Count > totalEvaluated * 0.4 &&
-            graph.GetNodes(NodeKind.Project).Any(p => p.Metadata?.GetValueOrDefault("outputKind")?.Equals("DynamicallyLinkedLibrary", StringComparison.OrdinalIgnoreCase) == true))
+            graph.GetNodes(NodeKind.Project).Any(p => p.Metadata?.GetValueOrDefault(MetadataKeys.OutputKind)?.Equals("DynamicallyLinkedLibrary", StringComparison.OrdinalIgnoreCase) == true))
         {
             noteParts.Add("High unreferenced ratio under auto-selected 'app' profile; if this is primarily a class-library solution, try profile='lib'.");
         }
@@ -466,7 +466,7 @@ public sealed class DeadCodeAnalyzer
                     }
                 }
             }
-            foreach (var bt in EntryPointDetectors.SplitMetadataList(t, "baseTypes"))
+            foreach (var bt in EntryPointDetectors.SplitMetadataList(t, MetadataKeys.BaseTypes))
             {
                 if (graph.FindNode(bt) is not null)
                 {
@@ -614,7 +614,7 @@ public sealed class DeadCodeAnalyzer
         foreach (var m in methodNodes)
         {
             if (string.IsNullOrEmpty(m.ContainingTypeId)) continue;
-            var methodKind = m.Metadata?.GetValueOrDefault("methodKind");
+            var methodKind = m.Metadata?.GetValueOrDefault(MetadataKeys.MethodKind);
             if (methodKind is "Constructor" or "StaticConstructor" ||
                 string.Equals(m.Name, ".ctor", StringComparison.Ordinal) ||
                 string.Equals(m.Name, ".cctor", StringComparison.Ordinal))
@@ -623,8 +623,8 @@ public sealed class DeadCodeAnalyzer
             }
             if (!contractsByType.TryGetValue(m.ContainingTypeId, out var contracts)) continue;
 
-            var isImplOrOverride = EntryPointDetectors.HasMetadataFlag(m, "implementsInterface") ||
-                                   EntryPointDetectors.HasMetadataFlag(m, "isOverride");
+            var isImplOrOverride = EntryPointDetectors.HasMetadataFlag(m, MetadataKeys.ImplementsInterface) ||
+                                   EntryPointDetectors.HasMetadataFlag(m, MetadataKeys.IsOverride);
             var sig = ExtractMethodSignatureSuffix(m);
             var isExplicitInterfaceImpl = IsExplicitInterfaceSignature(sig);
             if (!isImplOrOverride && !isExplicitInterfaceImpl &&
@@ -633,7 +633,7 @@ public sealed class DeadCodeAnalyzer
                 continue;
             }
 
-            var explicitExternal = m.Metadata?.GetValueOrDefault("implementsExternalContract");
+            var explicitExternal = m.Metadata?.GetValueOrDefault(MetadataKeys.ImplementsExternalContract);
             var hasExternalContract = string.Equals(explicitExternal, "true", StringComparison.OrdinalIgnoreCase);
             var hasExplicitExternalFlag = explicitExternal is not null;
             var matchedContractMethods = new List<string>();
@@ -872,7 +872,7 @@ public sealed class DeadCodeAnalyzer
         HashSet<string> reachableTypes,
         HashSet<string> inSolutionContractImplMethodIds)
     {
-        if (EntryPointDetectors.SplitMetadataList(node, "calledFromMemberBodyBy").Any(reachableTypes.Contains))
+        if (EntryPointDetectors.SplitMetadataList(node, MetadataKeys.CalledFromMemberBodyBy).Any(reachableTypes.Contains))
         {
             return true;
         }
@@ -882,26 +882,26 @@ public sealed class DeadCodeAnalyzer
             return false;
         }
 
-        var isContractImpl = EntryPointDetectors.HasMetadataFlag(node, "isOverride") ||
-                             EntryPointDetectors.HasMetadataFlag(node, "implementsInterface");
+        var isContractImpl = EntryPointDetectors.HasMetadataFlag(node, MetadataKeys.IsOverride) ||
+                             EntryPointDetectors.HasMetadataFlag(node, MetadataKeys.ImplementsInterface);
         if ((isContractImpl && !inSolutionContractImplMethodIds.Contains(node.Id)) ||
-            EntryPointDetectors.HasMetadataFlag(node, "calledFromMemberBody") ||
+            EntryPointDetectors.HasMetadataFlag(node, MetadataKeys.CalledFromMemberBody) ||
             EntryPointDetectors.HasMetadataFlag(node, "referencedByDebuggerDisplay") ||
-            EntryPointDetectors.HasMetadataFlag(node, "isXamlEventHandler") ||
+            EntryPointDetectors.HasMetadataFlag(node, MetadataKeys.IsXamlEventHandler) ||
             EntryPointDetectors.HasMetadataFlag(node, "isDelegateInvoke") ||
-            node.Metadata?.GetValueOrDefault("methodKind") == "StaticConstructor" ||
+            node.Metadata?.GetValueOrDefault(MetadataKeys.MethodKind) == "StaticConstructor" ||
             string.Equals(node.Name, ".cctor", StringComparison.Ordinal))
         {
             return true;
         }
 
-        if (node.Metadata?.GetValueOrDefault("methodKind") == "Constructor")
+        if (node.Metadata?.GetValueOrDefault(MetadataKeys.MethodKind) == "Constructor")
         {
             // Parameterless constructors on reachable types (default/empty, serializer/EF, or private factory/union guards)
             // are not actionable dead code.
             if (node.ConstructorParameterCount == 0 ||
                 EntryPointDetectors.HasMetadataFlag(node, "isEmptyConstructor") ||
-                EntryPointDetectors.HasMetadataFlag(node, "isCompilerSynthesizedCtor"))
+                EntryPointDetectors.HasMetadataFlag(node, MetadataKeys.IsCompilerSynthesizedCtor))
             {
                 return true;
             }
@@ -910,7 +910,7 @@ public sealed class DeadCodeAnalyzer
             // JSON/config/ORM deserialization rather than direct `new` calls.
             var containingType = graph.FindNode(node.ContainingTypeId);
             if (containingType is not null &&
-                (containingType.TypeKind == TypeKind.Record || EntryPointDetectors.HasMetadataFlag(containingType, "isDataType")) &&
+                (containingType.TypeKind == TypeKind.Record || EntryPointDetectors.HasMetadataFlag(containingType, MetadataKeys.IsDataType)) &&
                 (EntryPointDetectors.HasMetadataFlag(node, "isPrimaryConstructor") ||
                  (containingType.TypeKind != TypeKind.Record && node.Accessibility == AccessibilityKind.Public)))
             {
@@ -1054,7 +1054,7 @@ public sealed class DeadCodeAnalyzer
         {
             var reusableLibCount = nonAuxProjects.Count(p =>
                 !IsExecutableProjectNode(p) &&
-                EntryPointDetectors.HasMetadataFlag(p, "isReusableLibrary"));
+                EntryPointDetectors.HasMetadataFlag(p, MetadataKeys.IsReusableLibrary));
             if (reusableLibCount > 0 && reusableLibCount * 2 >= nonAuxProjects.Count)
             {
                 return ("lib", true, true, false);
@@ -1064,9 +1064,9 @@ public sealed class DeadCodeAnalyzer
         if (!hasExecutableProject && projectNodes.Count == 0)
         {
             hasExecutableProject = graph.GetNodes(NodeKind.Type).Any(t =>
-                EntryPointDetectors.HasMetadataFlag(t, "isEntryPointMain") ||
+                EntryPointDetectors.HasMetadataFlag(t, MetadataKeys.IsEntryPointMain) ||
                 (t.Metadata is not null &&
-                 t.Metadata.TryGetValue("outputKind", out var ok) &&
+                 t.Metadata.TryGetValue(MetadataKeys.OutputKind, out var ok) &&
                  (ok.Equals("ConsoleApplication", StringComparison.OrdinalIgnoreCase) ||
                   ok.Equals("WindowsApplication", StringComparison.OrdinalIgnoreCase))));
         }
@@ -1078,12 +1078,12 @@ public sealed class DeadCodeAnalyzer
 
     private static bool IsExecutableProjectNode(CodeNode projectNode) =>
         projectNode.Metadata is not null &&
-        projectNode.Metadata.TryGetValue("outputKind", out var ok) &&
+        projectNode.Metadata.TryGetValue(MetadataKeys.OutputKind, out var ok) &&
         (ok.Equals("ConsoleApplication", StringComparison.OrdinalIgnoreCase) ||
          ok.Equals("WindowsApplication", StringComparison.OrdinalIgnoreCase));
 
     private static bool IsCompanionToolProjectNode(CodeNode projectNode) =>
-        EntryPointDetectors.HasMetadataFlag(projectNode, "isPackAsTool") ||
+        EntryPointDetectors.HasMetadataFlag(projectNode, MetadataKeys.IsPackAsTool) ||
         projectNode.Name.EndsWith(".Tool", StringComparison.OrdinalIgnoreCase) ||
         projectNode.Name.EndsWith(".Tools", StringComparison.OrdinalIgnoreCase) ||
         projectNode.Name.Equals("Tool", StringComparison.OrdinalIgnoreCase) ||
@@ -1091,8 +1091,8 @@ public sealed class DeadCodeAnalyzer
 
     private static bool IsAuxiliaryExecutableProject(CodeNode projectNode)
     {
-        if (EntryPointDetectors.HasMetadataFlag(projectNode, "isTestProject") ||
-            EntryPointDetectors.HasMetadataFlag(projectNode, "isTestSupportProject"))
+        if (EntryPointDetectors.HasMetadataFlag(projectNode, MetadataKeys.IsTestProject) ||
+            EntryPointDetectors.HasMetadataFlag(projectNode, MetadataKeys.IsTestSupportProject))
         {
             return true;
         }

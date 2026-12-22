@@ -22,7 +22,8 @@ public sealed class CodeGraph
         int excludedTestProjectCount = 0,
         bool methodsIncluded = false,
         int? analyzersLoadedCount = null,
-        IEnumerable<string>? availableAnalyzerCategories = null)
+        IEnumerable<string>? availableAnalyzerCategories = null,
+        IEnumerable<ExternalDependency>? externalDependencies = null)
     {
         RootPath = rootPath;
         _nodesById = new Dictionary<string, CodeNode>(StringComparer.Ordinal);
@@ -46,6 +47,32 @@ public sealed class CodeGraph
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .OrderBy(c => c, StringComparer.OrdinalIgnoreCase)
             .ToList();
+
+        if (externalDependencies is not null)
+        {
+            var uniqueExternal = new Dictionary<(string From, string Target, DependencyKind Kind), ExternalDependency>();
+            foreach (var dependency in externalDependencies)
+            {
+                if (string.IsNullOrWhiteSpace(dependency.FromNodeId) || string.IsNullOrWhiteSpace(dependency.TargetFullName))
+                {
+                    continue;
+                }
+                var key = (dependency.FromNodeId, dependency.TargetFullName, dependency.Kind);
+                if (!uniqueExternal.TryGetValue(key, out var existing))
+                {
+                    uniqueExternal[key] = dependency;
+                }
+                else if (existing.Location is null && dependency.Location is not null)
+                {
+                    uniqueExternal[key] = dependency;
+                }
+            }
+            ExternalDependencies = uniqueExternal.Values.ToList();
+        }
+        else
+        {
+            ExternalDependencies = [];
+        }
 
         _outgoing = new Dictionary<string, List<DependencyEdge>>(StringComparer.Ordinal);
         _incoming = new Dictionary<string, List<DependencyEdge>>(StringComparer.Ordinal);
@@ -80,6 +107,7 @@ public sealed class CodeGraph
     public bool MethodsIncluded { get; }
     public int? AnalyzersLoadedCount { get; }
     public IReadOnlyList<string>? AvailableAnalyzerCategories { get; }
+    public IReadOnlyList<ExternalDependency> ExternalDependencies { get; }
     public IReadOnlyDictionary<string, CodeNode> NodesById => _nodesById;
 
     public CodeNode? FindNode(string id) => _nodesById.GetValueOrDefault(id);

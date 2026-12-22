@@ -143,7 +143,8 @@ internal static class RoslynAnalyzerRunner
             excludedTestProjectCount: src.ExcludedTestProjectCount,
             methodsIncluded: src.MethodsIncluded,
             analyzersLoadedCount: src.AnalyzersLoadedCount ?? bundle.LoadedAnalyzerCount,
-            availableAnalyzerCategories: src.AvailableAnalyzerCategories ?? bundle.AvailableCategories);
+            availableAnalyzerCategories: src.AvailableAnalyzerCategories ?? bundle.AvailableCategories,
+            externalDependencies: src.ExternalDependencies);
         AttachRawBundle(projectedGraph, bundle);
         return baseSnapshot with { Graph = projectedGraph };
     }

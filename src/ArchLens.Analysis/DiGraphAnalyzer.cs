@@ -390,12 +390,12 @@ public static class DiGraphAnalyzer
 
         var node = FindTypeNode(graph, typeId);
         // [ActivatorUtilitiesConstructor] applies ONLY to ActivatorUtilities.CreateInstance, NOT standard ServiceProvider activation.
-        if (viaActivatorUtilities && node?.Metadata is not null && node.Metadata.TryGetValue("activatorCtorParamTypes", out var activatorRaw))
+        if (viaActivatorUtilities && node?.Metadata is not null && node.Metadata.TryGetValue(MetadataKeys.ActivatorCtorParamTypes, out var activatorRaw))
         {
             return FilterSupplied(ApplySubst(ParseCtorParamList(activatorRaw)));
         }
 
-        if (node?.Metadata is not null && node.Metadata.TryGetValue("ctorParamSets", out var rawSets))
+        if (node?.Metadata is not null && node.Metadata.TryGetValue(MetadataKeys.CtorParamSets, out var rawSets))
         {
             var ctorCandidates = rawSets.Split("||", StringSplitOptions.None)
                 .Select(s => ApplySubst(ParseCtorParamList(s)))
@@ -444,7 +444,7 @@ public static class DiGraphAnalyzer
             }
         }
 
-        if (node?.Metadata is not null && node.Metadata.TryGetValue("ctorParamTypes", out var raw))
+        if (node?.Metadata is not null && node.Metadata.TryGetValue(MetadataKeys.CtorParamTypes, out var raw))
         {
             // Key is present (even if empty "") -> exact Roslyn constructor metadata; never fall back to method parameters
             var singleCtor = FilterSupplied(ApplySubst(ParseCtorParamList(raw))).ToList();
@@ -568,7 +568,7 @@ public static class DiGraphAnalyzer
                 continue;
             }
 
-            foreach (var baseTypeId in EntryPointDetectors.SplitMetadataList(node, "baseTypes"))
+            foreach (var baseTypeId in EntryPointDetectors.SplitMetadataList(node, MetadataKeys.BaseTypes))
             {
                 RecordImpl(baseTypeId, node.Id);
             }
@@ -650,7 +650,7 @@ public static class DiGraphAnalyzer
         // Also include DI wiring types that only called RemoveAll<T>() / Clear() on a service
         foreach (var node in graph.GetNodes(NodeKind.Type))
         {
-            foreach (var wiredSvc in EntryPointDetectors.SplitMetadataList(node, "diWiringServices"))
+            foreach (var wiredSvc in EntryPointDetectors.SplitMetadataList(node, MetadataKeys.DiWiringServices))
             {
                 if (!registrarsByService.TryGetValue(wiredSvc, out var set))
                 {
@@ -681,7 +681,7 @@ public static class DiGraphAnalyzer
             }
             if (graph.FindNode(implId) is { } implNode)
             {
-                foreach (var bt in EntryPointDetectors.SplitMetadataList(implNode, "baseTypes"))
+                foreach (var bt in EntryPointDetectors.SplitMetadataList(implNode, MetadataKeys.BaseTypes))
                 {
                     excludedHierarchyTypes.Add(bt);
                 }

@@ -92,7 +92,54 @@ public sealed class ForbidDependencyRule : IArchitectureRule
             if (_excludeToPatterns is { Count: > 0 } && GlobMatcher.MatchesAny(node.FullName, _excludeToPatterns)) continue;
             count++;
         }
+
+        if (hasTargetNamespaces)
+        {
+            var externalTargets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var dependency in graph.ExternalDependencies)
+            {
+                if (_excludeToPatterns is { Count: > 0 } && GlobMatcher.MatchesAny(dependency.TargetFullName, _excludeToPatterns))
+                {
+                    continue;
+                }
+                if (!GlobMatcher.MatchesAny(dependency.TargetFullName, _forbiddenTargets))
+                {
+                    continue;
+                }
+
+                var source = ResolveExternalSourceType(graph, dependency.FromNodeId);
+                if (source is null || !MatchesSourceNode(source))
+                {
+                    continue;
+                }
+
+                externalTargets.Add(dependency.TargetFullName);
+            }
+            count += externalTargets.Count;
+        }
+
         return count;
+    }
+
+    private bool MatchesSourceNode(CodeNode from)
+    {
+        if (_fromPatterns.Count > 0 && !GlobMatcher.MatchesAny(from.FullName, _fromPatterns))
+        {
+            return false;
+        }
+        if (_fromProjectPatterns is { Count: > 0 } && !GlobMatcher.MatchesAny(from.ProjectName, _fromProjectPatterns))
+        {
+            return false;
+        }
+        if (_excludeFromPatterns is { Count: > 0 } && GlobMatcher.MatchesAny(from.FullName, _excludeFromPatterns))
+        {
+            return false;
+        }
+        if (_excludeFromProjectPatterns is { Count: > 0 } && GlobMatcher.MatchesAny(from.ProjectName, _excludeFromProjectPatterns))
+        {
+            return false;
+        }
+        return true;
     }
 
     public IEnumerable<RuleViolation> Evaluate(CodeGraph graph, IReadOnlyDictionary<string, NodeMetrics> metrics)
@@ -205,6 +252,66 @@ public sealed class ForbidDependencyRule : IArchitectureRule
                 TargetNodeId: to.Id,
                 Location: edge.Location ?? from.Location);
         }
+
+        if (!hasTargetNamespaces)
+        {
+            yield break;
+        }
+
+        foreach (var dependency in graph.ExternalDependencies)
+        {
+            var from = ResolveExternalSourceType(graph, dependency.FromNodeId);
+            if (from is null || !MatchesSourceNode(from))
+            {
+                continue;
+            }
+
+            if (_excludeToPatterns is { Count: > 0 } && GlobMatcher.MatchesAny(dependency.TargetFullName, _excludeToPatterns))
+            {
+                continue;
+            }
+
+            if (!GlobMatcher.MatchesAny(dependency.TargetFullName, _forbiddenTargets))
+            {
+                continue;
+            }
+
+            if (!seenPairs.Add((from.Id, $"external:{dependency.TargetFullName}")))
+            {
+                continue;
+            }
+
+            yield return new RuleViolation(
+                RuleId: Id,
+                RuleName: Name,
+                Severity: Severity,
+                Message: $"Forbidden dependency: '{from.FullName}' depends on external type '{dependency.TargetFullName}' ({dependency.Kind}).",
+                NodeId: from.Id,
+                TargetNodeId: null,
+                Location: dependency.Location ?? from.Location);
+        }
+    }
+
+    private static CodeNode? ResolveExternalSourceType(CodeGraph graph, string sourceNodeId)
+    {
+        var node = graph.FindNode(sourceNodeId);
+        if (node is null)
+        {
+            return null;
+        }
+
+        if (node.Kind == NodeKind.Type)
+        {
+            return node;
+        }
+
+        if (node.Kind == NodeKind.Method && !string.IsNullOrWhiteSpace(node.ContainingTypeId))
+        {
+            var containingType = graph.FindNode(node.ContainingTypeId);
+            return containingType is { Kind: NodeKind.Type } ? containingType : null;
+        }
+
+        return null;
     }
 
     private static bool MatchesForbiddenOutsideSelf(
@@ -773,7 +880,7 @@ public sealed class MaxMetricRule : IArchitectureRule
         var filePath = m.Location?.FilePath ?? rawNode?.Location?.FilePath ?? node?.Location?.FilePath ?? string.Empty;
         var normPath = filePath.Replace('\\', '/');
 
-        if ((node is not null && EntryPointDetectors.HasMetadataFlag(node, "isMigration")) ||
+        if ((node is not null && EntryPointDetectors.HasMetadataFlag(node, MetadataKeys.IsMigration)) ||
             normPath.Contains("/Migrations/", StringComparison.OrdinalIgnoreCase) ||
             normPath.StartsWith("Migrations/", StringComparison.OrdinalIgnoreCase) ||
             normPath.EndsWith(".Designer.cs", StringComparison.OrdinalIgnoreCase) ||
@@ -782,16 +889,16 @@ public sealed class MaxMetricRule : IArchitectureRule
             return true;
         }
 
-        if ((node is not null && EntryPointDetectors.HasMetadataFlag(node, "isJsonSerializerContext")) ||
+        if ((node is not null && EntryPointDetectors.HasMetadataFlag(node, MetadataKeys.IsJsonSerializerContext)) ||
             (node is not null && EntryPointDetectors.HasAnyBaseTypeContaining(node, ["JsonSerializerContext"])))
         {
             return true;
         }
 
         if (normalizedMetric is "lcom4" or "cohesion" &&
-            ((node is not null && EntryPointDetectors.HasMetadataFlag(node, "isDbContext")) ||
-             (node is not null && EntryPointDetectors.HasMetadataFlag(node, "isXamlClass")) ||
-             (node is not null && EntryPointDetectors.HasMetadataFlag(node, "isRazorComponent")) ||
+            ((node is not null && EntryPointDetectors.HasMetadataFlag(node, MetadataKeys.IsDbContext)) ||
+             (node is not null && EntryPointDetectors.HasMetadataFlag(node, MetadataKeys.IsXamlClass)) ||
+             (node is not null && EntryPointDetectors.HasMetadataFlag(node, MetadataKeys.IsRazorComponent)) ||
              (node is not null && EntryPointDetectors.HasAnyBaseTypeContaining(node, ["Microsoft.EntityFrameworkCore.DbContext", "IdentityDbContext", "Microsoft.AspNetCore.Components.ComponentBase"])) ||
              m.Name.EndsWith("DbContext", StringComparison.Ordinal) ||
              m.Name.EndsWith("Options", StringComparison.Ordinal)))
@@ -801,7 +908,7 @@ public sealed class MaxMetricRule : IArchitectureRule
 
         if (normalizedMetric is "constructor_params" or "ctor_params" or "ctor" &&
             node is not null &&
-            (node.TypeKind == TypeKind.Record || EntryPointDetectors.HasMetadataFlag(node, "isDataType")))
+            (node.TypeKind == TypeKind.Record || EntryPointDetectors.HasMetadataFlag(node, MetadataKeys.IsDataType)))
         {
             return true;
         }
