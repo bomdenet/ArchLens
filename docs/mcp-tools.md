@@ -1,10 +1,8 @@
 # ArchLens MCP Tools
 
-ArchLens exposes **14 coarse-grained MCP tools**. Tool names omit the redundant `archlens_` prefix because MCP clients namespace tools by server name. Responses are compact JSON with `null` fields omitted, relative `file:line` locations, pagination, and size caps.
+ArchLens exposes **13 coarse-grained MCP tools**. Tool names omit the redundant `archlens_` prefix because MCP clients namespace tools by server name. Responses are compact JSON with `null` fields omitted, relative `file:line` locations, pagination, and size caps.
 
 During the MCP `initialize` handshake the server sends short `instructions` that position ArchLens for C#/.NET work: start with `overview`, use `impact`/`inspect_symbol` before refactors, verify with `check_rules`/`diff`, and treat `degraded`/`partial` results as incomplete. Tool descriptions are trigger-oriented for the same reason. For repositories without an agent instruction file, `archlens init . --agent` writes the matching workflow into `AGENTS.md`; see [docs/cli.md](cli.md#agent-bootstrap).
-
-> When `ARCHLENS_FEEDBACK_MODE=off`, the `give_feedback` tool is hidden from `tools/list` and calls to it are rejected as an unknown tool, leaving 13 visible tools. See [docs/feedback.md](feedback.md).
 
 > Repository plugins are disabled by default and loaded only when explicitly opted in at host startup (`archlens-mcp --allow-plugins`, `--plugins <dir>`, `ARCHLENS_PLUGINS_DIR`, or `ARCHLENS_ALLOW_PLUGINS=1`). The collectible `AssemblyLoadContext` is not a sandbox. See [docs/plugins.md](plugins.md#security-and-trust-model).
 
@@ -61,7 +59,6 @@ During the MCP `initialize` handshake the server sends short `instructions` that
 | [`inspect_symbol`](#inspect_symbol) | Inspect one type or method. |
 | [`impact`](#impact) | Transitive blast radius. |
 | [`diff`](#diff) | Compare against a baseline or git ref. |
-| [`give_feedback`](#give_feedback) | Report ArchLens friction. |
 
 ---
 
@@ -215,14 +212,6 @@ Compares the current workspace with a git ref, an explicit baseline file, the se
 - Degraded workspaces or baselines are refused unless `includeDegraded: true`.
 - `diff` is the only tool that can write baseline state; pass `saveBaseline` or `resetBaseline` to persist or clear it.
 
-### give_feedback
-
-Reports a bug, wrong or confusing result, missing capability, or performance problem in **ArchLens itself**.
-
-**Parameters:** `category` (`bug|missing_feature|usability|performance|security|other`); `severity` (`low|medium|high`); `summary`; `details`; `area`; `tool`.
-
-Reports are sanitized, deduplicated by fingerprint, rate-limited, queued locally when delivery fails, and retried in the background. With `ARCHLENS_FEEDBACK_MODE=off`, the tool is hidden and calls are rejected. See [docs/feedback.md](feedback.md) for the environment variables, outbox behavior, and proxy contract.
-
 ---
 
 ## MCP Prompts
@@ -257,4 +246,4 @@ Tool errors return a structured payload with `error`, `message`, `path`, and `hi
 - `degraded_workspace` — fix restore/build errors or pass `includeDegraded: true` where supported.
 - `invalid_argument` — invalid glob, lifetime, baseline path, or incompatible option combination.
 
-All analysis tools are read-only. `diff` can write baseline state, and `give_feedback` sends data outside the process when feedback is enabled.
+All analysis tools are read-only; `diff` is the only tool that can write baseline state.

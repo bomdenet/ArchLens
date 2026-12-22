@@ -10,7 +10,7 @@ Please do not open a public issue for a security vulnerability. Use the reposito
 
 Include:
 
-- Affected version and component (CLI, MCP server, extractor, rule engine, plugin loader, or feedback transport).
+- Affected version and component (CLI, MCP server, extractor, rule engine, or plugin loader).
 - Reproduction steps or a minimal proof of concept.
 - Impact and any known mitigations.
 
@@ -21,9 +21,3 @@ Repository plugins in `.archlens/plugins/*.dll` are **disabled by default**. Loa
 The collectible `AssemblyLoadContext` provides isolation for loading, unloading, and interface identity. It is **not a sandbox**. An opted-in plugin runs as trusted code with the same process privileges as ArchLens. Do not enable repository plugins from untrusted sources.
 
 Unmanaged DLL loading is disabled by default in the plugin loader.
-
-## Feedback Data
-
-`give_feedback` sanitizes credentials, user paths, and HTML comments before delivery, but sanitization is a guard against mistakes, not a data-loss-prevention system. Issue bodies are public when delivered to GitHub Issues. Do not include secrets, customer data, or proprietary source in feedback reports.
-
-The shared feedback intake is an unauthenticated issue-creation path. Proxy operators should apply their own spam controls; see [docs/feedback.md](docs/feedback.md#proxy-contract-archlens_feedback_url).

@@ -3,7 +3,6 @@ using ArchLens.Analysis;
 using ArchLens.Extraction.Metadata;
 using ArchLens.Extraction.Roslyn;
 using ArchLens.Mcp;
-using ArchLens.Mcp.Feedback;
 using ArchLens.Model;
 using ArchLens.Query;
 using ArchLens.Rules.Yaml;
@@ -59,27 +58,7 @@ builder.Services.AddSingleton<IRuleSetProvider, YamlRuleSetProvider>();
 var serverVersion = typeof(ArchLensTools).Assembly
     .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion?.Split('+')[0]
     ?? typeof(ArchLensTools).Assembly.GetName().Version?.ToString(3)
-    ?? "0.6.0";
-
-// Feedback delivery defaults to the shared bomdenet intake (opt-out via ARCHLENS_FEEDBACK_MODE=off;
-// override via ARCHLENS_FEEDBACK_URL or ARCHLENS_FEEDBACK_TOKEN for direct GitHub Issues).
-var feedbackOptions = FeedbackOptions.FromEnvironment();
-builder.Services.AddSingleton(feedbackOptions);
-builder.Services.AddSingleton<FeedbackOutbox>();
-builder.Services.AddSingleton<IFeedbackSender>(_ =>
-{
-    var http = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
-    HttpFeedbackSender.ConfigureClient(http, serverVersion, feedbackOptions.Token);
-    return new HttpFeedbackSender(feedbackOptions, http);
-});
-builder.Services.AddSingleton(serviceProvider => new FeedbackService(
-    feedbackOptions,
-    serviceProvider.GetRequiredService<IFeedbackSender>(),
-    serviceProvider.GetRequiredService<FeedbackOutbox>()));
-builder.Services.AddHostedService(serviceProvider => new FeedbackOutboxFlusher(
-    serviceProvider.GetRequiredService<FeedbackService>(),
-    serviceProvider.GetRequiredService<ILogger<FeedbackOutboxFlusher>>(),
-    feedbackOptions));
+    ?? "0.18.0";
 
 builder.Services
     .AddMcpServer(options =>
@@ -93,23 +72,16 @@ builder.Services
     })
     .WithRequestFilters(filters =>
     {
-        var toolAllowedParams = BuildAllowedToolParameterMap(typeof(ArchLensTools), typeof(FeedbackTools));
+        var toolAllowedParams = BuildAllowedToolParameterMap(typeof(ArchLensTools));
         filters.AddListToolsFilter(next => async (context, cancellationToken) =>
         {
             var result = await next(context, cancellationToken);
-            McpSchemaEnhancer.ApplyListToolsFilter(result, feedbackOptions.Mode);
+            McpSchemaEnhancer.ApplyListToolsFilter(result);
             return result;
         });
         filters.AddCallToolFilter(next => async (context, cancellationToken) =>
         {
             var toolName = context.Params?.Name ?? "tool";
-            if (feedbackOptions.Mode == FeedbackMode.Off &&
-                string.Equals(toolName, "give_feedback", StringComparison.Ordinal))
-            {
-                throw new ModelContextProtocol.McpProtocolException(
-                    $"Unknown tool '{toolName}'.",
-                    ModelContextProtocol.McpErrorCode.InvalidParams);
-            }
             if (context.Params?.Arguments is { Count: > 0 } providedArgs &&
                 toolAllowedParams.TryGetValue(toolName, out var allowedParams))
             {

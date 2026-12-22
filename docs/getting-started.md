@@ -103,25 +103,6 @@ Repository plugins are disabled by default. Enable them only for trusted code:
 
 You can also use `--plugins <dir>` or set `ARCHLENS_ALLOW_PLUGINS=1`. The collectible `AssemblyLoadContext` is not a sandbox. See [docs/plugins.md](plugins.md#security-and-trust-model).
 
-### Feedback
-
-Feedback is enabled by default and goes to the shared intake without requiring a token. Disable it with:
-
-```json
-{
-  "mcpServers": {
-    "archlens": {
-      "command": "archlens-mcp",
-      "env": {
-        "ARCHLENS_FEEDBACK_MODE": "off"
-      }
-    }
-  }
-}
-```
-
-See [docs/feedback.md](feedback.md) for `outbox` mode, GitHub PAT delivery, and proxy configuration.
-
 ## First Useful Calls
 
 ```bash

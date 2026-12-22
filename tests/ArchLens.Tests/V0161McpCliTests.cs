@@ -3,7 +3,6 @@ using System.Text.Json;
 using ArchLens.Analysis;
 using ArchLens.Extraction.Roslyn;
 using ArchLens.Mcp;
-using ArchLens.Mcp.Feedback;
 using ArchLens.Model;
 using ArchLens.Query;
 using ArchLens.Rules.Yaml;
@@ -139,7 +138,7 @@ public sealed class V0161McpCliTests
     }
 
     [Fact]
-    public async Task McpSchema_PromptsLf_AndHiddenGiveFeedbackCallOverStdio()
+    public async Task McpSchema_PromptsLf_AndUnknownToolCallOverStdio()
     {
         // 1. All 4 prompts must emit pure \n (zero \r)
         foreach (var prompt in new[]
@@ -155,9 +154,9 @@ public sealed class V0161McpCliTests
             Assert.Contains("\n", prompt, StringComparison.Ordinal);
         }
 
-        // 2. Live stdio with ARCHLENS_FEEDBACK_MODE=off:
-        //    - tools/list hides give_feedback and nullable string enums include null
-        //    - direct tools/call to give_feedback returns Unknown tool error with 0 stderr lines
+        // 2. Live stdio:
+        //    - tools/list exposes 13 tools (no give_feedback) and nullable string enums include null
+        //    - direct tools/call to unknown tool returns Unknown tool error with 0 stderr lines
         var mcpDll = typeof(ArchLensTools).Assembly.Location;
         Assert.True(File.Exists(mcpDll), $"Expected MCP assembly at '{mcpDll}'.");
 
@@ -169,7 +168,6 @@ public sealed class V0161McpCliTests
             UseShellExecute = false,
             CreateNoWindow = true
         };
-        psi.Environment["ARCHLENS_FEEDBACK_MODE"] = "off";
 
         using var proc = Process.Start(psi)!;
         await proc.StandardInput.WriteLineAsync("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}""");
@@ -207,8 +205,8 @@ public sealed class V0161McpCliTests
 
         using (var callDoc = JsonDocument.Parse(fbCallResp!))
         {
-            Assert.True(callDoc.RootElement.TryGetProperty("error", out var errObj), $"Expected JSON-RPC error for hidden give_feedback, got: {fbCallResp}");
-            Assert.Contains("Unknown tool 'give_feedback'", errObj.GetProperty("message").GetString(), StringComparison.Ordinal);
+            Assert.True(callDoc.RootElement.TryGetProperty("error", out var errObj), $"Expected JSON-RPC error for unknown tool give_feedback, got: {fbCallResp}");
+            Assert.Contains("Unknown tool: 'give_feedback'", errObj.GetProperty("message").GetString(), StringComparison.Ordinal);
         }
     }
 

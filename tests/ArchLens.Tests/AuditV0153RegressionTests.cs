@@ -1,13 +1,10 @@
 using System.Diagnostics;
-using System.Net;
-using System.Net.Http;
 using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using ArchLens.Analysis;
 using ArchLens.Extraction.Metadata;
 using ArchLens.Extraction.Roslyn;
-using ArchLens.Mcp.Feedback;
 using ArchLens.Model;
 using ArchLens.Query;
 using ArchLens.Rules.Yaml;
@@ -537,70 +534,6 @@ public sealed class AuditV0153RegressionTests
     }
 
     [Fact]
-    public async Task Feedback_SanitizerJsonEscapedSecretsAndWindowsPaths_HttpSenderAndOutboxHardening()
-    {
-        // 1. JSON-escaped secrets & Windows path variants
-        var dirty = """{"Authorization": "Bearer eyJabc.def.ghi", "token": \"secret_value_123\", "path1": "C:\\Users\\alice\\repo", "path2": "c:/users/bob/src"}""";
-        var clean = FeedbackSanitizer.Prepare(dirty, 1000);
-        Assert.DoesNotContain("eyJabc", clean, StringComparison.Ordinal);
-        Assert.DoesNotContain("secret_value_123", clean, StringComparison.Ordinal);
-        Assert.DoesNotContain("alice", clean, StringComparison.OrdinalIgnoreCase);
-        Assert.DoesNotContain("bob", clean, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("%USERPROFILE%", clean, StringComparison.Ordinal);
-
-        // 2. HttpFeedbackSender handles malformed endpoint URL & non-string JSON URL cleanly
-        var tempDir = CreateTempDir();
-        try
-        {
-            var sample = new FeedbackReport(
-                Id: Guid.NewGuid(),
-                Category: "bug",
-                Severity: "medium",
-                Summary: "s",
-                Details: "d",
-                Area: "check_rules",
-                Tool: "check_rules",
-                ArchLensVersion: "0.15.3",
-                Runtime: ".NET 10.0",
-                CreatedAtUtc: DateTimeOffset.UtcNow,
-                Fingerprint: FeedbackReport.ComputeFingerprint("bug", "check_rules", "s"));
-
-            using var unusedHttp = new HttpClient();
-            var badOptions = new FeedbackOptions(FeedbackMode.Auto, FeedbackOptions.DefaultRepository, null, "not a valid uri ::::", 5, tempDir);
-            var malformedSender = new HttpFeedbackSender(badOptions, unusedHttp);
-            var badRes = await malformedSender.SendAsync(sample, CancellationToken.None);
-            Assert.False(badRes.Delivered);
-            Assert.False(string.IsNullOrWhiteSpace(badRes.Error));
-
-            using var fakeClient = new HttpClient(new StubHttpHandler("""{"issue_url": 12345, "url": "https://example.com/fb/1"}"""));
-            var okOptions = new FeedbackOptions(FeedbackMode.Auto, FeedbackOptions.DefaultRepository, null, "https://feedback.example.test/v1/feedback", 5, tempDir);
-            var okSender = new HttpFeedbackSender(okOptions, fakeClient);
-            var okRes = await okSender.SendAsync(sample, CancellationToken.None);
-            Assert.True(okRes.Delivered);
-            Assert.Equal("https://example.com/fb/1", okRes.IssueUrl);
-
-            // 3. FeedbackOutbox rejects empty JSON `{}` entry (null Report) & FeedbackService reports Failed when outbox unwritable
-            var outbox = new FeedbackOutbox(okOptions);
-            File.WriteAllText(Path.Combine(tempDir, "corrupt.json"), "{}");
-            Assert.Empty(outbox.ReadAll());
-
-            // Point outbox dir to an existing regular file so directory creation fails
-            var fileAsDir = Path.Combine(tempDir, "not-a-dir");
-            File.WriteAllText(fileAsDir, "block");
-            var blockedOptions = new FeedbackOptions(FeedbackMode.Auto, FeedbackOptions.DefaultRepository, null, "not a valid uri ::::", 5, fileAsDir);
-            var blockedOutbox = new FeedbackOutbox(blockedOptions);
-            var svc = new FeedbackService(blockedOptions, malformedSender, blockedOutbox);
-            var submit = await svc.SubmitAsync(sample, CancellationToken.None);
-            Assert.Equal(FeedbackStatus.Failed, submit.Status);
-            Assert.Contains("outbox_unwritable", submit.Reason, StringComparison.Ordinal);
-        }
-        finally
-        {
-            TryDeleteDir(tempDir);
-        }
-    }
-
-    [Fact]
     public async Task QueryNonFinite_MetadataGenericAttrType_AndCliFlagsAndNestedRoot()
     {
         // 1. SQL SELECT 1e309 produces null instead of throwing on JSON serialization
@@ -695,15 +628,6 @@ public sealed class AuditV0153RegressionTests
         public string MetricName => name;
         public string Description => "Always returns empty";
         public IReadOnlyDictionary<string, double> Calculate(CodeGraph graph) => new Dictionary<string, double>();
-    }
-
-    private sealed class StubHttpHandler(string jsonBody) : HttpMessageHandler
-    {
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
-            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new StringContent(jsonBody, Encoding.UTF8, "application/json")
-            });
     }
 
     private static async Task<(int ExitCode, string Stdout, string Stderr)> RunCliAsync(string cliDll, string args)

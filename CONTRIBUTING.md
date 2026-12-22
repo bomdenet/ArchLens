@@ -34,7 +34,6 @@ dotnet pack src/ArchLens.Mcp -c Release -o artifacts/nupkgs
   - [docs/rules-format.md](docs/rules-format.md) for `.archlens.yaml`.
   - [docs/presets.md](docs/presets.md) for built-in presets.
   - [docs/plugins.md](docs/plugins.md) for plugin interfaces and packaging.
-  - [docs/feedback.md](docs/feedback.md) for feedback delivery.
 - Prefer links over duplicated explanations. If a change adds a CLI flag, MCP parameter, YAML field, or preset, update the matching document in the same change.
 - The docs index is [docs/README.md](docs/README.md).
 

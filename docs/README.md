@@ -11,10 +11,10 @@ This directory contains the canonical user and contributor documentation. The ro
 | [presets.md](presets.md) | Built-in presets, aliases, layer aliases, `init`, and `suggest-config`. |
 | [architecture.md](architecture.md) | Layering, canonical `CodeGraph`, extension points, and caching. |
 | [plugins.md](plugins.md) | Plugin authoring, packaging, security, and guardrails. |
-| [feedback.md](feedback.md) | `give_feedback` delivery, environment variables, and proxy contract. |
 | [agent-workflow.md](agent-workflow.md) | Recommended MCP workflow for coding agents. |
+| [audit-backlog.md](audit-backlog.md) | Architecture and code-quality audit findings and remediation backlog. |
 | [../CONTRIBUTING.md](../CONTRIBUTING.md) | Build, test, docs, versioning, and PR checklist. |
-| [../SECURITY.md](../SECURITY.md) | Vulnerability reporting, plugin trust model, feedback privacy. |
+| [../SECURITY.md](../SECURITY.md) | Vulnerability reporting and plugin trust model. |
 | [../CHANGELOG.md](../CHANGELOG.md) | Release notes and the documentation restructure. |
 | [../AGENTS.md](../AGENTS.md) | Repository rules for AI coding agents. |
 
@@ -28,6 +28,5 @@ This directory contains the canonical user and contributor documentation. The ro
   - YAML rule or field → `rules-format.md`
   - preset or threshold → `presets.md`
   - plugin interface or packaging → `plugins.md`
-  - feedback behavior or environment variable → `feedback.md`
 - Code-level `[Description]` attributes and `archlens --help` are concise surfaces; the Markdown files above are the detailed references.
 - Keep links relative and verify them before committing.

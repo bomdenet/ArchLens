@@ -157,7 +157,6 @@ public sealed class V0162ExtractionMcpTests
                 UseShellExecute = false,
                 CreateNoWindow = true
             };
-            psi.Environment["ARCHLENS_FEEDBACK_MODE"] = "off";
 
             using var mcpProc = Process.Start(psi)!;
             var stderrTask = mcpProc.StandardError.ReadToEndAsync();

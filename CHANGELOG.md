@@ -6,9 +6,19 @@ Earlier releases are available in the git history.
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-22
+
+### Removed
+
+- Removed the `give_feedback` MCP tool, its background outbox/HTTP feedback subsystem (`ArchLens.Mcp.Feedback`), `ARCHLENS_FEEDBACK_*` environment variables, and `docs/feedback.md`. The MCP server now exposes 13 local analysis tools with no outbound network reporting.
+
+### Added
+
+- Added `docs/audit-backlog.md` documenting architecture, complexity, caching, testing, and capability gaps identified during a full codebase audit.
+
 ### Changed
 
-- Restructured the documentation into focused guides: getting started, CLI, MCP tools, rules, presets, architecture, plugins, feedback, and agent workflow.
+- Restructured the documentation into focused guides: getting started, CLI, MCP tools, rules, presets, architecture, plugins, and agent workflow.
 - Replaced duplicated README feature details with links to canonical documents.
 - Added `CONTRIBUTING.md`, `SECURITY.md`, `LICENSE`, `CHANGELOG.md`, `docs/README.md`, and `.gitattributes`.
 

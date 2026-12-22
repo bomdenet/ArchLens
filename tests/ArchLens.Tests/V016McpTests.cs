@@ -5,7 +5,6 @@ using System.Text.Json;
 using ArchLens.Analysis;
 using ArchLens.Extraction.Roslyn;
 using ArchLens.Mcp;
-using ArchLens.Mcp.Feedback;
 using ArchLens.Model;
 using ArchLens.Query;
 using ArchLens.Rules.Yaml;
@@ -19,7 +18,7 @@ namespace ArchLens.Tests;
 public sealed class V016McpTests
 {
     [Fact]
-    public void ReadOnlyAnnotations_AndSchemaEnhancer_EnforceEnumsAndFeedbackVisibility()
+    public void ReadOnlyAnnotations_AndSchemaEnhancer_EnforceEnums()
     {
         var readOnlyTools = new HashSet<string>(StringComparer.Ordinal)
         {
@@ -44,14 +43,7 @@ public sealed class V016McpTests
 
         Assert.False(archMethods["diff"].ReadOnly);
 
-        var feedbackAttr = typeof(FeedbackTools)
-            .GetMethods(BindingFlags.Public | BindingFlags.Instance)
-            .Select(m => m.GetCustomAttribute<McpServerToolAttribute>())
-            .Single(a => a is not null);
-        Assert.Equal("give_feedback", feedbackAttr!.Name);
-        Assert.False(feedbackAttr.ReadOnly);
-
-        // Verify McpSchemaEnhancer hides give_feedback when FeedbackMode.Off and injects enums
+        // Verify McpSchemaEnhancer injects enums and strict additionalProperties
         static Tool MakeTool(string name, string schemaJson) => new()
         {
             Name = name,
@@ -67,14 +59,11 @@ public sealed class V016McpTests
                 MakeTool("analyzers", """{"type":"object","properties":{"profile":{"type":["string","null"],"default":null},"minSeverity":{"type":["string","null"],"default":null}}}"""),
                 MakeTool("dead_code", """{"type":"object","properties":{"scope":{"type":"string"},"profile":{"type":["string","null"],"default":null}}}"""),
                 MakeTool("export_diagram", """{"type":"object","properties":{"format":{"type":"string"},"scope":{"type":"string"}}}"""),
-                MakeTool("di_analysis", """{"type":"object","properties":{"lifetime":{"type":["string","null"],"default":null}}}"""),
-                MakeTool("give_feedback", """{"type":"object","properties":{"category":{"type":"string"},"severity":{"type":"string"}}}""")
+                MakeTool("di_analysis", """{"type":"object","properties":{"lifetime":{"type":["string","null"],"default":null}}}""")
             ]
         };
 
-        McpSchemaEnhancer.ApplyListToolsFilter(list, FeedbackMode.Off);
-
-        Assert.DoesNotContain(list.Tools, t => t.Name == "give_feedback");
+        McpSchemaEnhancer.ApplyListToolsFilter(list);
 
         var hotspotsProps = list.Tools.Single(t => t.Name == "hotspots").InputSchema.GetProperty("properties");
         Assert.Equal(new string?[] { "type", "namespace", "method" }, GetEnumStrings(hotspotsProps.GetProperty("scope")));
@@ -103,7 +92,7 @@ public sealed class V016McpTests
     }
 
     [Fact]
-    public async Task LiveMcpStdio_ToolsList_IsCompact_HasEnums_HidesFeedbackWhenOff_AndSuppressesExpectedStderrStackTraces()
+    public async Task LiveMcpStdio_ToolsList_IsCompact_HasEnums_AndSuppressesExpectedStderrStackTraces()
     {
         var mcpDll = typeof(ArchLensTools).Assembly.Location;
         Assert.True(File.Exists(mcpDll), $"Expected MCP assembly at '{mcpDll}'.");
@@ -116,7 +105,6 @@ public sealed class V016McpTests
             UseShellExecute = false,
             CreateNoWindow = true
         };
-        psi.Environment["ARCHLENS_FEEDBACK_MODE"] = "off";
 
         using var proc = Process.Start(psi)!;
         await proc.StandardInput.WriteLineAsync("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}""");

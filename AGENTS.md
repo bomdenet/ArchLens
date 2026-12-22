@@ -31,7 +31,6 @@
   - YAML rules: `docs/rules-format.md`
   - presets: `docs/presets.md`
   - plugin interfaces: `docs/plugins.md`
-  - feedback behavior: `docs/feedback.md`
 - Prefer links over copies. Keep one canonical explanation per topic and link to it from summaries.
 
 ## Build and Verification

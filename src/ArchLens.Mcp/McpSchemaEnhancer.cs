@@ -1,6 +1,5 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using ArchLens.Mcp.Feedback;
 using Microsoft.Extensions.Logging;
 using ModelContextProtocol;
 using ModelContextProtocol.Protocol;
@@ -8,9 +7,8 @@ using ModelContextProtocol.Protocol;
 namespace ArchLens.Mcp;
 
 /// <summary>
-/// Post-processes MCP <c>tools/list</c> responses to enforce strict schemas, inject JSON Schema
-/// <c>enum</c> constraints on strictly enumerated string parameters, and hide <c>give_feedback</c>
-/// when feedback collection is disabled.
+/// Post-processes MCP <c>tools/list</c> responses to enforce strict schemas and inject JSON Schema
+/// <c>enum</c> constraints on strictly enumerated string parameters.
 /// </summary>
 internal static class McpSchemaEnhancer
 {
@@ -32,27 +30,14 @@ internal static class McpSchemaEnhancer
             [("hotspots", "scope")] = ["type", "namespace", "method"],
             [("dead_code", "scope")] = ["type", "method"],
             [("dead_code", "profile")] = ["auto", "app", "lib", "strict"],
-            [("analyzers", "profile")] = ["architectural", "project", "all"],
-            [("give_feedback", "category")] = ["bug", "missing_feature", "usability", "performance", "security", "other"],
-            [("give_feedback", "severity")] = ["low", "medium", "high"]
+            [("analyzers", "profile")] = ["architectural", "project", "all"]
         };
 
-    public static void ApplyListToolsFilter(ListToolsResult result, FeedbackMode feedbackMode)
+    public static void ApplyListToolsFilter(ListToolsResult result)
     {
         if (result.Tools is not { Count: > 0 })
         {
             return;
-        }
-
-        if (feedbackMode == FeedbackMode.Off)
-        {
-            for (var i = result.Tools.Count - 1; i >= 0; i--)
-            {
-                if (string.Equals(result.Tools[i].Name, "give_feedback", StringComparison.Ordinal))
-                {
-                    result.Tools.RemoveAt(i);
-                }
-            }
         }
 
         foreach (var tool in result.Tools)

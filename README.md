@@ -10,10 +10,10 @@ ArchLens gives AI coding agents architectural visibility similar to NDepend, but
 
 - **Roslyn and IL extraction** — semantic analysis for solutions and projects, plus a fast compiled `.dll`/`.pdb` reader for overviews and dependency maps. See [docs/architecture.md](docs/architecture.md).
 - **Declarative architecture rules and presets** — layer boundaries, cycles, metrics, god classes, DI captive dependencies, naming, dead code, and slice isolation. See [docs/rules-format.md](docs/rules-format.md) and [docs/presets.md](docs/presets.md).
-- **A focused MCP toolset** — overview, rules, hotspots, dead code, DI, analyzers, SQL, diagrams, impact, diff, and optional feedback. See [docs/mcp-tools.md](docs/mcp-tools.md).
+- **A focused MCP toolset** — overview, rules, hotspots, dead code, DI, analyzers, SQL, diagrams, impact, and diff. See [docs/mcp-tools.md](docs/mcp-tools.md).
 - **CLI for developers and CI** — text, JSON, SARIF, HTML reports, baselines, and git-ref diffs. See [docs/cli.md](docs/cli.md).
 - **Plugins** — custom rules, metrics, and entry-point detectors loaded from `.archlens/plugins/*.dll` behind an explicit opt-in. See [docs/plugins.md](docs/plugins.md).
-- **Agent workflow support** — MCP initialize instructions, `archlens init --agent` for `AGENTS.md`, prompts, resources, a recommended workflow, and an optional feedback loop. See [docs/agent-workflow.md](docs/agent-workflow.md) and [docs/feedback.md](docs/feedback.md).
+- **Agent workflow support** — MCP initialize instructions, `archlens init --agent` for `AGENTS.md`, prompts, resources, and a recommended workflow. See [docs/agent-workflow.md](docs/agent-workflow.md).
 
 ---
 
@@ -72,8 +72,6 @@ For a source checkout, build the server first and point the client at the built 
 
 > **Plugin security:** repository plugins are disabled by default. Enable them only for trusted code with `archlens-mcp --allow-plugins` or `ARCHLENS_ALLOW_PLUGINS=1`. The collectible `AssemblyLoadContext` isolates loading and identity; it is **not** a sandbox. See [docs/plugins.md](docs/plugins.md#security-and-trust-model).
 
-> **Feedback:** the optional `give_feedback` MCP tool sends sanitized reports to the shared intake by default. Set `ARCHLENS_FEEDBACK_MODE=off` to disable it. See [docs/feedback.md](docs/feedback.md).
-
 ---
 
 ## Documentation
@@ -87,7 +85,6 @@ For a source checkout, build the server first and point the client at the built 
 | [docs/presets.md](docs/presets.md) | Built-in presets, aliases, `init`, `suggest-config`, thresholds. |
 | [docs/architecture.md](docs/architecture.md) | Layering, canonical `CodeGraph`, extension points, caching. |
 | [docs/plugins.md](docs/plugins.md) | Plugin authoring, packaging, security, and guardrails. |
-| [docs/feedback.md](docs/feedback.md) | `give_feedback` delivery, environment variables, proxy contract. |
 | [docs/agent-workflow.md](docs/agent-workflow.md) | Recommended MCP workflow for coding agents. |
 | [docs/README.md](docs/README.md) | Documentation index and ownership notes. |
 | [AGENTS.md](AGENTS.md) | Repository rules for AI coding agents. |

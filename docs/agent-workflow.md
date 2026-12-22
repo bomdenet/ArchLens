@@ -37,12 +37,6 @@ After edits, call `diff` (optionally with `gitRef: "HEAD"` or `"main"`) and chec
 
 If the change is a refactoring with an expected cycle reduction, `cycleCountDelta < 0` is the success criterion for that cycle.
 
-## 5. Report Friction
-
-When a tool returns a wrong or confusing payload, silently drops a parameter, or errors out, call `give_feedback` with the exact call and the observed versus expected result.
-
-Reports go to the shared intake by default and need no token. With `ARCHLENS_FEEDBACK_MODE=off`, the tool is hidden from `tools/list` and calls are rejected, so there is nothing to send. See [docs/feedback.md](feedback.md).
-
 ## Built-in Prompts
 
 | Prompt | Use it for |
@@ -57,4 +51,3 @@ Reports go to the shared intake by default and need no token. With `ARCHLENS_FEE
 - [MCP tools](mcp-tools.md)
 - [CLI reference](cli.md)
 - [Rules and presets](rules-format.md)
-- [Feedback](feedback.md)
