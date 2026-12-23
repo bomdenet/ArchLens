@@ -185,7 +185,7 @@ internal static partial class RazorMetadataScanner
             return new RazorProjectScanResult(components, 0);
         }
 
-        var razorFiles = EnumerateRazorFiles(projectDir);
+        var razorFiles = RazorTextParser.EnumerateRazorFiles(projectDir);
         if (razorFiles.Count == 0)
         {
             return new RazorProjectScanResult(components, 0);
@@ -203,7 +203,7 @@ internal static partial class RazorMetadataScanner
                 {
                     var text = File.ReadAllText(file);
                     var dir = Path.GetDirectoryName(file) ?? projectDir;
-                    importsByDir[dir] = ExtractUsings(text);
+                    importsByDir[dir] = RazorTextParser.ExtractUsings(text);
                 }
                 catch
                 {
@@ -236,16 +236,16 @@ internal static partial class RazorMetadataScanner
                 continue;
             }
 
-            var ns = ResolveComponentNamespace(content, file, projectDir, effectiveRootNs);
-            var typeParams = ExtractTypeParameters(content);
+            var ns = RazorTextParser.ResolveComponentNamespace(content, file, projectDir, effectiveRootNs);
+            var typeParams = RazorTextParser.ExtractTypeParameters(content);
             var genericSuffix = typeParams.Count > 0 ? $"<{string.Join(", ", typeParams)}>" : string.Empty;
             var typeId = string.IsNullOrWhiteSpace(ns)
                 ? $"{simpleName}{genericSuffix}"
                 : $"{ns}.{simpleName}{genericSuffix}";
             var relPath = SymbolDependencyExtractor.MakeRelativePath(rootDir, file);
-            var lineCount = CountLines(content);
+            var lineCount = RazorTextParser.CountLines(content);
 
-            var usings = CollectEffectiveUsings(file, projectDir, importsByDir, content, extraGlobalUsings);
+            var usings = RazorTextParser.CollectEffectiveUsings(file, projectDir, importsByDir, content, extraGlobalUsings);
             var isEntryPoint = PageDirectiveRegex().IsMatch(content) ||
                                EntryPointFileNames.Contains(simpleName) ||
                                content.Contains("LayoutComponentBase", StringComparison.Ordinal) ||
@@ -276,9 +276,9 @@ internal static partial class RazorMetadataScanner
 
     public static RazorCodeAnalysisResult AnalyzeCodeBlocks(RazorComponentInfo comp)
     {
-        var stripped = StripComments(comp.Content);
-        var markupOnly = BlankCodeBlocksPreservingLines(stripped);
-        var (markupCc, markupCog) = ComputeMarkupComplexity(markupOnly);
+        var stripped = RazorTextParser.StripComments(comp.Content);
+        var markupOnly = RazorTextParser.BlankCodeBlocksPreservingLines(stripped);
+        var (markupCc, markupCog) = RazorMarkupComplexityCalculator.ComputeMarkupComplexity(markupOnly);
         var memberTypes = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (Match m in InjectDirectiveRegex().Matches(stripped))
         {
@@ -290,7 +290,7 @@ internal static partial class RazorMetadataScanner
             }
         }
 
-        var blocks = ExtractCodeBlocks(stripped);
+        var blocks = RazorTextParser.ExtractCodeBlocks(stripped);
         if (blocks.Count == 0)
         {
             return new RazorCodeAnalysisResult(
@@ -807,315 +807,6 @@ internal static partial class RazorMetadataScanner
         }
     }
 
-    private static (int Cyclomatic, int Cognitive) ComputeMarkupComplexity(string markup)
-    {
-        if (string.IsNullOrWhiteSpace(markup))
-        {
-            return (0, 0);
-        }
-
-        var decisions = 0;
-        var cognitive = 0;
-        var braceStack = new Stack<byte>(); // 0 = plain block, 1 = control-flow nesting block, 2 = @{ ... } inline code block
-        var nestingDepth = 0;
-        var inlineCodeBlockDepth = 0;
-        var pendingControlBrace = false;
-
-        int i = 0;
-        var len = markup.Length;
-
-        bool MatchKeywordAt(int pos, string kw)
-        {
-            if (pos < 0 || pos + kw.Length > len) return false;
-            if (!markup.AsSpan(pos, kw.Length).Equals(kw, StringComparison.Ordinal)) return false;
-            if (pos + kw.Length < len && (char.IsLetterOrDigit(markup[pos + kw.Length]) || markup[pos + kw.Length] == '_'))
-            {
-                return false;
-            }
-            return true;
-        }
-
-        void CountConditionOperators(int openParenIdx, out int closeParenIdx)
-        {
-            var pDepth = 0;
-            var inStr = false;
-            var inChar = false;
-            string? lastLogical = null;
-            closeParenIdx = openParenIdx;
-
-            for (var j = openParenIdx; j < len; j++)
-            {
-                var ch = markup[j];
-                if (inStr)
-                {
-                    if (ch == '\\') { j++; continue; }
-                    if (ch == '"') inStr = false;
-                    continue;
-                }
-                if (inChar)
-                {
-                    if (ch == '\\') { j++; continue; }
-                    if (ch == '\'') inChar = false;
-                    continue;
-                }
-                if (ch == '"') { inStr = true; continue; }
-                if (ch == '\'') { inChar = true; continue; }
-
-                if (ch == '(') { pDepth++; continue; }
-                if (ch == ')')
-                {
-                    pDepth--;
-                    if (pDepth == 0)
-                    {
-                        closeParenIdx = j;
-                        return;
-                    }
-                    continue;
-                }
-
-                if (j + 1 < len)
-                {
-                    var two = markup.AsSpan(j, 2);
-                    if (two.Equals("&&", StringComparison.Ordinal) || two.Equals("||", StringComparison.Ordinal))
-                    {
-                        decisions++;
-                        var op = two.ToString();
-                        if (!string.Equals(lastLogical, op, StringComparison.Ordinal))
-                        {
-                            cognitive++;
-                            lastLogical = op;
-                        }
-                        j++;
-                        continue;
-                    }
-                    if (two.Equals("??", StringComparison.Ordinal))
-                    {
-                        decisions++;
-                        j++;
-                        continue;
-                    }
-                }
-                if (ch == '?' && j + 1 < len && markup[j + 1] != '?' && markup[j + 1] != '.' && markup[j + 1] != '[')
-                {
-                    decisions++;
-                    cognitive += 1 + nestingDepth;
-                }
-            }
-        }
-
-        while (i < len)
-        {
-            var c = markup[i];
-
-            if (c == '"')
-            {
-                i++;
-                while (i < len)
-                {
-                    if (markup[i] == '\\') { i += 2; continue; }
-                    if (markup[i] == '"') { i++; break; }
-                    i++;
-                }
-                continue;
-            }
-
-            if (c == '{')
-            {
-                braceStack.Push(pendingControlBrace ? (byte)1 : (byte)0);
-                if (pendingControlBrace)
-                {
-                    nestingDepth++;
-                    pendingControlBrace = false;
-                }
-                i++;
-                continue;
-            }
-
-            if (c == '}')
-            {
-                if (braceStack.Count > 0)
-                {
-                    var popped = braceStack.Pop();
-                    if (popped == 1)
-                    {
-                        nestingDepth = Math.Max(0, nestingDepth - 1);
-                    }
-                    else if (popped == 2)
-                    {
-                        inlineCodeBlockDepth = Math.Max(0, inlineCodeBlockDepth - 1);
-                    }
-                }
-                i++;
-                // Check for trailing `else if (...)` or `else {` or `catch (...)` right after `}`
-                var k = i;
-                while (k < len && char.IsWhiteSpace(markup[k])) k++;
-                if (MatchKeywordAt(k, "else"))
-                {
-                    var afterElse = k + 4;
-                    while (afterElse < len && char.IsWhiteSpace(markup[afterElse])) afterElse++;
-                    if (MatchKeywordAt(afterElse, "if"))
-                    {
-                        decisions++;
-                        cognitive++;
-                        var p = afterElse + 2;
-                        while (p < len && char.IsWhiteSpace(markup[p])) p++;
-                        if (p < len && markup[p] == '(')
-                        {
-                            CountConditionOperators(p, out var closeP);
-                            i = closeP + 1;
-                        }
-                        else
-                        {
-                            i = afterElse + 2;
-                        }
-                        pendingControlBrace = true;
-                        continue;
-                    }
-                    else if (afterElse < len && markup[afterElse] == '{')
-                    {
-                        cognitive++;
-                        i = afterElse;
-                        pendingControlBrace = true;
-                        continue;
-                    }
-                }
-                else if (MatchKeywordAt(k, "catch"))
-                {
-                    decisions++;
-                    cognitive += 1 + nestingDepth;
-                    var p = k + 5;
-                    while (p < len && char.IsWhiteSpace(markup[p])) p++;
-                    if (p < len && markup[p] == '(')
-                    {
-                        CountConditionOperators(p, out var closeP);
-                        i = closeP + 1;
-                    }
-                    else
-                    {
-                        i = k + 5;
-                    }
-                    pendingControlBrace = true;
-                    continue;
-                }
-                continue;
-            }
-
-            if (c == '@')
-            {
-                if (i + 1 < len && markup[i + 1] == '@')
-                {
-                    i += 2;
-                    continue;
-                }
-
-                var kwStart = i + 1;
-                string? matchedKw = null;
-                if (MatchKeywordAt(kwStart, "foreach")) matchedKw = "foreach";
-                else if (MatchKeywordAt(kwStart, "switch")) matchedKw = "switch";
-                else if (MatchKeywordAt(kwStart, "while")) matchedKw = "while";
-                else if (MatchKeywordAt(kwStart, "for")) matchedKw = "for";
-                else if (MatchKeywordAt(kwStart, "if")) matchedKw = "if";
-                else if (MatchKeywordAt(kwStart, "do")) matchedKw = "do";
-                else if (MatchKeywordAt(kwStart, "try")) matchedKw = "try";
-
-                if (matchedKw is not null)
-                {
-                    if (matchedKw != "try")
-                    {
-                        if (matchedKw != "switch") decisions++;
-                        cognitive += 1 + nestingDepth;
-                    }
-                    var p = kwStart + matchedKw.Length;
-                    while (p < len && char.IsWhiteSpace(markup[p])) p++;
-                    if (p < len && markup[p] == '(')
-                    {
-                        CountConditionOperators(p, out var closeP);
-                        i = closeP + 1;
-                    }
-                    else
-                    {
-                        i = kwStart + matchedKw.Length;
-                    }
-                    pendingControlBrace = matchedKw != "try";
-                    continue;
-                }
-
-                // Explicit Razor expression `@(a && b ? x : y)`
-                if (i + 1 < len && markup[i + 1] == '(')
-                {
-                    CountConditionOperators(i + 1, out var closeP);
-                    i = closeP + 1;
-                    continue;
-                }
-
-                // Razor inline code block `@{ ... }`
-                if (i + 1 < len && markup[i + 1] == '{')
-                {
-                    braceStack.Push(2);
-                    inlineCodeBlockDepth++;
-                    i += 2;
-                    continue;
-                }
-            }
-
-            if ((nestingDepth > 0 || inlineCodeBlockDepth > 0) && (i == 0 || !char.IsLetterOrDigit(markup[i - 1]) && markup[i - 1] != '_' && markup[i - 1] != '@'))
-            {
-                if (MatchKeywordAt(i, "case"))
-                {
-                    var afterCase = i + 4;
-                    if (afterCase < len && char.IsWhiteSpace(markup[afterCase]))
-                    {
-                        decisions++;
-                        i = afterCase;
-                        continue;
-                    }
-                }
-
-                // Bare (non-@-prefixed) C# control-flow statements inside @if/@foreach/@{...} code blocks
-                string? bareKw = null;
-                if (MatchKeywordAt(i, "foreach")) bareKw = "foreach";
-                else if (MatchKeywordAt(i, "switch")) bareKw = "switch";
-                else if (MatchKeywordAt(i, "while")) bareKw = "while";
-                else if (MatchKeywordAt(i, "for")) bareKw = "for";
-                else if (MatchKeywordAt(i, "if")) bareKw = "if";
-                else if (MatchKeywordAt(i, "do")) bareKw = "do";
-                else if (MatchKeywordAt(i, "try")) bareKw = "try";
-
-                if (bareKw is not null)
-                {
-                    var afterKw = i + bareKw.Length;
-                    var p = afterKw;
-                    while (p < len && char.IsWhiteSpace(markup[p])) p++;
-                    var looksLikeControlStmt = bareKw is "do" or "try"
-                        ? (p < len && markup[p] == '{')
-                        : (p < len && markup[p] == '(');
-                    if (looksLikeControlStmt)
-                    {
-                        if (bareKw != "try")
-                        {
-                            if (bareKw != "switch") decisions++;
-                            cognitive += 1 + nestingDepth;
-                        }
-                        if (p < len && markup[p] == '(')
-                        {
-                            CountConditionOperators(p, out var closeP);
-                            i = closeP + 1;
-                        }
-                        else
-                        {
-                            i = afterKw;
-                        }
-                        pendingControlBrace = bareKw != "try";
-                        continue;
-                    }
-                }
-            }
-
-            i++;
-        }
-
-        return decisions == 0 && cognitive == 0 ? (0, 0) : (1 + decisions, cognitive);
-    }
 
     private static AccessibilityKind MapSyntaxAccessibility(SyntaxTokenList modifiers)
     {
@@ -1268,203 +959,6 @@ internal static partial class RazorMetadataScanner
         }
     }
 
-    private static List<(string Body, int StartLine)> ExtractCodeBlocks(string stripped)
-    {
-        var blocks = new List<(string Body, int StartLine)>();
-        foreach (Match m in CodeBlockStartRegex().Matches(stripped))
-        {
-            var openBrace = m.Index + m.Length - 1;
-            var endBrace = FindMatchingCodeBlockBrace(stripped, openBrace);
-
-            if (endBrace > openBrace)
-            {
-                var body = stripped[(openBrace + 1)..endBrace];
-                var startLine = ComputeLineNumber(stripped, openBrace + 1);
-                blocks.Add((body, startLine));
-            }
-        }
-        return blocks;
-    }
-
-    private static string BlankCodeBlocksPreservingLines(string stripped)
-    {
-        var chars = stripped.ToCharArray();
-        foreach (Match m in CodeBlockStartRegex().Matches(stripped))
-        {
-            var openBrace = m.Index + m.Length - 1;
-            var endBrace = FindMatchingCodeBlockBrace(stripped, openBrace);
-
-            if (endBrace > openBrace)
-            {
-                for (var k = m.Index; k <= endBrace; k++)
-                {
-                    if (chars[k] != '\n' && chars[k] != '\r') chars[k] = ' ';
-                }
-            }
-        }
-        return new string(chars);
-    }
-
-    private static int FindMatchingCodeBlockBrace(string text, int openBrace)
-    {
-        var depth = 0;
-        var i = openBrace;
-        while (i < text.Length)
-        {
-            var c = text[i];
-
-            if (c == '/' && i + 1 < text.Length && text[i + 1] == '/')
-            {
-                i += 2;
-                while (i < text.Length && text[i] != '\n') i++;
-                continue;
-            }
-            if (c == '/' && i + 1 < text.Length && text[i + 1] == '*')
-            {
-                i += 2;
-                while (i + 1 < text.Length && !(text[i] == '*' && text[i + 1] == '/')) i++;
-                i = i + 1 < text.Length ? i + 2 : text.Length;
-                continue;
-            }
-
-            if (TrySkipCSharpStringOrChar(text, ref i))
-            {
-                continue;
-            }
-
-            if (c == '{')
-            {
-                depth++;
-            }
-            else if (c == '}')
-            {
-                depth--;
-                if (depth == 0)
-                {
-                    return i;
-                }
-            }
-            i++;
-        }
-        return -1;
-    }
-
-    private static bool TrySkipCSharpStringOrChar(string text, ref int i)
-    {
-        var c = text[i];
-
-        // Raw string literal: one or more '$' followed by 3+ '"' or bare 3+ '"'
-        if (c is '$' or '"')
-        {
-            var p = i;
-            while (p < text.Length && text[p] == '$') p++;
-            var quoteStart = p;
-            while (p < text.Length && text[p] == '"') p++;
-            var quoteCount = p - quoteStart;
-            if (quoteCount >= 3)
-            {
-                i = p;
-                while (i < text.Length)
-                {
-                    if (text[i] == '"')
-                    {
-                        var runStart = i;
-                        while (i < text.Length && text[i] == '"') i++;
-                        if (i - runStart >= quoteCount) return true;
-                        continue;
-                    }
-                    i++;
-                }
-                return true;
-            }
-        }
-
-        // Verbatim, interpolated, and regular string literals (tracking { ... } holes for C# 11+ interpolated strings)
-        var isVerbatim = false;
-        var isInterpolated = false;
-        if (c == '@' && i + 1 < text.Length && text[i + 1] == '"')
-        {
-            isVerbatim = true;
-            i += 2;
-        }
-        else if ((c == '$' && i + 2 < text.Length && text[i + 1] == '@' && text[i + 2] == '"') ||
-                 (c == '@' && i + 2 < text.Length && text[i + 1] == '$' && text[i + 2] == '"'))
-        {
-            isVerbatim = true;
-            isInterpolated = true;
-            i += 3;
-        }
-        else if (c == '$' && i + 1 < text.Length && text[i + 1] == '"')
-        {
-            isInterpolated = true;
-            i += 2;
-        }
-        else if (c == '"')
-        {
-            i += 1;
-        }
-        else if (c == '\'')
-        {
-            i++;
-            while (i < text.Length)
-            {
-                if (text[i] == '\\') { i += 2; continue; }
-                if (text[i] == '\'') { i++; return true; }
-                if (text[i] == '\n') { return true; }
-                i++;
-            }
-            return true;
-        }
-        else
-        {
-            return false;
-        }
-
-        while (i < text.Length)
-        {
-            if (isInterpolated && text[i] == '{')
-            {
-                if (i + 1 < text.Length && text[i + 1] == '{')
-                {
-                    i += 2;
-                    continue;
-                }
-                i++;
-                var holeDepth = 1;
-                while (i < text.Length && holeDepth > 0)
-                {
-                    if (TrySkipCSharpStringOrChar(text, ref i))
-                    {
-                        continue;
-                    }
-                    if (text[i] == '{') holeDepth++;
-                    else if (text[i] == '}') holeDepth--;
-                    i++;
-                }
-                continue;
-            }
-
-            if (isVerbatim)
-            {
-                if (text[i] == '"')
-                {
-                    if (i + 1 < text.Length && text[i + 1] == '"') { i += 2; continue; }
-                    i++;
-                    return true;
-                }
-                i++;
-            }
-            else
-            {
-                if (text[i] == '\\') { i += 2; continue; }
-                if (text[i] == '"') { i++; return true; }
-                if (text[i] == '\n') { return true; }
-                i++;
-            }
-        }
-
-        return true;
-    }
 
     public static void ResolveAndRecordReferences(
         IReadOnlyList<RazorComponentInfo> components,
@@ -1482,7 +976,7 @@ internal static partial class RazorMetadataScanner
         var typesBySimpleName = new Dictionary<string, List<string>>(StringComparer.Ordinal);
         foreach (var id in knownTypeIds)
         {
-            var simple = ExtractSimpleName(id);
+            var simple = RazorTextParser.ExtractSimpleName(id);
             if (string.IsNullOrEmpty(simple))
             {
                 continue;
@@ -1515,11 +1009,11 @@ internal static partial class RazorMetadataScanner
                 return !projectByTypeId.TryGetValue(targetTypeId, out var targetProj) || allowedProjects.Contains(targetProj);
             }
 
-            var stripped = StripComments(comp.Content);
-            var markupOnly = BlankCodeBlocksPreservingLines(stripped);
+            var stripped = RazorTextParser.StripComments(comp.Content);
+            var markupOnly = RazorTextParser.BlankCodeBlocksPreservingLines(stripped);
             // Preserve quoted HTML attribute values containing `@` (e.g. title="@L10n[GameVisuals.FigureLabelKey(x)]")
             // while still stripping plain non-Razor string literals like href="https://...".
-            var markupNoStrings = StripNonRazorStringLiteralsPreservingLines(markupOnly);
+            var markupNoStrings = RazorTextParser.StripNonRazorStringLiteralsPreservingLines(markupOnly);
             var seenTargets = new HashSet<(string Target, DependencyKind Kind)>();
 
             void TryRecordCandidate(string rawName, DependencyKind kind, int line, bool allowUniqueFallback = false)
@@ -1541,8 +1035,8 @@ internal static partial class RazorMetadataScanner
             // 1. @inherits
             foreach (Match m in InheritsDirectiveRegex().Matches(stripped))
             {
-                var line = ComputeLineNumber(stripped, m.Index);
-                foreach (var typeTok in SplitTypeTokens(m.Groups[1].Value))
+                var line = RazorTextParser.ComputeLineNumber(stripped, m.Index);
+                foreach (var typeTok in RazorTextParser.SplitTypeTokens(m.Groups[1].Value))
                 {
                     TryRecordCandidate(typeTok, DependencyKind.Inherits, line, allowUniqueFallback: true);
                 }
@@ -1551,8 +1045,8 @@ internal static partial class RazorMetadataScanner
             // 2. @implements
             foreach (Match m in ImplementsDirectiveRegex().Matches(stripped))
             {
-                var line = ComputeLineNumber(stripped, m.Index);
-                foreach (var typeTok in SplitTypeTokens(m.Groups[1].Value))
+                var line = RazorTextParser.ComputeLineNumber(stripped, m.Index);
+                foreach (var typeTok in RazorTextParser.SplitTypeTokens(m.Groups[1].Value))
                 {
                     TryRecordCandidate(typeTok, DependencyKind.Implements, line, allowUniqueFallback: true);
                 }
@@ -1561,8 +1055,8 @@ internal static partial class RazorMetadataScanner
             // 3. @inject
             foreach (Match m in InjectDirectiveRegex().Matches(stripped))
             {
-                var line = ComputeLineNumber(stripped, m.Index);
-                foreach (var typeTok in SplitTypeTokens(m.Groups[1].Value))
+                var line = RazorTextParser.ComputeLineNumber(stripped, m.Index);
+                foreach (var typeTok in RazorTextParser.SplitTypeTokens(m.Groups[1].Value))
                 {
                     TryRecordCandidate(typeTok, DependencyKind.FieldOrProperty, line, allowUniqueFallback: true);
                 }
@@ -1571,7 +1065,7 @@ internal static partial class RazorMetadataScanner
             // 4. @layout
             foreach (Match m in LayoutDirectiveRegex().Matches(stripped))
             {
-                var line = ComputeLineNumber(stripped, m.Index);
+                var line = RazorTextParser.ComputeLineNumber(stripped, m.Index);
                 TryRecordCandidate(m.Groups[1].Value, DependencyKind.TypeReference, line, allowUniqueFallback: true);
             }
 
@@ -1580,21 +1074,21 @@ internal static partial class RazorMetadataScanner
             {
                 var tagName = m.Groups[1].Value;
                 if (CommonSystemOrHtmlIdentifiers.Contains(tagName)) continue;
-                var line = ComputeLineNumber(markupNoStrings, m.Index);
+                var line = RazorTextParser.ComputeLineNumber(markupNoStrings, m.Index);
                 TryRecordCandidate(tagName, DependencyKind.TypeReference, line, allowUniqueFallback: true);
             }
 
             // 6. typeof(...) / nameof(...) in markup (outside string literals)
             foreach (Match m in TypeofNameofRegex().Matches(markupNoStrings))
             {
-                var line = ComputeLineNumber(markupNoStrings, m.Index);
+                var line = RazorTextParser.ComputeLineNumber(markupNoStrings, m.Index);
                 TryRecordCandidate(m.Groups[1].Value, DependencyKind.TypeReference, line, allowUniqueFallback: true);
             }
 
             // 7. new TypeName(...) in markup (outside string literals)
             foreach (Match m in ObjectCreationRegex().Matches(markupNoStrings))
             {
-                var line = ComputeLineNumber(markupNoStrings, m.Index);
+                var line = RazorTextParser.ComputeLineNumber(markupNoStrings, m.Index);
                 TryRecordCandidate(m.Groups[1].Value, DependencyKind.ObjectCreation, line, allowUniqueFallback: true);
             }
 
@@ -1604,7 +1098,7 @@ internal static partial class RazorMetadataScanner
             {
                 var ident = m.Groups[1].Value;
                 if (ident.Length < 2 || CommonSystemOrHtmlIdentifiers.Contains(ident)) continue;
-                var line = ComputeLineNumber(markupNoStrings, m.Index);
+                var line = RazorTextParser.ComputeLineNumber(markupNoStrings, m.Index);
                 TryRecordCandidate(ident, DependencyKind.TypeReference, line, allowUniqueFallback: false);
             }
 
@@ -1613,7 +1107,7 @@ internal static partial class RazorMetadataScanner
                 var ident = m.Groups[1].Value;
                 if (ident.Length < 2 || CommonSystemOrHtmlIdentifiers.Contains(ident)) continue;
                 var isCall = m.Groups[3].Success;
-                var line = ComputeLineNumber(markupNoStrings, m.Index);
+                var line = RazorTextParser.ComputeLineNumber(markupNoStrings, m.Index);
                 TryRecordCandidate(
                     ident,
                     isCall ? DependencyKind.MethodCall : DependencyKind.TypeReference,
@@ -1631,25 +1125,7 @@ internal static partial class RazorMetadataScanner
         }
     }
 
-    private static string StripNonRazorStringLiteralsPreservingLines(string text)
-    {
-        return CSharpStringLiteralRegex().Replace(text, m =>
-        {
-            // Keep HTML attribute values that contain Razor `@` expressions (e.g. title="@L10n[GameVisuals.Key()]")
-            if (m.Value.Contains('@', StringComparison.Ordinal))
-            {
-                return m.Value;
-            }
-            var nlCount = 0;
-            foreach (var ch in m.Value) if (ch == '\n') nlCount++;
-            return nlCount == 0 ? "\"\"" : "\"" + new string('\n', nlCount) + "\"";
-        });
-    }
 
-    /// <summary>
-    /// Links methods invoked in .razor markup/@code/@on* handlers back to their calling Razor component
-    /// (via `calledFromMemberBodyBy`) so method-scope dead-code analysis traces reachability through Blazor components.
-    /// </summary>
     public static void ResolveMethodReferences(
         IReadOnlyList<RazorComponentInfo> components,
         List<CodeNode> nodes,
@@ -1750,8 +1226,8 @@ internal static partial class RazorMetadataScanner
 
         foreach (var comp in components)
         {
-            var stripped = RemoveHeaderDirectives(StripComments(comp.Content));
-            var markupOnly = BlankCodeBlocksPreservingLines(stripped);
+            var stripped = RazorTextParser.RemoveHeaderDirectives(RazorTextParser.StripComments(comp.Content));
+            var markupOnly = RazorTextParser.BlankCodeBlocksPreservingLines(stripped);
             var codeStats = AnalyzeCodeBlocks(comp);
 
             // Emit exact MethodCall edges for @code qualified invocations (`Svc.Do()`, `RazorOnlyHelper.Hit()`, `Session.Lobby.CreateRoom()`, `var svc = Session?.Services.GetService<ISvc>(); Task.Run(() => svc.LoadAsync(id))`)
@@ -2078,7 +1554,7 @@ internal static partial class RazorMetadataScanner
             return cleaned;
         }
 
-        var simple = ExtractSimpleName(cleaned);
+        var simple = RazorTextParser.ExtractSimpleName(cleaned);
         if (!typesBySimpleName.TryGetValue(simple, out var rawCandidates))
         {
             return null;
@@ -2169,288 +1645,6 @@ internal static partial class RazorMetadataScanner
         return null;
     }
 
-    private static IEnumerable<string> SplitTypeTokens(string rawTypeExpr)
-    {
-        // Splits generic expressions like "IRepository<Order, Guid>" into ["IRepository", "Order", "Guid"]
-        foreach (var part in rawTypeExpr.Split(['<', '>', ',', ' ', '\t', '\r', '\n', '[', ']', '?'], StringSplitOptions.RemoveEmptyEntries))
-        {
-            var trimmed = part.Trim();
-            if (!string.IsNullOrWhiteSpace(trimmed) && char.IsLetter(trimmed[0]))
-            {
-                yield return trimmed;
-            }
-        }
-    }
-
-    private static string ResolveComponentNamespace(string content, string filePath, string projectDir, string rootNamespace)
-    {
-        var nsMatch = NamespaceDirectiveRegex().Match(content);
-        if (nsMatch.Success)
-        {
-            return nsMatch.Groups[1].Value.Trim();
-        }
-
-        var relDir = Path.GetDirectoryName(Path.GetRelativePath(projectDir, filePath));
-        if (string.IsNullOrWhiteSpace(relDir) || relDir == ".")
-        {
-            return rootNamespace;
-        }
-
-        var segments = relDir
-            .Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries)
-            .Select(SanitizeNamespaceSegment)
-            .Where(s => !string.IsNullOrWhiteSpace(s));
-
-        var suffix = string.Join('.', segments);
-        return string.IsNullOrWhiteSpace(suffix) ? rootNamespace : $"{rootNamespace}.{suffix}";
-    }
-
-    private static string SanitizeNamespaceSegment(string segment)
-    {
-        var chars = segment.Select(c => char.IsLetterOrDigit(c) || c == '_' ? c : '_').ToArray();
-        var cleaned = new string(chars);
-        return cleaned.Length > 0 && char.IsDigit(cleaned[0]) ? "_" + cleaned : cleaned;
-    }
-
-    private static List<string> CollectEffectiveUsings(
-        string filePath,
-        string projectDir,
-        Dictionary<string, List<string>> importsByDir,
-        string content,
-        IReadOnlyList<string>? extraGlobalUsings = null)
-    {
-        var usings = new List<string>();
-        var seen = new HashSet<string>(StringComparer.Ordinal);
-
-        if (extraGlobalUsings is { Count: > 0 })
-        {
-            foreach (var gu in extraGlobalUsings)
-            {
-                if (!string.IsNullOrWhiteSpace(gu) && seen.Add(gu))
-                {
-                    usings.Add(gu);
-                }
-            }
-        }
-
-        // Walk from projectDir down to file's directory collecting _Imports.razor
-        var dirs = new List<string>();
-        var current = Path.GetDirectoryName(filePath);
-        var normProjectDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(projectDir));
-
-        while (!string.IsNullOrWhiteSpace(current))
-        {
-            dirs.Add(current);
-            if (Path.TrimEndingDirectorySeparator(Path.GetFullPath(current)).Equals(normProjectDir, StringComparison.OrdinalIgnoreCase))
-            {
-                break;
-            }
-            current = Path.GetDirectoryName(current);
-        }
-
-        dirs.Reverse();
-        foreach (var d in dirs)
-        {
-            if (importsByDir.TryGetValue(d, out var list))
-            {
-                foreach (var u in list)
-                {
-                    if (seen.Add(u)) usings.Add(u);
-                }
-            }
-        }
-
-        foreach (var u in ExtractUsings(content))
-        {
-            if (seen.Add(u)) usings.Add(u);
-        }
-
-        return usings;
-    }
-
-    private static List<string> ExtractUsings(string content)
-    {
-        var result = new List<string>();
-        foreach (Match m in UsingDirectiveRegex().Matches(content))
-        {
-            var ns = m.Groups[1].Value.Trim();
-            if (!string.IsNullOrWhiteSpace(ns))
-            {
-                result.Add(ns);
-            }
-        }
-        return result;
-    }
-
-    private static List<string> ExtractTypeParameters(string content)
-    {
-        var result = new List<string>();
-        foreach (Match m in TypeParamDirectiveRegex().Matches(content))
-        {
-            var name = m.Groups[1].Value.Trim();
-            if (!string.IsNullOrWhiteSpace(name) && !result.Contains(name, StringComparer.Ordinal))
-            {
-                result.Add(name);
-            }
-        }
-        return result;
-    }
-
-    private static string StripComments(string content)
-    {
-        if (string.IsNullOrEmpty(content)) return content;
-
-        // First identify @code/@functions block ranges (quote- and C#-comment-aware) so we strip
-        // C# // and /* */ comments only inside C# code blocks without corrupting URLs like https:// in markup or strings.
-        var chars = content.ToCharArray();
-        var codeRanges = new List<(int Start, int End)>();
-        foreach (Match m in CodeBlockStartRegex().Matches(content))
-        {
-            var openBrace = m.Index + m.Length - 1;
-            var endBrace = FindMatchingCodeBlockBrace(content, openBrace);
-            if (endBrace > openBrace)
-            {
-                codeRanges.Add((openBrace + 1, endBrace));
-            }
-        }
-
-        // Strip Razor comments (@* ... *@) and HTML comments (<!-- ... -->) outside C# string literals
-        static void BlankRangePreservingNewlines(char[] buffer, int start, int endExclusive)
-        {
-            for (var k = start; k < endExclusive && k < buffer.Length; k++)
-            {
-                if (buffer[k] != '\n' && buffer[k] != '\r')
-                {
-                    buffer[k] = ' ';
-                }
-            }
-        }
-
-        bool IsInsideCodeBlock(int idx)
-        {
-            foreach (var (s, e) in codeRanges)
-            {
-                if (idx >= s && idx < e) return true;
-            }
-            return false;
-        }
-
-        // Strip C# comments inside @code / @functions blocks while preserving string/char literals
-        foreach (var (start, end) in codeRanges)
-        {
-            var i = start;
-            while (i < end)
-            {
-                if (content[i] == '/' && i + 1 < end && content[i + 1] == '/')
-                {
-                    var cStart = i;
-                    i += 2;
-                    while (i < end && content[i] != '\n') i++;
-                    BlankRangePreservingNewlines(chars, cStart, i);
-                    continue;
-                }
-                if (content[i] == '/' && i + 1 < end && content[i + 1] == '*')
-                {
-                    var cStart = i;
-                    i += 2;
-                    while (i + 1 < end && !(content[i] == '*' && content[i + 1] == '/')) i++;
-                    i = i + 1 < end ? i + 2 : end;
-                    BlankRangePreservingNewlines(chars, cStart, i);
-                    continue;
-                }
-                if (TrySkipCSharpStringOrChar(content, ref i))
-                {
-                    continue;
-                }
-                i++;
-            }
-        }
-
-        // Strip @* ... *@ and <!-- ... --> in markup regions (outside C# code blocks)
-        var pos = 0;
-        while (pos < content.Length)
-        {
-            if (IsInsideCodeBlock(pos))
-            {
-                pos++;
-                continue;
-            }
-
-            if (content[pos] == '@' && pos + 1 < content.Length && content[pos + 1] == '*')
-            {
-                var cStart = pos;
-                pos += 2;
-                while (pos + 1 < content.Length && !(content[pos] == '*' && content[pos + 1] == '@')) pos++;
-                pos = pos + 1 < content.Length ? pos + 2 : content.Length;
-                BlankRangePreservingNewlines(chars, cStart, pos);
-                continue;
-            }
-
-            if (content[pos] == '<' && pos + 3 < content.Length &&
-                content[pos + 1] == '!' && content[pos + 2] == '-' && content[pos + 3] == '-')
-            {
-                var cStart = pos;
-                pos += 4;
-                while (pos + 2 < content.Length && !(content[pos] == '-' && content[pos + 1] == '-' && content[pos + 2] == '>')) pos++;
-                pos = pos + 2 < content.Length ? pos + 3 : content.Length;
-                BlankRangePreservingNewlines(chars, cStart, pos);
-                continue;
-            }
-
-            pos++;
-        }
-
-        return new string(chars);
-    }
-
-    private static int ComputeLineNumber(string text, int index)
-    {
-        var line = 1;
-        var limit = Math.Min(index, text.Length);
-        for (var i = 0; i < limit; i++)
-        {
-            if (text[i] == '\n') line++;
-        }
-        return line;
-    }
-
-    private static string RemoveHeaderDirectives(string content)
-    {
-        var lines = content.Split('\n');
-        for (var i = 0; i < lines.Length; i++)
-        {
-            var trimmed = lines[i].TrimStart();
-            if (trimmed.StartsWith("@using ", StringComparison.Ordinal) ||
-                trimmed.StartsWith("@namespace ", StringComparison.Ordinal) ||
-                trimmed.StartsWith("@page ", StringComparison.Ordinal))
-            {
-                lines[i] = string.Empty;
-            }
-        }
-        return string.Join('\n', lines);
-    }
-
-    private static string ExtractSimpleName(string typeId)
-    {
-        var scopeSep = typeId.IndexOf("::", StringComparison.Ordinal);
-        var unscoped = scopeSep >= 0 ? typeId[(scopeSep + 2)..] : typeId;
-        var lt = unscoped.IndexOf('<');
-        var withoutGeneric = lt > 0 ? unscoped[..lt] : unscoped;
-        var dot = withoutGeneric.LastIndexOf('.');
-        return dot >= 0 ? withoutGeneric[(dot + 1)..] : withoutGeneric;
-    }
-
-    private static int CountLines(string text)
-    {
-        if (string.IsNullOrEmpty(text)) return 0;
-        var count = 1;
-        foreach (var ch in text)
-        {
-            if (ch == '\n') count++;
-        }
-        if (text[^1] == '\n') count--;
-        return Math.Max(1, count);
-    }
 
     public static void MarkCshtmlViewReferences(
         IReadOnlyList<(string ProjectName, string? ProjectFilePath)> projects,
@@ -2460,484 +1654,15 @@ internal static partial class RazorMetadataScanner
         Dictionary<(string From, string To, DependencyKind Kind), (int Weight, SourceLocation? Location)>? edgeAggregator = null,
         IReadOnlyDictionary<string, List<(string TypeId, string? Namespace)>>? staticExtensionOwnersByMethodName = null,
         IReadOnlyDictionary<string, List<string>>? tagHelpersByTagName = null,
-        IReadOnlyDictionary<string, List<string>>? tagHelpersByAttrName = null)
-    {
-        if (projects.Count == 0 || nodes.Count == 0)
-        {
-            return;
-        }
+        IReadOnlyDictionary<string, List<string>>? tagHelpersByAttrName = null) =>
+        RazorCshtmlReferenceScanner.MarkCshtmlViewReferences(projects, nodes, knownTypeIds, rootDir, edgeAggregator, staticExtensionOwnersByMethodName, tagHelpersByTagName, tagHelpersByAttrName);
 
-        var typeIndexById = new Dictionary<string, int>(StringComparer.Ordinal);
-        var typeIdsBySimpleName = new Dictionary<string, List<string>>(StringComparer.Ordinal);
-        var methodIndicesByOwnerAndName = new Dictionary<(string OwnerId, string Name), List<int>>();
-        var methodIndicesByOwner = new Dictionary<string, List<int>>(StringComparer.Ordinal);
-        var methodIndicesByName = new Dictionary<string, List<int>>(StringComparer.Ordinal);
-
-        for (var i = 0; i < nodes.Count; i++)
-        {
-            var n = nodes[i];
-            if (n.Kind == NodeKind.Type)
-            {
-                typeIndexById[n.Id] = i;
-                var simple = n.Name;
-                var lt = simple.IndexOf('<');
-                if (lt > 0) simple = simple[..lt];
-                if (!typeIdsBySimpleName.TryGetValue(simple, out var list))
-                {
-                    list = [];
-                    typeIdsBySimpleName[simple] = list;
-                }
-                list.Add(n.Id);
-            }
-            else if (n.Kind == NodeKind.Method && !string.IsNullOrEmpty(n.ContainingTypeId))
-            {
-                var key = (n.ContainingTypeId, n.Name);
-                if (!methodIndicesByOwnerAndName.TryGetValue(key, out var list))
-                {
-                    list = [];
-                    methodIndicesByOwnerAndName[key] = list;
-                }
-                list.Add(i);
-                if (!methodIndicesByOwner.TryGetValue(n.ContainingTypeId, out var ownerMethods))
-                {
-                    ownerMethods = [];
-                    methodIndicesByOwner[n.ContainingTypeId] = ownerMethods;
-                }
-                ownerMethods.Add(i);
-                if (!methodIndicesByName.TryGetValue(n.Name, out var byName))
-                {
-                    byName = [];
-                    methodIndicesByName[n.Name] = byName;
-                }
-                byName.Add(i);
-            }
-        }
-
-        var markedNodeIndices = new HashSet<int>();
-
-        foreach (var (_, projectFilePath) in projects)
-        {
-            if (string.IsNullOrWhiteSpace(projectFilePath)) continue;
-            var projectDir = Path.GetDirectoryName(Path.GetFullPath(projectFilePath));
-            if (string.IsNullOrWhiteSpace(projectDir) || !Directory.Exists(projectDir)) continue;
-
-            var cshtmlFiles = EnumerateFilesByExtension(projectDir, ".cshtml");
-            if (cshtmlFiles.Count == 0) continue;
-
-            var viewImportsByDir = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
-            foreach (var f in cshtmlFiles)
-            {
-                if (Path.GetFileName(f).Equals("_ViewImports.cshtml", StringComparison.OrdinalIgnoreCase))
-                {
-                    try
-                    {
-                        var dir = Path.GetDirectoryName(f) ?? projectDir;
-                        viewImportsByDir[dir] = ExtractUsings(File.ReadAllText(f));
-                    }
-                    catch { }
-                }
-            }
-
-            foreach (var file in cshtmlFiles)
-            {
-                if (Path.GetFileName(file).Equals("_ViewImports.cshtml", StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
-
-                string content;
-                try { content = File.ReadAllText(file); }
-                catch { continue; }
-
-                var relCshtmlPath = rootDir is not null
-                    ? SymbolDependencyExtractor.MakeRelativePath(rootDir, file)
-                    : Path.GetFileName(file);
-                var usings = CollectEffectiveUsings(file, projectDir, viewImportsByDir, content);
-
-                string? ResolveCshtmlType(string rawType)
-                {
-                    var candidate = rawType.Trim().TrimEnd('?');
-                    var lt = candidate.IndexOf('<');
-                    if (lt > 0) candidate = candidate[..lt].Trim();
-                    if (string.IsNullOrWhiteSpace(candidate)) return null;
-                    if (knownTypeIds.Contains(candidate)) return candidate;
-                    foreach (var u in usings)
-                    {
-                        var qualified = $"{u}.{candidate}";
-                        if (knownTypeIds.Contains(qualified)) return qualified;
-                    }
-                    if (typeIdsBySimpleName.TryGetValue(candidate, out var matches) && matches.Count == 1)
-                    {
-                        return matches[0];
-                    }
-                    return null;
-                }
-
-                var modelTypes = new HashSet<string>(StringComparer.Ordinal);
-                foreach (Match m in System.Text.RegularExpressions.Regex.Matches(content, @"@model\s+([A-Za-z_][A-Za-z0-9_.<>,\s]*)", RegexOptions.CultureInvariant))
-                {
-                    var resolved = ResolveCshtmlType(m.Groups[1].Value);
-                    if (resolved is not null && typeIndexById.TryGetValue(resolved, out var tidx))
-                    {
-                        markedNodeIndices.Add(tidx);
-                        modelTypes.Add(resolved);
-                    }
-                }
-
-                void RecordModelToTargetEdge(string targetTypeId, DependencyKind kind, int line)
-                {
-                    if (edgeAggregator is null || modelTypes.Count == 0) return;
-                    var loc = new SourceLocation(relCshtmlPath, line, 1);
-                    foreach (var mt in modelTypes)
-                    {
-                        if (!string.Equals(mt, targetTypeId, StringComparison.Ordinal))
-                        {
-                            SymbolDependencyExtractor.AddEdge(edgeAggregator, mt, targetTypeId, kind, loc);
-                        }
-                    }
-                }
-
-                foreach (Match m in InjectDirectiveRegex().Matches(content))
-                {
-                    var resolved = ResolveCshtmlType(m.Groups[1].Value);
-                    if (resolved is not null && typeIndexById.TryGetValue(resolved, out var tidx))
-                    {
-                        markedNodeIndices.Add(tidx);
-                        RecordModelToTargetEdge(resolved, DependencyKind.FieldOrProperty, ComputeLineNumber(content, m.Index));
-                    }
-                }
-
-                // Static or type-qualified accesses and extension method calls in .cshtml
-                // (e.g. @Html.FormBlock(...), ManageNavPages.IndexNavClass(ViewContext), ViewData.AddActivePage(...))
-                foreach (Match m in System.Text.RegularExpressions.Regex.Matches(content, @"\b([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>\r\n]+>)?\s*(\()?", RegexOptions.CultureInvariant))
-                {
-                    var receiver = m.Groups[1].Value;
-                    var member = m.Groups[2].Value;
-                    var isCall = m.Groups[3].Success;
-                    var line = ComputeLineNumber(content, m.Index);
-                    if (receiver == "Model")
-                    {
-                        if (isCall)
-                        {
-                            foreach (var mt in modelTypes)
-                            {
-                                if (methodIndicesByOwnerAndName.TryGetValue((mt, member), out var mIndices))
-                                {
-                                    foreach (var mi in mIndices) markedNodeIndices.Add(mi);
-                                }
-                            }
-                        }
-                        continue;
-                    }
-
-                    var resolved = char.IsUpper(receiver[0]) ? ResolveCshtmlType(receiver) : null;
-                    if (resolved is not null && typeIndexById.TryGetValue(resolved, out var tidx))
-                    {
-                        markedNodeIndices.Add(tidx);
-                        RecordModelToTargetEdge(resolved, isCall ? DependencyKind.MethodCall : DependencyKind.TypeReference, line);
-                        if (isCall && methodIndicesByOwnerAndName.TryGetValue((resolved, member), out var mIndices))
-                        {
-                            foreach (var mi in mIndices) markedNodeIndices.Add(mi);
-                        }
-                    }
-                    else if (isCall)
-                    {
-                        var matchedOwnerIds = new HashSet<string>(StringComparer.Ordinal);
-
-                        if (methodIndicesByName.TryGetValue(member, out var extCandidates))
-                        {
-                            var staticMatches = new List<int>();
-                            foreach (var mi in extCandidates)
-                            {
-                                var mn = nodes[mi];
-                                if (!mn.IsStatic) continue;
-                                if (mn.Namespace is not null && usings.Contains(mn.Namespace))
-                                {
-                                    staticMatches.Add(mi);
-                                }
-                            }
-
-                            if (staticMatches.Count == 0 && extCandidates.Count <= 3)
-                            {
-                                foreach (var mi in extCandidates)
-                                {
-                                    if (nodes[mi].IsStatic) staticMatches.Add(mi);
-                                }
-                            }
-
-                            foreach (var mi in staticMatches)
-                            {
-                                markedNodeIndices.Add(mi);
-                                if (nodes[mi].ContainingTypeId is { } ownerId)
-                                {
-                                    matchedOwnerIds.Add(ownerId);
-                                }
-                            }
-                        }
-
-                        // Type-scope fallback when IncludeMethods == false: resolve static/extension methods from Roslyn symbols
-                        if (matchedOwnerIds.Count == 0 &&
-                            staticExtensionOwnersByMethodName is not null &&
-                            staticExtensionOwnersByMethodName.TryGetValue(member, out var extOwners))
-                        {
-                            var inUsingOwners = extOwners
-                                .Where(o => o.Namespace is not null && usings.Contains(o.Namespace))
-                                .Select(o => o.TypeId)
-                                .ToList();
-                            var chosenOwners = inUsingOwners.Count > 0
-                                ? inUsingOwners
-                                : (extOwners.Count <= 3 ? extOwners.Select(o => o.TypeId).ToList() : []);
-                            foreach (var ownerId in chosenOwners)
-                            {
-                                matchedOwnerIds.Add(ownerId);
-                            }
-                        }
-
-                        foreach (var ownerId in matchedOwnerIds)
-                        {
-                            if (typeIndexById.TryGetValue(ownerId, out var ownerIdx))
-                            {
-                                markedNodeIndices.Add(ownerIdx);
-                            }
-                            RecordModelToTargetEdge(ownerId, DependencyKind.MethodCall, line);
-                        }
-                    }
-                }
-
-                // Custom TagHelper elements (<display-label-tag ...>) and attributes
-                if (tagHelpersByTagName is { Count: > 0 })
-                {
-                    foreach (Match m in HtmlTagNameRegex().Matches(content))
-                    {
-                        var tagName = m.Groups[1].Value;
-                        if (tagHelpersByTagName.TryGetValue(tagName, out var helperIds))
-                        {
-                            var line = ComputeLineNumber(content, m.Index);
-                            foreach (var helperId in helperIds)
-                            {
-                                if (typeIndexById.TryGetValue(helperId, out var hIdx))
-                                {
-                                    markedNodeIndices.Add(hIdx);
-                                }
-                                if (methodIndicesByOwner.TryGetValue(helperId, out var hMethods))
-                                {
-                                    foreach (var mi in hMethods) markedNodeIndices.Add(mi);
-                                }
-                                RecordModelToTargetEdge(helperId, DependencyKind.TypeReference, line);
-                            }
-                        }
-                    }
-                }
-
-                if (tagHelpersByAttrName is { Count: > 0 })
-                {
-                    foreach (var (attrName, helperIds) in tagHelpersByAttrName)
-                    {
-                        var attrIdx = content.IndexOf(attrName, StringComparison.OrdinalIgnoreCase);
-                        if (attrIdx >= 0)
-                        {
-                            var line = ComputeLineNumber(content, attrIdx);
-                            foreach (var helperId in helperIds)
-                            {
-                                if (typeIndexById.TryGetValue(helperId, out var hIdx))
-                                {
-                                    markedNodeIndices.Add(hIdx);
-                                }
-                                if (methodIndicesByOwner.TryGetValue(helperId, out var hMethods))
-                                {
-                                    foreach (var mi in hMethods) markedNodeIndices.Add(mi);
-                                }
-                                RecordModelToTargetEdge(helperId, DependencyKind.TypeReference, line);
-                            }
-                        }
-                    }
-                }
-
-                // Chained calls on Model properties (e.g. @Model.BasketModel.Total())
-                if (modelTypes.Count > 0)
-                {
-                    foreach (Match m in System.Text.RegularExpressions.Regex.Matches(content, @"\bModel(?:\.[A-Za-z_][A-Za-z0-9_]*)+\.([A-Za-z_][A-Za-z0-9_]*)\s*\(", RegexOptions.CultureInvariant))
-                    {
-                        var methodName = m.Groups[1].Value;
-                        if (methodIndicesByName.TryGetValue(methodName, out var mIndices) && mIndices.Count <= 3)
-                        {
-                            foreach (var mi in mIndices) markedNodeIndices.Add(mi);
-                        }
-                    }
-                }
-
-                // Direct object instantiations in .cshtml code blocks (e.g. new MyViewModel() or new Ns.MyViewModel())
-                foreach (Match m in ObjectCreationRegex().Matches(content))
-                {
-                    var resolved = ResolveCshtmlType(m.Groups[1].Value);
-                    if (resolved is not null && typeIndexById.TryGetValue(resolved, out var tidx))
-                    {
-                        markedNodeIndices.Add(tidx);
-                        RecordModelToTargetEdge(resolved, DependencyKind.ObjectCreation, ComputeLineNumber(content, m.Index));
-                    }
-                }
-            }
-        }
-
-        foreach (var idx in markedNodeIndices)
-        {
-            var n = nodes[idx];
-            var updatedMeta = n.Metadata is not null
-                ? new Dictionary<string, string>(n.Metadata, StringComparer.Ordinal)
-                : new Dictionary<string, string>(StringComparer.Ordinal);
-            updatedMeta["referencedByRazorView"] = "true";
-            nodes[idx] = n with { Metadata = updatedMeta };
-        }
-    }
-
-    /// <summary>
-    /// Remaps edge locations originating from Razor components that still point into generated
-    /// <c>obj/.../*_razor.g.cs</c> files back to the real <c>.razor</c> source file and line.
-    /// </summary>
     public static void RemapRazorGeneratedEdgeLocations(
         IReadOnlyList<RazorComponentInfo> components,
         IReadOnlyList<CodeNode> nodes,
-        Dictionary<(string From, string To, DependencyKind Kind), (int Weight, SourceLocation? Location)> edgeAggregator)
-    {
-        if (components.Count == 0 || edgeAggregator.Count == 0)
-        {
-            return;
-        }
+        Dictionary<(string From, string To, DependencyKind Kind), (int Weight, SourceLocation? Location)> edgeAggregator) =>
+        RazorCshtmlReferenceScanner.RemapRazorGeneratedEdgeLocations(components, nodes, edgeAggregator);
 
-        var compByTypeId = new Dictionary<string, RazorComponentInfo>(StringComparer.Ordinal);
-        foreach (var comp in components)
-        {
-            compByTypeId.TryAdd(comp.TypeId, comp);
-            compByTypeId.TryAdd($"{comp.ProjectName}::{comp.TypeId}", comp);
-        }
-
-        var ownerTypeByMethodId = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach (var n in nodes)
-        {
-            if (n.Kind == NodeKind.Method && !string.IsNullOrEmpty(n.ContainingTypeId))
-            {
-                ownerTypeByMethodId[n.Id] = n.ContainingTypeId;
-            }
-        }
-
-        var linesByComp = new Dictionary<string, string[]>(StringComparer.Ordinal);
-        string[] GetLines(RazorComponentInfo comp)
-        {
-            if (!linesByComp.TryGetValue(comp.TypeId, out var lines))
-            {
-                lines = comp.Content.Split('\n');
-                linesByComp[comp.TypeId] = lines;
-            }
-            return lines;
-        }
-
-        List<((string From, string To, DependencyKind Kind) Key, int Weight, SourceLocation Remapped)>? updates = null;
-        foreach (var kvp in edgeAggregator)
-        {
-            var loc = kvp.Value.Location;
-            if (loc is null || !GeneratedCodeClassifier.IsRazorGeneratedFilePath(loc.FilePath))
-            {
-                continue;
-            }
-
-            if (!compByTypeId.TryGetValue(kvp.Key.From, out var comp) &&
-                !(ownerTypeByMethodId.TryGetValue(kvp.Key.From, out var ownerId) && compByTypeId.TryGetValue(ownerId, out comp)))
-            {
-                continue;
-            }
-
-            var targetSimple = ExtractSimpleName(kvp.Key.To);
-            var line = FindTargetLineInRazorLines(GetLines(comp), targetSimple);
-            updates ??= [];
-            updates.Add((kvp.Key, kvp.Value.Weight, new SourceLocation(comp.RelativePath, line, 1)));
-        }
-
-        if (updates is not null)
-        {
-            foreach (var (key, weight, remapped) in updates)
-            {
-                edgeAggregator[key] = (weight, remapped);
-            }
-        }
-    }
-
-    internal static int FindTargetLineInRazorLines(string[] lines, string targetSimpleName)
-    {
-        if (string.IsNullOrWhiteSpace(targetSimpleName) || lines.Length == 0)
-        {
-            return 1;
-        }
-
-        var tagPrefix = "<" + targetSimpleName;
-        for (var i = 0; i < lines.Length; i++)
-        {
-            var line = lines[i];
-            var idx = line.IndexOf(tagPrefix, StringComparison.Ordinal);
-            while (idx >= 0)
-            {
-                var nextIdx = idx + tagPrefix.Length;
-                if (nextIdx >= line.Length || char.IsWhiteSpace(line[nextIdx]) || line[nextIdx] is '/' or '>' or '.')
-                {
-                    return i + 1;
-                }
-                idx = line.IndexOf(tagPrefix, idx + 1, StringComparison.Ordinal);
-            }
-        }
-
-        var wordPattern = new Regex($@"(?<![A-Za-z0-9_]){Regex.Escape(targetSimpleName)}(?![A-Za-z0-9_])", RegexOptions.CultureInvariant);
-        for (var i = 0; i < lines.Length; i++)
-        {
-            if (wordPattern.IsMatch(lines[i]))
-            {
-                return i + 1;
-            }
-        }
-
-        return 1;
-    }
-
-    private static List<string> EnumerateRazorFiles(string projectDir) =>
-        EnumerateFilesByExtension(projectDir, ".razor");
-
-    private static List<string> EnumerateFilesByExtension(string projectDir, string extension)
-    {
-        var results = new List<string>();
-        var stack = new Stack<string>();
-        stack.Push(projectDir);
-
-        while (stack.Count > 0)
-        {
-            var dir = stack.Pop();
-            try
-            {
-                foreach (var file in Directory.EnumerateFiles(dir))
-                {
-                    if (file.EndsWith(extension, StringComparison.OrdinalIgnoreCase))
-                    {
-                        results.Add(file);
-                    }
-                }
-
-                foreach (var sub in Directory.EnumerateDirectories(dir))
-                {
-                    var name = Path.GetFileName(sub);
-                    if (name.Equals("bin", StringComparison.OrdinalIgnoreCase) ||
-                        name.Equals("obj", StringComparison.OrdinalIgnoreCase) ||
-                        name.Equals(".git", StringComparison.OrdinalIgnoreCase) ||
-                        name.Equals("node_modules", StringComparison.OrdinalIgnoreCase) ||
-                        name.Equals("wwwroot", StringComparison.OrdinalIgnoreCase))
-                    {
-                        continue;
-                    }
-                    stack.Push(sub);
-                }
-            }
-            catch
-            {
-                // Ignore inaccessible directories
-            }
-        }
-
-        return results;
-    }
+    internal static int FindTargetLineInRazorLines(string[] lines, string targetSimpleName) =>
+        RazorCshtmlReferenceScanner.FindTargetLineInRazorLines(lines, targetSimpleName);
 }

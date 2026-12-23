@@ -1052,7 +1052,7 @@ internal static class SymbolDependencyExtractor
                                 ?? invInfo.CandidateSymbols.OfType<IMethodSymbol>().FirstOrDefault();
                             if (target is not null)
                             {
-                                foreach (var reflected in ResolveReflectedMethods(inv, target, semanticModel))
+                                foreach (var reflected in SymbolReflectionResolver.ResolveReflectedMethods(inv, target, semanticModel))
                                 {
                                     TryRecordMethod(reflected);
                                 }
@@ -1173,7 +1173,10 @@ internal static class SymbolDependencyExtractor
                         var invLoc = ToSourceLocation(invocation.GetLocation(), rootDir);
                         RecordMethodTarget(sourceMethodId, invoked, DependencyKind.MethodCall,
                             invLoc, knownMethodIds, aggregator, projectNameByAssemblyName);
-                        TryRecordReflectedMethodTarget(invocation, invoked, sourceMethodId, invLoc, semanticModel, knownMethodIds, aggregator, projectNameByAssemblyName);
+                        SymbolReflectionResolver.TryRecordReflectedMethodTarget(
+                            invocation, invoked, semanticModel,
+                            member => RecordMethodTarget(sourceMethodId, member, DependencyKind.MethodCall,
+                                invLoc, knownMethodIds, aggregator, projectNameByAssemblyName));
                     }
                     break;
 
@@ -1363,142 +1366,6 @@ internal static class SymbolDependencyExtractor
         }
     }
 
-    private static void TryRecordReflectedMethodTarget(
-        InvocationExpressionSyntax invocation,
-        IMethodSymbol invoked,
-        string sourceMethodId,
-        SourceLocation? invLoc,
-        SemanticModel semanticModel,
-        HashSet<string> knownMethodIds,
-        Dictionary<(string From, string To, DependencyKind Kind), (int Weight, SourceLocation? Location)> aggregator,
-        IReadOnlyDictionary<string, string>? projectNameByAssemblyName = null)
-    {
-        foreach (var member in ResolveReflectedMethods(invocation, invoked, semanticModel))
-        {
-            RecordMethodTarget(sourceMethodId, member, DependencyKind.MethodCall, invLoc, knownMethodIds, aggregator, projectNameByAssemblyName);
-        }
-    }
-
-    private static IEnumerable<IMethodSymbol> ResolveReflectedMethods(
-        InvocationExpressionSyntax invocation,
-        IMethodSymbol invoked,
-        SemanticModel semanticModel)
-    {
-        if (invoked.Name is not ("GetMethod" or "GetRuntimeMethod" or "GetMember" or "GetDeclaredMethod" or "GetDeclaredMethods") ||
-            invoked.ContainingType?.ToDisplayString() is not ("System.Type" or "System.Reflection.TypeInfo" or "System.Reflection.RuntimeReflectionExtensions") ||
-            invocation.ArgumentList.Arguments.Count == 0 ||
-            invocation.Expression is not MemberAccessExpressionSyntax ma)
-        {
-            yield break;
-        }
-
-        var reflectedType = ResolveReflectedTypeExpression(ma.Expression, semanticModel);
-        if (reflectedType is null)
-        {
-            yield break;
-        }
-
-        var methodName = ResolveConstantMethodName(invocation.ArgumentList.Arguments[0].Expression, semanticModel);
-        if (string.IsNullOrWhiteSpace(methodName))
-        {
-            yield break;
-        }
-
-        for (var cur = reflectedType.OriginalDefinition; cur is not null; cur = cur.BaseType?.OriginalDefinition)
-        {
-            var matched = false;
-            foreach (var member in cur.GetMembers(methodName).OfType<IMethodSymbol>())
-            {
-                yield return member;
-                matched = true;
-            }
-            if (!matched)
-            {
-                var explicitSuffix = "." + methodName;
-                foreach (var member in cur.GetMembers().OfType<IMethodSymbol>())
-                {
-                    if (member.MethodKind == MethodKind.ExplicitInterfaceImplementation &&
-                        member.Name.EndsWith(explicitSuffix, StringComparison.Ordinal))
-                    {
-                        yield return member;
-                        matched = true;
-                    }
-                }
-            }
-            if (matched)
-            {
-                break;
-            }
-        }
-    }
-
-    private static INamedTypeSymbol? ResolveReflectedTypeExpression(ExpressionSyntax expr, SemanticModel semanticModel)
-    {
-        while (expr is ParenthesizedExpressionSyntax paren)
-        {
-            expr = paren.Expression;
-        }
-
-        if (expr is TypeOfExpressionSyntax typeofExpr)
-        {
-            return semanticModel.GetTypeInfo(typeofExpr.Type).Type as INamedTypeSymbol;
-        }
-
-        if (expr is InvocationExpressionSyntax { Expression: MemberAccessExpressionSyntax { Name.Identifier.ValueText: "GetTypeInfo" } getTypeInfoMa })
-        {
-            return ResolveReflectedTypeExpression(getTypeInfoMa.Expression, semanticModel);
-        }
-
-        if (expr is IdentifierNameSyntax idExpr)
-        {
-            var sym = semanticModel.GetSymbolInfo(idExpr).Symbol;
-            if (sym is ILocalSymbol local &&
-                local.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax() is VariableDeclaratorSyntax localDecl &&
-                localDecl.Initializer?.Value is { } localInit)
-            {
-                return ResolveReflectedTypeExpression(localInit, semanticModel);
-            }
-            if (sym is IFieldSymbol field &&
-                field.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax() is VariableDeclaratorSyntax fieldDecl &&
-                fieldDecl.Initializer?.Value is { } fieldInit)
-            {
-                var fieldModel = fieldDecl.SyntaxTree == semanticModel.SyntaxTree
-                    ? semanticModel
-                    : semanticModel.Compilation.GetSemanticModel(fieldDecl.SyntaxTree);
-                return ResolveReflectedTypeExpression(fieldInit, fieldModel);
-            }
-        }
-
-        return null;
-    }
-
-    private static string? ResolveConstantMethodName(ExpressionSyntax nameArgExpr, SemanticModel semanticModel)
-    {
-        var constName = semanticModel.GetConstantValue(nameArgExpr);
-        if (constName.HasValue && constName.Value is string s && !string.IsNullOrWhiteSpace(s))
-        {
-            return s;
-        }
-
-        if (nameArgExpr is LiteralExpressionSyntax lit && lit.IsKind(SyntaxKind.StringLiteralExpression))
-        {
-            return lit.Token.ValueText;
-        }
-
-        if (IsNameofInvocation(nameArgExpr) &&
-            nameArgExpr is InvocationExpressionSyntax { ArgumentList.Arguments.Count: 1 } nameofInv)
-        {
-            var arg = nameofInv.ArgumentList.Arguments[0].Expression;
-            return arg switch
-            {
-                IdentifierNameSyntax id => id.Identifier.ValueText,
-                MemberAccessExpressionSyntax ma => ma.Name.Identifier.ValueText,
-                _ => null
-            };
-        }
-
-        return null;
-    }
 
     private static SourceLocation? GetBaseListLocation(
         INamedTypeSymbol sourceType,
@@ -2078,57 +1945,6 @@ internal static class SymbolDependencyExtractor
         }
     }
 
-    public static SourceLocation? GetPrimaryLocation(ISymbol symbol, string rootDir, bool includeGenerated = false)
-    {
-        Location? loc = null;
-        if (!includeGenerated)
-        {
-            loc = symbol.Locations.FirstOrDefault(l => l.IsInSource && !GeneratedCodeClassifier.IsGeneratedSyntaxTree(l.SourceTree));
-        }
-
-        loc ??= symbol.Locations.FirstOrDefault(l => l.IsInSource);
-        return loc is null ? null : ToSourceLocation(loc, rootDir);
-    }
-
-    public static SourceLocation? ToSourceLocation(Location location, string rootDir)
-    {
-        if (!location.IsInSource)
-        {
-            return null;
-        }
-
-        // For Razor generated trees, prefer mapped #line span so locations point to the .razor file
-        var lineSpan = GeneratedCodeClassifier.IsRazorGeneratedFilePath(location.SourceTree?.FilePath)
-            ? location.GetMappedLineSpan()
-            : location.GetLineSpan();
-        if (!lineSpan.IsValid || string.IsNullOrWhiteSpace(lineSpan.Path))
-        {
-            lineSpan = location.GetLineSpan();
-        }
-
-        var relPath = MakeRelativePath(rootDir, lineSpan.Path);
-        return new SourceLocation(
-            relPath,
-            lineSpan.StartLinePosition.Line + 1,
-            lineSpan.StartLinePosition.Character + 1);
-    }
-
-    public static string MakeRelativePath(string rootDir, string path)
-    {
-        if (string.IsNullOrWhiteSpace(path))
-        {
-            return path;
-        }
-
-        try
-        {
-            return Path.GetRelativePath(rootDir, path).Replace('\\', '/');
-        }
-        catch
-        {
-            return path.Replace('\\', '/');
-        }
-    }
 
     public static HashSet<string> CollectDebuggerDisplayMethodNames(INamedTypeSymbol type)
     {
@@ -2238,4 +2054,13 @@ internal static class SymbolDependencyExtractor
 
         return (calledMethods, referencedTypes);
     }
+
+    public static SourceLocation? GetPrimaryLocation(ISymbol symbol, string rootDir, bool includeGenerated = false) =>
+        SymbolLocationHelper.GetPrimaryLocation(symbol, rootDir, includeGenerated);
+
+    public static SourceLocation? ToSourceLocation(Location location, string rootDir) =>
+        SymbolLocationHelper.ToSourceLocation(location, rootDir);
+
+    public static string MakeRelativePath(string rootDir, string path) =>
+        SymbolLocationHelper.MakeRelativePath(rootDir, path);
 }
