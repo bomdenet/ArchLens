@@ -56,8 +56,9 @@ public static partial class GitWorktreeBaselineExtractor
             return Task.Run(() => TryGetGitHeadShaAsync(targetPath, CancellationToken.None))
                 .GetAwaiter().GetResult();
         }
-        catch
+        catch (Exception ex)
         {
+            ArchLensDiagnostics.Report("git-baseline", $"Failed to resolve git HEAD for '{targetPath}'.", ex);
             return null;
         }
     }
@@ -83,9 +84,10 @@ public static partial class GitWorktreeBaselineExtractor
         {
             throw;
         }
-        catch
+        catch (Exception ex)
         {
             // Not a git repository, git unavailable, or timed out
+            ArchLensDiagnostics.Report("git-baseline", $"Failed to resolve git HEAD asynchronously for '{targetPath}'.", ex);
         }
         return null;
     }
@@ -251,9 +253,10 @@ public static partial class GitWorktreeBaselineExtractor
                     cancellationToken).ConfigureAwait(false);
             }
         }
-        catch
+        catch (Exception ex)
         {
             // Best-effort restore: let the extractor report exact load status if restore failed
+            ArchLensDiagnostics.Report("git-baseline", $"Best-effort package restore failed for worktree target '{worktreeTarget}'.", ex);
         }
     }
 
@@ -291,9 +294,10 @@ public static partial class GitWorktreeBaselineExtractor
                 await RunProcessAsync(
                     "git", ["worktree", "remove", "--force", "--", tempWorktreeDir], repoRoot, WorktreeCleanupTimeout, CancellationToken.None).ConfigureAwait(false);
             }
-            catch
+            catch (Exception ex)
             {
                 // Fall through to prune + manual delete
+                ArchLensDiagnostics.Report("git-baseline", $"Failed to remove temporary git worktree '{tempWorktreeDir}' via git; falling back to directory cleanup.", ex);
             }
         }
 
@@ -304,9 +308,10 @@ public static partial class GitWorktreeBaselineExtractor
                 Directory.Delete(tempWorktreeDir, recursive: true);
             }
         }
-        catch
+        catch (Exception ex)
         {
             // Ignore best-effort temp cleanup failure
+            ArchLensDiagnostics.Report("git-baseline", $"Failed to delete temporary git worktree directory '{tempWorktreeDir}'.", ex);
         }
 
         if (worktreeCreated)
@@ -315,9 +320,10 @@ public static partial class GitWorktreeBaselineExtractor
             {
                 await RunProcessAsync("git", ["worktree", "prune"], repoRoot, FastProcessTimeout, CancellationToken.None).ConfigureAwait(false);
             }
-            catch
+            catch (Exception ex)
             {
                 // Ignore
+                ArchLensDiagnostics.Report("git-baseline", $"Failed to prune git worktrees after cleaning '{tempWorktreeDir}'.", ex);
             }
         }
     }
@@ -359,8 +365,9 @@ public static partial class GitWorktreeBaselineExtractor
             ParseTopLevelRuleMetadata(yamlContent, out var rootNamespace, out var presets);
             return ComputeConfigurationFingerprintHash(fileFingerprint, presets, rootNamespace);
         }
-        catch
+        catch (Exception ex)
         {
+            ArchLensDiagnostics.Report("git-baseline", $"Failed to compute rule fingerprint for worktree target '{worktreeTarget}'.", ex);
             return null;
         }
     }

@@ -47,7 +47,7 @@ public sealed record SnapshotSerializationDocument(
     List<ProjectInfo>? Projects,
     List<DiRegistration>? DiRegistrations,
     List<AnalyzerDiagnostic>? AnalyzerDiagnostics,
-    int Version = 1,
+    int Version = 0,
     List<ExtractionDiagnostic>? Diagnostics = null,
     GraphLoadStatus? LoadStatus = null,
     int ExcludedTestProjectCount = 0,

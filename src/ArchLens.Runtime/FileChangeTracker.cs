@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
+using ArchLens.Model;
 
 namespace ArchLens.Runtime;
 
@@ -292,8 +293,9 @@ internal sealed class FileChangeTracker : IDisposable
             watcher = null;
             return created;
         }
-        catch
+        catch (Exception ex)
         {
+            ArchLensDiagnostics.Report("watcher", $"Failed to create file watcher for '{rootDir}'.", ex);
             watcher?.Dispose();
             return null;
         }
@@ -308,8 +310,9 @@ internal sealed class FileChangeTracker : IDisposable
                 _watcherDirtyPaths[Path.GetFullPath(e.FullPath)] = 0;
             }
         }
-        catch
+        catch (Exception ex)
         {
+            ArchLensDiagnostics.Report("watcher", $"File watcher event handling failed for '{e.FullPath}'; forcing full reload.", ex);
             Interlocked.Exchange(ref _overflowed, 1);
         }
     }
@@ -328,8 +331,9 @@ internal sealed class FileChangeTracker : IDisposable
                 _watcherDirtyPaths[Path.GetFullPath(e.FullPath)] = 0;
             }
         }
-        catch
+        catch (Exception ex)
         {
+            ArchLensDiagnostics.Report("watcher", $"File watcher rename handling failed for '{e.FullPath}'; forcing full reload.", ex);
             Interlocked.Exchange(ref _overflowed, 1);
         }
     }
@@ -392,9 +396,10 @@ internal sealed class FileChangeTracker : IDisposable
             }
             result[fullName] = (ticks, length, contentHash);
         }
-        catch
+        catch (Exception ex)
         {
             // Ignore transient IO error
+            ArchLensDiagnostics.Report("watcher", $"Failed to record file stamp for '{path}'.", ex);
         }
     }
 
@@ -406,8 +411,9 @@ internal sealed class FileChangeTracker : IDisposable
             var digest = SHA256.HashData(stream);
             return Convert.ToHexString(digest);
         }
-        catch
+        catch (Exception ex)
         {
+            ArchLensDiagnostics.Report("watcher", $"Failed to compute content hash for '{fullPath}'.", ex);
             return string.Empty;
         }
     }
@@ -434,8 +440,9 @@ internal sealed class FileChangeTracker : IDisposable
             {
                 subDirs = Directory.EnumerateDirectories(dir).ToList();
             }
-            catch
+            catch (Exception ex)
             {
+                ArchLensDiagnostics.Report("watcher", $"Failed to enumerate subdirectories of '{dir}'.", ex);
                 continue;
             }
 
@@ -463,8 +470,9 @@ internal sealed class FileChangeTracker : IDisposable
             {
                 files = Directory.EnumerateFiles(dir).ToList();
             }
-            catch
+            catch (Exception ex)
             {
+                ArchLensDiagnostics.Report("watcher", $"Failed to enumerate files in '{dir}'.", ex);
                 continue;
             }
 

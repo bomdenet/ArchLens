@@ -139,6 +139,7 @@ public sealed class CodeGraph
     public CodeNode? FindNode(string id) => _nodesById.GetValueOrDefault(id);
 
     public IEnumerable<CodeNode> GetNodes(NodeKind kind) => Nodes.Where(n => n.Kind == kind);
+    public bool HasNodes(NodeKind kind) => _nodesById.Values.Any(n => n.Kind == kind);
 
     public IReadOnlyList<DependencyEdge> GetOutgoing(string nodeId) =>
         _outgoing.TryGetValue(nodeId, out var list) ? list : [];

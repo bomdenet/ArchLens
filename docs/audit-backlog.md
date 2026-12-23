@@ -1,6 +1,6 @@
 # ArchLens Architecture & Code Quality Audit Backlog
 
-This document captures the findings from a full repository and self-analysis audit of ArchLens (as of `0.17.3` / `0.18.0`). High-level layering (`ArchLens.Model` → `ArchLens.Analysis` → adapters, acyclic namespaces) is intact, but internal complexity, leaky boundaries, caching/memory defects, and test organization have accumulated significant technical debt.
+This document captures the findings from a full repository and self-analysis audit of ArchLens (as of `0.17.3` / `0.18.0`). High-level layering (`ArchLens.Model` → `ArchLens.Analysis` → adapters, acyclic namespaces) is intact, but internal complexity, leaky boundaries, caching/memory defects, and test organization have accumulated significant technical debt. Completed remediation items from `0.19.1` through `0.23.0` are marked below; genuinely remaining items are left open.
 
 > **Note:** The `give_feedback` MCP tool and its opt-out external reporting subsystem were flagged during this audit and have already been removed in `0.18.0`.
 
@@ -31,9 +31,9 @@ Other oversized single-file modules worth splitting further if desired (all now 
 ## 2. Architectural Issues & Leaky Abstractions
 
 ### 2.1 Runtime/Caching Infrastructure Lives Inside `ArchLens.Extraction.Roslyn`
-- `WorkspaceSessionManager`, `SqliteGraphCache`, `FileChangeTracker`, and `GitWorktreeBaselineExtractor` reside in `ArchLens.Extraction.Roslyn`, even though they orchestrate **all** backends (including `MetadataCodeGraphExtractor`).
-- Consequently, `ArchLens.Extraction.Roslyn` pulls in `Microsoft.Data.Sqlite`, and callers cannot use session management, caching, or git-worktree baselines with the IL backend without referencing Roslyn/MSBuild.
-- **Fix:** Extract a dedicated runtime/infrastructure project (e.g., `ArchLens.Runtime` or `ArchLens.Hosting`) depending only on `ArchLens.Model` (and SQLite), keeping `ArchLens.Extraction.Roslyn` focused strictly on Roslyn extraction.
+- **Completed in `0.20.0`:** Extracted `ArchLens.Runtime` containing `WorkspaceSessionManager`, `SqliteGraphCache`, `FileChangeTracker`, and `GitWorktreeBaselineExtractor`; SQLite was removed from `ArchLens.Extraction.Roslyn`, and `.archlens.yaml` now enforces `ARCH-010` / `ARCH-011` so `ArchLens.Runtime` depends only on `ArchLens.Model` (plus SQLite).
+- `WorkspaceSessionManager`, `SqliteGraphCache`, `FileChangeTracker`, and `GitWorktreeBaselineExtractor` used to reside in `ArchLens.Extraction.Roslyn`, even though they orchestrate **all** backends (including `MetadataCodeGraphExtractor`).
+- Consequently, `ArchLens.Extraction.Roslyn` pulled in `Microsoft.Data.Sqlite`, and callers could not use session management, caching, or git-worktree baselines with the IL backend without referencing Roslyn/MSBuild.
 
 ### 2.2 Stringly-Typed Contract in `CodeNode.Metadata`
 - Although [architecture.md](architecture.md) describes `CodeNode.Metadata` as extractor-specific optional metadata, ~40 magic string keys (`isRazorComponent`, `isCompilerSynthesizedCtor`, `topMethods`, `lcom4Clusters`, `diWiringServices`, `ctorParamTypes`, `calledFromMemberBodyBy`, `declarationSpans`, etc.) form a critical, untyped contract between `Extraction.*` and `Analysis`.
@@ -43,17 +43,18 @@ Other oversized single-file modules worth splitting further if desired (all now 
 - **Fix:** Promote stable semantic flags and payloads into typed properties or nested semantic records on `CodeNode`, and centralize any remaining metadata keys in a shared constants class in `ArchLens.Model`.
 
 ### 2.3 Missing Application Layer (Duplication Between CLI and MCP)
-- There is no shared application/use-case layer between `ArchLens.Analysis` and the transport adapters (`ArchLens.Cli`, `ArchLens.Mcp`).
-- Rule loading and preset merging (`ArchLensTools.LoadRulesOrDefaults` vs `CliRuleLoader`), extractor selection (`CliContext.ResolveExtractor` vs `WorkspaceSessionManager.SelectExtractor`), baseline/diff orchestration, plugin discovery/validation, and error classification are duplicated across both adapters.
-- **Fix:** Introduce shared application services for rule-bundle resolution, snapshot loading, diffing, and plugin lifecycle so CLI and MCP become genuinely thin adapters.
+- **Completed in `0.21.0`:** Added `ArchLens.Application` with shared plugin-host, rule-combination, and rule-fingerprint services reused by CLI and MCP; `.archlens.yaml` now enforces `ARCH-012` / `ARCH-013` so `ArchLens.Application` stays independent of extraction, query, and transport adapters.
+- Rule loading and preset merging (`ArchLensTools.LoadRulesOrDefaults` vs `CliRuleLoader`), extractor selection (`CliContext.ResolveExtractor` vs `WorkspaceSessionManager.SelectExtractor`), baseline/diff orchestration, plugin discovery/validation, and error classification were duplicated across both adapters.
 
 ### 2.4 Leaky & Fat Interfaces in `ArchLens.Model`
-- `IRuleSetProvider` only exposes `CanLoad` and `LoadRules(string path)`. Callers repeatedly downcast (`if (provider is YamlRuleSetProvider yp)`) in `ArchLensTools` to pass `rootNamespace`, merge presets, compute config fingerprints, or inspect policy metadata.
-- `IPersistentGraphCache` violates ISP by mixing snapshot caching, watched-root persistence, and baseline storage via default interface methods.
-- Two nearly identical snapshot serialization DTOs exist in parallel: `BaselineDocument` (`BaselineStore.cs`) and `CachedSnapshotDto` (`SqliteGraphCache.cs`), with slightly diverging field sets.
+- **Completed in `0.21.0`:** Added `IConfigurableRuleSetProvider` for configurable rule loading, split `IPersistentGraphCache` into the focused `ISnapshotCache`, `IWatchedRootSnapshotCache`, and `IBaselineSnapshotStore` contracts, and unified `BaselineDocument` / `CachedSnapshotDto` into `SnapshotSerializationDocument`.
+- `IRuleSetProvider` only exposed `CanLoad` and `LoadRules(string path)`, forcing callers to downcast (`if (provider is YamlRuleSetProvider yp)`) in `ArchLensTools` to pass `rootNamespace`, merge presets, compute config fingerprints, or inspect policy metadata.
+- `IPersistentGraphCache` violated ISP by mixing snapshot caching, watched-root persistence, and baseline storage via default interface methods.
+- Two nearly identical snapshot serialization DTOs existed in parallel: `BaselineDocument` (`BaselineStore.cs`) and `CachedSnapshotDto` (`SqliteGraphCache.cs`), with slightly diverging field sets.
 
 ### 2.5 Overloaded Positional Records in `ArchLens.Model`
-- `CodeNode` (19 parameters), `NodeMetrics` (19 parameters), `SnapshotDiffResult` (20 parameters), and `CodeGraph` (12 parameters) have grown unwieldy as positional records with many optional trailing arguments.
+- **Completed in `0.22.0`:** Refactored `CodeNode`, `NodeMetrics`, and `SnapshotDiffResult` to init-property records and introduced `CodeGraphOptions` for `CodeGraph` construction.
+- `CodeNode` (19 parameters), `NodeMetrics` (19 parameters), `SnapshotDiffResult` (20 parameters), and `CodeGraph` (12 parameters) had grown unwieldy as positional records with many optional trailing arguments.
 
 ### 2.6 Incomplete Self-Check Coverage
 - **Resolved in `5b946e5`:** `ArchLens.Rules.Yaml` layering is now enforced in [`.archlens.yaml`](../.archlens.yaml) by `ARCH-008` (namespace dependency boundary) and `ARCH-009` (project-reference boundary).
@@ -76,34 +77,34 @@ Other oversized single-file modules worth splitting further if desired (all now 
 - **Fixed in `5b946e5`:** `GraphSqlQueryEngine` caches in-memory SQLite projections keyed by `CodeGraph` instance reference plus custom-metric fingerprint, with an LRU cap (`DefaultMaxCachedProjections = 2`), ref-counted projection disposal, and `Dispose()` cleanup. Empty/schema-only graphs bypass the cache so cheap projections do not evict warmed workspace projections.
 
 ### 3.5 Widespread Silent Exception Swallowing
-- Over 100 broad `catch` / `catch (Exception)` blocks exist under `src/` (notably 51 in `MetadataCodeGraphExtractor.cs`, 14 in `RoslynCodeGraphExtractor.cs`, 11 in `SqliteGraphCache.cs`, 11 in `AnalyzerReferenceResolver.cs`, 10 in `FileChangeTracker.cs`).
-- Failures in cache persistence, PDB reading, watcher initialization, or metadata parsing disappear silently without diagnostic logging.
+- **Completed in `0.23.0`:** Added the opt-in `ArchLensDiagnostics` sink and wired it into the top 6 runtime/extraction files (`SqliteGraphCache`, `FileChangeTracker`, `WorkspaceSessionManager`, `GitWorktreeBaselineExtractor`, `AnalyzerReferenceResolver`, and `MetadataAssemblyDiscovery`), excluding trivial dispose catches and intentional cancellation/rethrow paths.
+- **Still open:** broad `catch` / `catch (Exception)` blocks remain in other files under `src/` (for example `MetadataCodeGraphExtractor.cs` and `RoslynCodeGraphExtractor.cs`); migrate them incrementally to the same diagnostic sink without changing fallback semantics.
+- Over 100 broad `catch` / `catch (Exception)` blocks existed under `src/` before `0.23.0`; failures in cache persistence, PDB reading, watcher initialization, or metadata parsing no longer disappear silently in the six covered files.
 
 ### 3.6 Hand-Rolled CLI Argument Parser
-- [`src/ArchLens.Cli/CliOptions.cs`](../src/ArchLens.Cli/CliOptions.cs) (745 lines) manually parses tokens against `BooleanFlags`/`ValueFlags` sets and hand-written help text instead of using `System.CommandLine` or `Spectre.Console.Cli`.
+- [`src/ArchLens.Cli/CliOptions.cs`](../src/ArchLens.Cli/CliOptions.cs) (938 lines) manually parses tokens against `BooleanFlags`/`ValueFlags` sets and hand-written help text instead of using `System.CommandLine` or `Spectre.Console.Cli`.
 
 ---
 
 ## 4. Test Suite & Build Hygiene
 
 - **Chronological regression dumps instead of feature-oriented test suites:**
-  - [`tests/ArchLens.Tests/EvaluationFixesTests.cs`](../tests/ArchLens.Tests/EvaluationFixesTests.cs) is **7,286 lines** in a single file.
-  - Most test files are named after release versions or audits (`V016*`, `V0161*`, `V0162*`, `V0163*`, `V0164*`, `AuditV0153RegressionTests`, `DefectFixRegressionTests`, `Milestone1..4Tests`) instead of domain areas (`DeadCodeTests`, `DiAnalysisTests`, `CycleDetectorTests`, `RazorScannerTests`, `CachingTests`).
-  - Many tests spin up full `MSBuildWorkspace` instances in temp directories, slowing down the test loop.
+  - **Completed in `0.19.3`:** Split the 7,286-line `EvaluationFixesTests.cs` into 6 domain files (`EvaluationAuditAndParityTests`, `EvaluationCoreTests`, `EvaluationCycles1To12Tests`, `EvaluationCycles13To18Tests`, `EvaluationCycles19To23AndFeedbackTests`, `EvaluationRegressionRoundsTests`) plus shared `EvaluationTestHelpers.cs`.
+  - **Still open:** most other test files are still named after release versions or audits (`V016*`, `V0161*`, `V0162*`, `V0163*`, `V0164*`, `AuditV0153RegressionTests`, `DefectFixRegressionTests`, `Milestone1..4Tests`) instead of domain areas (`DeadCodeTests`, `DiAnalysisTests`, `CycleDetectorTests`, `RazorScannerTests`, `CachingTests`).
+  - **Still open:** many tests spin up full `MSBuildWorkspace` instances in temp directories, slowing down the test loop.
 - **Project/build configuration hygiene (addressed in `5b946e5` except where noted):**
   - Duplicated `<TargetFramework>`, `<ImplicitUsings>`, and `<Nullable>` properties were removed from individual `.csproj` files; they remain centralized in [`Directory.Build.props`](../Directory.Build.props).
   - `<TreatWarningsAsErrors>` is now `true` in [`Directory.Build.props`](../Directory.Build.props).
   - `ArchLens.Cli` and `ArchLens.Mcp` now set `<RollForward>Major</RollForward>` while continuing to target `net11.0`.
   - The stale `"0.6.0"` fallback no longer exists in `src/ArchLens.Mcp/`; MCP server version resolution lives in `McpHostConfigurator.GetServerVersion()` (informational version, then assembly version, then `"0.0.0"`).
-  - `YamlDotNet` is upgraded to `18.1.2` (addresses `GHSA-r5w3-c3gf-w53h`; previously `18.1.0`).
+  - **Completed in `0.19.2`–`0.19.3`:** `YamlDotNet` is upgraded to `18.1.2` (addresses `GHSA-r5w3-c3gf-w53h`; previously `18.1.0`) and `Microsoft.NET.Test.Sdk` is upgraded to `18.13.0`.
 
 ---
 
 ## 5. Missing Capabilities (Product & Engineering Gaps)
 
-1. **External NuGet Package & BCL Namespace Rules in `forbid_dependency`**
-   - `ForbidDependencyRule` only evaluates edges where both endpoints are internal nodes in `CodeGraph`.
-   - One of the most common Clean Architecture / DDD rules—forbidding `Domain` from depending on external packages/namespaces like `Microsoft.EntityFrameworkCore.*`, `Newtonsoft.Json.*`, or `System.Net.Http.*`—is not supported out of the box.
+1. **External NuGet Package & BCL Namespace Rules in `forbid_dependency`** *(Completed in `5b946e5` / `0.19.0`)*
+   - `ForbidDependencyRule` evaluates `CodeGraph.ExternalDependencies` via `CountMatchedExternalTargets(graph)`, supporting rules forbidding internal layers from depending on external packages/namespaces such as `Microsoft.EntityFrameworkCore.*`, `Newtonsoft.Json.*`, or `System.Net.Http.*`.
 2. **Git Churn × Complexity (and Test Coverage) Hotspots**
    - Raw complexity flags stable legacy code that rarely changes. Combining complexity/LCOM4 with git commit churn (and optional Cobertura/OpenCover coverage) would dramatically improve refactoring prioritization.
 3. **Compiler / Source-Generator Output Instead of Regex Scanners**
@@ -119,9 +120,9 @@ Other oversized single-file modules worth splitting further if desired (all now 
 
 ## 6. Suggested Remediation Order (by ROI)
 
-1. **Fix `FileChangeTracker.ConsumeChangedFiles()`** to eliminate full-repo SHA-256 hashing on warm cache hits.
-2. **Add LRU/TTL eviction and proper `Dispose()`** in `WorkspaceSessionManager` and `RoslynCodeGraphExtractor._warmSessions`, plus baseline format decoupling and stale-row pruning in `SqliteGraphCache`.
-3. **Cache `GraphSqlQueryEngine` in-memory projections per `SnapshotId`** (or cache `NodeMetrics` per snapshot).
-4. **Extract `ArchLens.Runtime` (caching/session/git worktree) and a shared Application layer** to remove CLI/MCP duplication and drop SQLite from `ArchLens.Extraction.Roslyn`.
-5. **Decompose the top monoliths** (`RoslynCodeGraphExtractor`, `MetadataCodeGraphExtractor`, `ArchitectureAnalyzerService`, `RazorMetadataScanner`) and replace stringly-typed `CodeNode.Metadata` keys with typed model fields.
-6. **Add external package/namespace support to `forbid_dependency`** and **reorganize tests by feature**, breaking up `EvaluationFixesTests.cs`.
+1. **Completed in `0.19.x`:** Fix `FileChangeTracker.ConsumeChangedFiles()` to eliminate full-repo SHA-256 hashing on warm cache hits. (Remaining open optimization: skip the metadata scan entirely when watchers are healthy and clean — see §3.1.)
+2. **Completed in `0.19.x`:** Add LRU/TTL eviction and proper `Dispose()` in `WorkspaceSessionManager` and `RoslynCodeGraphExtractor._warmSessions`, plus baseline format decoupling and stale-row pruning in `SqliteGraphCache`.
+3. **Completed in `0.19.x`:** Cache `GraphSqlQueryEngine` in-memory projections per `SnapshotId` (or cache `NodeMetrics` per snapshot).
+4. **Completed in `0.20.0`–`0.21.0`:** Extract `ArchLens.Runtime` (caching/session/git worktree) and a shared Application layer to remove CLI/MCP duplication and drop SQLite from `ArchLens.Extraction.Roslyn`.
+5. **Partially completed in `0.19.1`–`0.22.0`:** Decompose the top monoliths (`RoslynCodeGraphExtractor`, `MetadataCodeGraphExtractor`, `ArchitectureAnalyzerService`, `RazorMetadataScanner`); replacing remaining stringly-typed `CodeNode.Metadata` keys with typed model fields is still open (see §2.2).
+6. **Partially completed:** Add external package/namespace support to `forbid_dependency` (`0.19.0`) and split `EvaluationFixesTests.cs` into domain files (`0.19.3`); broader test reorganization and `CliOptions` replacement remain open (see §3.6 and §4).

@@ -487,8 +487,9 @@ public sealed class WorkspaceSessionManager : IDisposable
                 MergeCsprojMetadata(csproj, mergedRoots, seenRoots, mergedExtras);
             }
         }
-        catch
+        catch (Exception ex)
         {
+            ArchLensDiagnostics.Report("session", $"Failed to enumerate project files under '{root}'.", ex);
         }
     }
 
@@ -962,9 +963,10 @@ public sealed class WorkspaceSessionManager : IDisposable
                 state.Roots.Add(full);
             }
         }
-        catch
+        catch (Exception ex)
         {
             // Ignore malformed paths
+            ArchLensDiagnostics.Report("session", $"Skipping invalid watch root '{path}'.", ex);
         }
     }
 
@@ -982,9 +984,10 @@ public sealed class WorkspaceSessionManager : IDisposable
                 state.ExtraFiles.Add(full);
             }
         }
-        catch
+        catch (Exception ex)
         {
             // Ignore malformed paths
+            ArchLensDiagnostics.Report("session", $"Skipping invalid extra watch file '{path}'.", ex);
         }
     }
 
@@ -1002,9 +1005,10 @@ public sealed class WorkspaceSessionManager : IDisposable
                 state.CsprojQueue.Enqueue(full);
             }
         }
-        catch
+        catch (Exception ex)
         {
             // Ignore malformed paths
+            ArchLensDiagnostics.Report("session", $"Skipping invalid project file path '{path}'.", ex);
         }
     }
 
@@ -1026,9 +1030,10 @@ public sealed class WorkspaceSessionManager : IDisposable
                     EnqueueScopeCsproj(state, csproj);
                 }
             }
-            catch
+            catch (Exception ex)
             {
                 // Ignore unreadable roots
+                ArchLensDiagnostics.Report("session", $"Failed to enumerate project files under '{root}'.", ex);
             }
         }
     }
@@ -1052,9 +1057,10 @@ public sealed class WorkspaceSessionManager : IDisposable
                     AddProjectReferenceScope(state, csprojDir, relRef);
                 }
             }
-            catch
+            catch (Exception ex)
             {
                 // Ignore malformed projects
+                ArchLensDiagnostics.Report("session", $"Failed to read project metadata from '{csproj}'.", ex);
             }
         }
     }
@@ -1069,9 +1075,10 @@ public sealed class WorkspaceSessionManager : IDisposable
             AddScopeRoot(state, Path.GetDirectoryName(refFull));
             EnqueueScopeCsproj(state, refFull);
         }
-        catch
+        catch (Exception ex)
         {
             // Ignore malformed reference paths
+            ArchLensDiagnostics.Report("session", $"Skipping invalid project reference '{relRef}' from '{csprojDir}'.", ex);
         }
     }
 
@@ -1126,9 +1133,10 @@ public sealed class WorkspaceSessionManager : IDisposable
                     queue.Enqueue(fullPath);
                 }
             }
-            catch
+            catch (Exception ex)
             {
                 // Ignore malformed paths
+                ArchLensDiagnostics.Report("session", $"Skipping invalid project path '{proj.FilePath}'.", ex);
             }
         }
     }
@@ -1178,9 +1186,10 @@ public sealed class WorkspaceSessionManager : IDisposable
                 queue.Enqueue(refFull);
             }
         }
-        catch
+        catch (Exception ex)
         {
             // Ignore malformed reference paths
+            ArchLensDiagnostics.Report("session", $"Skipping invalid project reference '{relRef}' from '{csprojDir}'.", ex);
         }
     }
 
@@ -1242,8 +1251,9 @@ public sealed class WorkspaceSessionManager : IDisposable
         {
             return _workspaceHooks.ResolveTargetFile(targetPath);
         }
-        catch
+        catch (Exception ex)
         {
+            ArchLensDiagnostics.Report("session", $"Failed to resolve canonical target path for '{targetPath}'; using normalized path.", ex);
             return Path.TrimEndingDirectorySeparator(Path.GetFullPath(targetPath));
         }
     }
@@ -1270,9 +1280,10 @@ public sealed class WorkspaceSessionManager : IDisposable
         {
             resolvedBackend = SelectExtractor(targetPath, options).Name;
         }
-        catch
+        catch (Exception ex)
         {
             // Fall back to raw backend option if target path doesn't resolve yet
+            ArchLensDiagnostics.Report("session", $"Failed to resolve extractor while building cache key for '{targetPath}'.", ex);
         }
         var opt = options ?? new ExtractionOptions();
         return NormalizeKey(targetPath, opt, resolvedBackend, ignoreAnalyzerFilters: opt.IncludeAnalyzerDiagnostics);

@@ -108,8 +108,9 @@ public sealed class SqliteGraphCache : IPersistentGraphCache, IDisposable
                 }
                 return success;
             }
-            catch
+            catch (Exception ex)
             {
+                ArchLensDiagnostics.Report("cache", $"Failed to read cached snapshot for key '{cacheKey}'.", ex);
                 return false;
             }
         }
@@ -160,8 +161,9 @@ public sealed class SqliteGraphCache : IPersistentGraphCache, IDisposable
                 roots = JsonSerializer.Deserialize<List<string>>(reader.GetString(1)) ?? [];
                 extras = JsonSerializer.Deserialize<List<string>>(reader.GetString(2)) ?? [];
             }
-            catch
+            catch (Exception ex)
             {
+                ArchLensDiagnostics.Report("cache", $"Failed to read cached snapshot metadata for key '{cacheKey}'.", ex);
                 return false;
             }
         }
@@ -171,8 +173,9 @@ public sealed class SqliteGraphCache : IPersistentGraphCache, IDisposable
         {
             currentFingerprint = fingerprintEvaluator(roots, extras);
         }
-        catch
+        catch (Exception ex)
         {
+            ArchLensDiagnostics.Report("cache", $"Failed to evaluate cached snapshot fingerprint for key '{cacheKey}'.", ex);
             return false;
         }
 
@@ -203,8 +206,9 @@ public sealed class SqliteGraphCache : IPersistentGraphCache, IDisposable
                     TouchSnapshotRow(conn, cacheKey);
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                ArchLensDiagnostics.Report("cache", $"Failed to load cached snapshot payload for key '{cacheKey}'.", ex);
                 return false;
             }
         }
@@ -270,9 +274,10 @@ public sealed class SqliteGraphCache : IPersistentGraphCache, IDisposable
                 cmd.ExecuteNonQuery();
                 PruneCacheRows(conn, vacuumIfStale: false);
             }
-            catch
+            catch (Exception ex)
             {
                 // Best-effort persistence: never fail analysis due to cache write failure
+                ArchLensDiagnostics.Report("cache", $"Failed to persist snapshot cache entry for key '{cacheKey}'.", ex);
             }
         }
     }
@@ -295,9 +300,9 @@ public sealed class SqliteGraphCache : IPersistentGraphCache, IDisposable
                 cmd.Parameters.AddWithValue("$key", cacheKey);
                 cmd.ExecuteNonQuery();
             }
-            catch
+            catch (Exception ex)
             {
-                // Ignore
+                ArchLensDiagnostics.Report("cache", $"Failed to invalidate snapshot cache entry for key '{cacheKey}'.", ex);
             }
         }
     }
@@ -350,8 +355,9 @@ public sealed class SqliteGraphCache : IPersistentGraphCache, IDisposable
                 gitHead = head;
                 return true;
             }
-            catch
+            catch (Exception ex)
             {
+                ArchLensDiagnostics.Report("cache", $"Failed to read cached baseline for key '{baselineKey}'.", ex);
                 return false;
             }
         }
@@ -392,9 +398,10 @@ public sealed class SqliteGraphCache : IPersistentGraphCache, IDisposable
                 cmd.ExecuteNonQuery();
                 PruneCacheRows(conn, vacuumIfStale: false);
             }
-            catch
+            catch (Exception ex)
             {
                 // Best-effort persistence: never fail analysis due to baseline write failure
+                ArchLensDiagnostics.Report("cache", $"Failed to persist baseline for key '{baselineKey}'.", ex);
             }
         }
     }
@@ -417,9 +424,9 @@ public sealed class SqliteGraphCache : IPersistentGraphCache, IDisposable
                 cmd.Parameters.AddWithValue("$key", baselineKey);
                 cmd.ExecuteNonQuery();
             }
-            catch
+            catch (Exception ex)
             {
-                // Ignore
+                ArchLensDiagnostics.Report("cache", $"Failed to delete baseline for key '{baselineKey}'.", ex);
             }
         }
     }
@@ -507,9 +514,10 @@ public sealed class SqliteGraphCache : IPersistentGraphCache, IDisposable
                 PruneCacheRows(conn, vacuumIfStale: true);
                 return true;
             }
-            catch
+            catch (Exception ex)
             {
                 // Degrade gracefully to in-memory-only operation on read-only/corrupt environments
+                ArchLensDiagnostics.Report("cache", $"Failed to initialize SQLite cache schema at '{DatabasePath}'; falling back to in-memory operation.", ex);
                 return false;
             }
         }
@@ -543,9 +551,10 @@ public sealed class SqliteGraphCache : IPersistentGraphCache, IDisposable
                 vacuum.CommandText = "VACUUM;";
                 vacuum.ExecuteNonQuery();
             }
-            catch
+            catch (Exception ex)
             {
                 // Reclaiming space is best-effort; stale rows are already deleted.
+                ArchLensDiagnostics.Report("cache", "Failed to vacuum SQLite cache database.", ex);
             }
         }
     }

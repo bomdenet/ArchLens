@@ -1,6 +1,7 @@
 using System.Collections.Immutable;
 using System.Reflection;
 using System.Runtime.Loader;
+using ArchLens.Model;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.Diagnostics;
 
@@ -50,8 +51,9 @@ internal static class AnalyzerReferenceResolver
             {
                 fullPath = Path.GetFullPath(fileReference.FullPath);
             }
-            catch
+            catch (Exception ex)
             {
+                ArchLensDiagnostics.Report("analyzers", $"Failed to normalize analyzer path '{fileReference.FullPath}'; falling back to default resolution.", ex);
                 return fileReference.GetAnalyzers(language);
             }
 
@@ -163,8 +165,9 @@ internal static class AnalyzerReferenceResolver
             stamp = new FileStamp(info.Length, info.LastWriteTimeUtc);
             return true;
         }
-        catch
+        catch (Exception ex)
         {
+            ArchLensDiagnostics.Report("analyzers", $"Failed to read analyzer file metadata for '{rawPath}'.", ex);
             return false;
         }
     }
@@ -302,16 +305,18 @@ internal sealed class MemoryAnalyzerAssemblyLoader : IAnalyzerAssemblyLoader
                         {
                             _resolvers.Add(new AssemblyDependencyResolver(normalized));
                         }
-                        catch
+                        catch (Exception ex)
                         {
                             // Malformed or unreadable deps.json falls back to directory probing
+                            ArchLensDiagnostics.Report("analyzers", $"Failed to create dependency resolver for '{normalized}'.", ex);
                         }
                     }
                 }
             }
-            catch
+            catch (Exception ex)
             {
                 // Ignore malformed dependency hints
+                ArchLensDiagnostics.Report("analyzers", $"Ignoring invalid analyzer dependency hint '{fullPath}'.", ex);
             }
         }
     }
@@ -404,6 +409,7 @@ internal sealed class MemoryAnalyzerAssemblyLoader : IAnalyzerAssemblyLoader
         }
         catch (Exception ex) when (ex is FileNotFoundException or FileLoadException or BadImageFormatException or IOException)
         {
+            ArchLensDiagnostics.Report("analyzers", $"Host assembly resolution failed for '{assemblyName.FullName}'.", ex);
             return null;
         }
     }
@@ -427,9 +433,10 @@ internal sealed class MemoryAnalyzerAssemblyLoader : IAnalyzerAssemblyLoader
                         return path;
                     }
                 }
-                catch
+                catch (Exception ex)
                 {
                     // Try the next resolver
+                    ArchLensDiagnostics.Report("analyzers", $"Unmanaged dependency resolver failed for '{unmanagedDllName}'.", ex);
                 }
             }
         }
@@ -459,9 +466,10 @@ internal sealed class MemoryAnalyzerAssemblyLoader : IAnalyzerAssemblyLoader
         {
             _context.Unload();
         }
-        catch
+        catch (Exception ex)
         {
             // Best-effort reclaim of replaced analyzer assemblies
+            ArchLensDiagnostics.Report("analyzers", "Failed to unload analyzer assembly load context.", ex);
         }
     }
 
@@ -557,9 +565,10 @@ internal sealed class MemoryAnalyzerAssemblyLoader : IAnalyzerAssemblyLoader
                     return resolved;
                 }
             }
-            catch
+            catch (Exception ex)
             {
                 // Fall back to directory probing below
+                ArchLensDiagnostics.Report("analyzers", $"Dependency resolver failed for '{assemblyName.Name}'; falling back to directory probing.", ex);
             }
         }
 
@@ -608,6 +617,7 @@ internal sealed class MemoryAnalyzerAssemblyLoader : IAnalyzerAssemblyLoader
             catch (Exception ex) when (ex is BadImageFormatException or IOException or UnauthorizedAccessException)
             {
                 // Retry without symbols below
+                ArchLensDiagnostics.Report("analyzers", $"Failed to load analyzer symbols for '{fullPath}'; retrying without symbols.", ex);
                 assembly = null;
             }
         }
@@ -650,9 +660,10 @@ internal sealed class MemoryAnalyzerAssemblyLoader : IAnalyzerAssemblyLoader
                 }
             }
         }
-        catch
+        catch (Exception ex)
         {
             // Ignore metadata read failures
+            ArchLensDiagnostics.Report("analyzers", $"Failed to inspect loaded analyzer assemblies for '{fullPath}'.", ex);
         }
 
         return null;

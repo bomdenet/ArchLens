@@ -14,25 +14,31 @@ The analysis engine operates on an immutable canonical graph model: `CodeGraph` 
                                 │
                                 ▼
 ┌────────────────────────────────────────────────────────────────────┐
-│  Analysis, Rules & Query                                           │
+│  Application Orchestration                                         │
+│   └── ArchLens.Application (Rules, presets, plugins, fingerprints) │
+└───────────────────────────────┬────────────────────────────────────┘
+                                │
+                                ▼
+┌────────────────────────────────────────────────────────────────────┐
+│  Analysis, Rules, Query & Runtime                                  │
 │   ├── ArchLens.Analysis   (Cycles, Metrics, Rules, Presets, Viz)   │
 │   ├── ArchLens.Rules.Yaml (.archlens.yaml + preset merging)        │
-│   └── ArchLens.Query      (Read-only in-memory SQLite SQL engine)  │
+│   ├── ArchLens.Query      (Read-only in-memory SQLite SQL engine)  │
+│   └── ArchLens.Runtime    (Session cache, SQLite, watchers, git)   │
 └───────────────────────────────┬────────────────────────────────────┘
                                 │
                                 ▼
 ┌────────────────────────────────────────────────────────────────────┐
 │  ArchLens.Model (Zero external dependencies)                       │
 │   CodeGraph, CodeNode, DependencyEdge, ExternalDependency,         │
-│   NodeMetrics, MetadataKeys, TypeNameNormalizer, and the           │
-│   extension contracts listed below                                 │
+│   NodeMetrics, MetadataKeys, TypeNameNormalizer, RuntimeContracts, │
+│   ArchLensDiagnostics, and the extension contracts listed below    │
 └───────────────────────────────▲────────────────────────────────────┘
                                 │
 ┌───────────────────────────────┴────────────────────────────────────┐
 │  Extractors                                                        │
 │   ├── ArchLens.Extraction.Roslyn   (MSBuildWorkspace + incremental)│
 │   └── ArchLens.Extraction.Metadata (Fast IL + Portable PDB reader) │
-│   └── ArchLens.Runtime             (Session cache, SQLite, git)    │
 └────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -61,10 +67,11 @@ The project references are listed below. The enforced self-check rules live in [
 
 - `ArchLens.Model` must not reference any other ArchLens layer.
 - `ArchLens.Runtime` must depend only on `ArchLens.Model` (enforced for both namespaces and project references).
-- `ArchLens.Analysis` must not reference extraction, rules, query, runtime, MCP, or CLI projects.
-- `ArchLens.Extraction.*` must not reference analysis, rules, query, runtime, MCP, or CLI projects.
-- `ArchLens.Query` must not reference extraction, rules, runtime, MCP, or CLI projects.
-- `ArchLens.Rules.Yaml` must not reference extraction, query, runtime, MCP, or CLI projects (enforced for both namespaces and project references).
+- `ArchLens.Analysis` must not reference extraction, rules, query, runtime, application, MCP, or CLI projects.
+- `ArchLens.Extraction.*` must not reference analysis, rules, query, runtime, application, MCP, or CLI projects.
+- `ArchLens.Query` must not reference extraction, rules, runtime, application, MCP, or CLI projects.
+- `ArchLens.Rules.Yaml` must not reference extraction, query, runtime, application, MCP, or CLI projects (enforced for both namespaces and project references).
+- `ArchLens.Application` must only reference `Model`, `Analysis`, `Rules.Yaml`, and `Runtime` (enforced for both namespaces and project references via `ARCH-012` / `ARCH-013`).
 - The namespace graph must remain acyclic.
 - Complexity and efferent-coupling warnings are calibrated for the repository.
 

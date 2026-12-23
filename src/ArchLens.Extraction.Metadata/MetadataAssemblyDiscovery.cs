@@ -389,9 +389,10 @@ internal static class MetadataAssemblyDiscovery
                 }
             }
         }
-        catch
+        catch (Exception ex)
         {
             // Ignore malformed csproj XML during transitive discovery
+            ArchLensDiagnostics.Report("il-discovery", $"Failed to read project references from '{current}'.", ex);
         }
     }
 
@@ -593,8 +594,9 @@ internal static class MetadataAssemblyDiscovery
             {
                 doc = XDocument.Load(fullPath);
             }
-            catch
+            catch (Exception ex)
             {
+                ArchLensDiagnostics.Report("il-discovery", $"Failed to load project XML '{fullPath}'.", ex);
                 return;
             }
 
@@ -742,8 +744,9 @@ internal static class MetadataAssemblyDiscovery
             var reader = pe.GetMetadataReader();
             return ResolveAssemblyTargetFramework(reader, inferredTfm: null);
         }
-        catch
+        catch (Exception ex)
         {
+            ArchLensDiagnostics.Report("il-discovery", $"Failed to read target framework metadata from '{dllPath}'.", ex);
             return null;
         }
     }
@@ -823,7 +826,10 @@ internal static class MetadataAssemblyDiscovery
                 dirs.Add(full);
             }
         }
-        catch { }
+        catch (Exception ex)
+        {
+            ArchLensDiagnostics.Report("il-discovery", $"Failed to resolve candidate output directory '{candidate}'.", ex);
+        }
     }
 
     private static void AddArtifactBinDirectories(
@@ -851,7 +857,14 @@ internal static class MetadataAssemblyDiscovery
             var dbp = Path.Combine(cur, "Directory.Build.props");
             if (File.Exists(dbp))
             {
-                try { propsDocs.Add((dbp, XDocument.Load(dbp))); } catch { }
+                try
+                {
+                    propsDocs.Add((dbp, XDocument.Load(dbp)));
+                }
+                catch (Exception ex)
+                {
+                    ArchLensDiagnostics.Report("il-discovery", $"Failed to load ancestor build props '{dbp}'.", ex);
+                }
             }
             AddArtifactBinDirectories(dirs, Path.Combine(cur, "artifacts"), artifactFolderNames);
             cur = Path.GetDirectoryName(cur);
@@ -893,7 +906,10 @@ internal static class MetadataAssemblyDiscovery
                     }
                 }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                ArchLensDiagnostics.Report("il-discovery", $"Failed to inspect build props '{propsFile}'.", ex);
+            }
         }
     }
 
@@ -948,7 +964,14 @@ internal static class MetadataAssemblyDiscovery
                 var props = Path.Combine(dir, "Directory.Build.props");
                 if (File.Exists(props))
                 {
-                    try { CollectTargetFrameworksFromDoc(XDocument.Load(props), result); } catch { }
+                    try
+                    {
+                        CollectTargetFrameworksFromDoc(XDocument.Load(props), result);
+                    }
+                    catch (Exception ex)
+                    {
+                        ArchLensDiagnostics.Report("il-discovery", $"Failed to read target frameworks from '{props}'.", ex);
+                    }
                     if (result.Count > 0) break;
                 }
                 dir = Directory.GetParent(dir)?.FullName;
@@ -1003,7 +1026,10 @@ internal static class MetadataAssemblyDiscovery
                         var inherited = TryReadFromDoc(XDocument.Load(p));
                         if (inherited is not null) return inherited;
                     }
-                    catch { }
+                    catch (Exception ex)
+                    {
+                        ArchLensDiagnostics.Report("il-discovery", $"Failed to read assembly name from '{p}'.", ex);
+                    }
                 }
             }
             dir = Directory.GetParent(dir)?.FullName;
@@ -1025,8 +1051,9 @@ internal static class MetadataAssemblyDiscovery
             }
             return result.Count > 0 ? result : null;
         }
-        catch
+        catch (Exception ex)
         {
+            ArchLensDiagnostics.Report("il-discovery", $"Failed to read project assemblies from deps.json in '{directory}'.", ex);
             return null;
         }
     }
@@ -1111,8 +1138,9 @@ internal static class MetadataAssemblyDiscovery
             using var peReader = new PEReader(stream);
             return peReader.HasMetadata;
         }
-        catch
+        catch (Exception ex)
         {
+            ArchLensDiagnostics.Report("il-discovery", $"Failed to inspect managed metadata for '{filePath}'.", ex);
             return false;
         }
     }
@@ -1192,7 +1220,10 @@ internal static class MetadataAssemblyDiscovery
                 $"Ignored mismatched PDB '{Path.GetFileName(pdbPath)}' for '{Path.GetFileName(dllPath)}' (PDB identity does not match PE CodeView debug directory).",
                 "MetadataCodeGraphExtractor"));
         }
-        catch { }
+        catch (Exception ex)
+        {
+            ArchLensDiagnostics.Report("il-discovery", $"Failed to read adjacent Portable PDB '{pdbPath}' for '{dllPath}'.", ex);
+        }
         return null;
     }
 
@@ -1205,7 +1236,10 @@ internal static class MetadataAssemblyDiscovery
             {
                 return peReader.ReadEmbeddedPortablePdbDebugDirectoryData(entry);
             }
-            catch { }
+            catch (Exception ex)
+            {
+                ArchLensDiagnostics.Report("il-discovery", "Failed to read embedded Portable PDB metadata.", ex);
+            }
         }
         return null;
     }
@@ -1232,7 +1266,10 @@ internal static class MetadataAssemblyDiscovery
                 }
             }
         }
-        catch { }
+        catch (Exception ex)
+        {
+            ArchLensDiagnostics.Report("il-discovery", "Failed to read TargetFrameworkAttribute metadata.", ex);
+        }
         return null;
     }
 
@@ -1287,7 +1324,10 @@ internal static class MetadataAssemblyDiscovery
                 }
             }
         }
-        catch { }
+        catch (Exception ex)
+        {
+            ArchLensDiagnostics.Report("il-discovery", "Failed to read TargetPlatformAttribute metadata.", ex);
+        }
         return null;
     }
 
@@ -1477,8 +1517,9 @@ internal static class MetadataAssemblyDiscovery
                 slnFiles.AddRange(Directory.GetFiles(subDir, "*.sln", SearchOption.TopDirectoryOnly));
             }
         }
-        catch
+        catch (Exception ex)
         {
+            ArchLensDiagnostics.Report("il-discovery", $"Failed to scan source directories under '{rootDir}'.", ex);
             return null;
         }
 
@@ -1535,9 +1576,10 @@ internal static class MetadataAssemblyDiscovery
                     stack.Push(sub);
                 }
             }
-            catch
+            catch (Exception ex)
             {
                 // Skip inaccessible directories
+                ArchLensDiagnostics.Report("il-discovery", $"Failed to scan source directory '{current}'.", ex);
             }
         }
         results.Sort(StringComparer.OrdinalIgnoreCase);
@@ -1586,7 +1628,11 @@ internal static class MetadataAssemblyDiscovery
                 .Select(e => e.Attribute("Include")?.Value)
                 .Any(IsTestPackageReference);
         }
-        catch { return false; }
+        catch (Exception ex)
+        {
+            ArchLensDiagnostics.Report("il-discovery", $"Failed to inspect test project metadata for '{csprojPath}'.", ex);
+            return false;
+        }
     }
 
     private static bool IsTestPackageReference(string? pkg) =>
@@ -1616,8 +1662,9 @@ internal static class MetadataAssemblyDiscovery
                         break;
                     }
                 }
-                catch
+                catch (Exception ex)
                 {
+                    ArchLensDiagnostics.Report("il-discovery", $"Failed to read build props '{propsPath}'.", ex);
                     break;
                 }
             }
@@ -1650,9 +1697,10 @@ internal static class MetadataAssemblyDiscovery
                 }
             }
         }
-        catch
+        catch (Exception ex)
         {
             // Ignore unreadable debug directory or PDB header
+            ArchLensDiagnostics.Report("il-discovery", "Failed to validate Portable PDB identity against PE debug directory.", ex);
         }
         return false;
     }
@@ -1695,7 +1743,10 @@ internal static class MetadataAssemblyDiscovery
                     }
                 }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                ArchLensDiagnostics.Report("il-discovery", $"Failed to read project reference closure from '{current}'.", ex);
+            }
         }
 
         return result;
@@ -1739,7 +1790,10 @@ internal static class MetadataAssemblyDiscovery
                 }
             }
         }
-        catch { }
+        catch (Exception ex)
+        {
+            ArchLensDiagnostics.Report("il-discovery", $"Failed to read project references from '{csprojPath}'.", ex);
+        }
         return refs;
     }
 
@@ -2224,9 +2278,10 @@ internal static class MetadataAssemblyDiscovery
             packageId = ReadLastProjectProperty(orderedAll, "PackageId", selectedTfm);
             packageTags = ReadLastProjectProperty(orderedAll, "PackageTags", selectedTfm);
         }
-        catch
+        catch (Exception ex)
         {
             // Ignore malformed csproj XML
+            ArchLensDiagnostics.Report("il-discovery", $"Failed to read packaging metadata from '{csprojPath}'.", ex);
         }
 
         return (effectiveIsPackable, localIsPackable, effectiveGenPkg, localGenPkg, packAsTool, packageId, packageTags);
@@ -2340,9 +2395,10 @@ internal static class MetadataAssemblyDiscovery
             }
             return false;
         }
-        catch
+        catch (Exception ex)
         {
             // Ignore malformed csproj XML
+            ArchLensDiagnostics.Report("il-discovery", $"Failed to inspect auxiliary project metadata for '{csprojPath}'.", ex);
         }
         return false;
     }
@@ -2370,8 +2426,9 @@ internal static class MetadataAssemblyDiscovery
                 ? Path.GetRelativePath(rootDir, csprojPath).Replace('\\', '/')
                 : csprojPath.Replace('\\', '/');
         }
-        catch
+        catch (Exception ex)
         {
+            ArchLensDiagnostics.Report("il-discovery", $"Failed to compute relative project path for '{csprojPath}'.", ex);
             relPath = csprojPath.Replace('\\', '/');
         }
 
