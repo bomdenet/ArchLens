@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using ArchLens.Analysis;
+using ArchLens.Application;
 using ArchLens.Extraction.Roslyn;
 using ArchLens.Model;
 using ArchLens.Query;
@@ -9,10 +10,6 @@ using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
 
 namespace ArchLens.Mcp;
-
-public sealed record PluginHostOptions(
-    bool AllowRepoPlugins = false,
-    string? ExplicitPluginsDirectory = null);
 
 /// <summary>
 /// Coarse-grained, token-efficient MCP tools for AI coding agents analyzing C# architecture.
@@ -678,7 +675,7 @@ public sealed class ArchLensTools(
     internal static Task<string?> TryResolveGitRefRuleFingerprintAsync(
         string targetPath,
         string resolvedSha,
-        YamlRuleSetProvider? yamlProvider,
+        IConfigurableRuleSetProvider? yamlProvider,
         string? rootNamespaceOverride,
         string? currentRuleFingerprint = null,
         CancellationToken cancellationToken = default) =>

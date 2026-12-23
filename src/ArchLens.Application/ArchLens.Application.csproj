@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <ItemGroup>
+    <ProjectReference Include="..\ArchLens.Model\ArchLens.Model.csproj" />
+    <ProjectReference Include="..\ArchLens.Analysis\ArchLens.Analysis.csproj" />
+    <ProjectReference Include="..\ArchLens.Rules.Yaml\ArchLens.Rules.Yaml.csproj" />
+    <ProjectReference Include="..\ArchLens.Runtime\ArchLens.Runtime.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="ArchLens.Tests" />
+  </ItemGroup>
+
+</Project>

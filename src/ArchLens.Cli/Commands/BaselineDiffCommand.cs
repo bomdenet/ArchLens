@@ -1,4 +1,4 @@
-using ArchLens.Rules.Yaml;
+using ArchLens.Model;
 
 namespace ArchLens.Cli;
 
@@ -11,7 +11,7 @@ internal static class BaselineDiffCommand
     internal static Task<string?> TryResolveGitRefRuleFingerprintAsync(
         string targetPath,
         string resolvedSha,
-        YamlRuleSetProvider yamlProvider,
+        IConfigurableRuleSetProvider yamlProvider,
         string? rootNamespaceOverride,
         string? currentRuleFingerprint = null) =>
         BaselineResolver.TryResolveGitRefRuleFingerprintAsync(

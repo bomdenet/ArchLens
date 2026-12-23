@@ -12,6 +12,7 @@
 - Keep `ArchLens.Analysis` independent of Roslyn, YAML, SQLite/Query, MCP, and CLI.
 - Keep `ArchLens.Extraction.*` dependent only on `ArchLens.Model`.
 - Keep `ArchLens.Runtime` dependent only on `ArchLens.Model` (plus SQLite for caching).
+- Keep `ArchLens.Application` dependent only on `ArchLens.Model`, `ArchLens.Analysis`, `ArchLens.Rules.Yaml`, and `ArchLens.Runtime`.
 - Keep `ArchLens.Query` dependent only on `ArchLens.Model` and `ArchLens.Analysis`.
 - Keep the namespace graph acyclic. Run the repository self-check rather than relying on a partial copy of these rules:
 

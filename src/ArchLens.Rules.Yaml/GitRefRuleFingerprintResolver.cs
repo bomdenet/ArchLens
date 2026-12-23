@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text;
+using ArchLens.Model;
 
 namespace ArchLens.Rules.Yaml;
 
@@ -13,7 +14,7 @@ public static class GitRefRuleFingerprintResolver
     public static async Task<string?> TryResolveAsync(
         string targetPath,
         string resolvedSha,
-        YamlRuleSetProvider? yamlProvider,
+        IConfigurableRuleSetProvider? yamlProvider,
         string? rootNamespaceOverride,
         string? currentRuleFingerprint = null,
         CancellationToken cancellationToken = default,
@@ -89,7 +90,7 @@ public static class GitRefRuleFingerprintResolver
         string repoRoot,
         string resolvedSha,
         string relDir,
-        YamlRuleSetProvider yamlProvider,
+        IConfigurableRuleSetProvider yamlProvider,
         string? rootNamespaceOverride,
         string? currentRuleFingerprint,
         CancellationToken cancellationToken)
@@ -151,7 +152,7 @@ public static class GitRefRuleFingerprintResolver
     }
 
     private static async Task<string> ResolveLineEndingFingerprintAsync(
-        YamlRuleSetProvider yamlProvider,
+        IConfigurableRuleSetProvider yamlProvider,
         string yamlText,
         string? rootNamespaceOverride,
         string? currentRuleFingerprint,
@@ -185,7 +186,7 @@ public static class GitRefRuleFingerprintResolver
     }
 
     private static async Task<string> ComputeYamlFingerprintAsync(
-        YamlRuleSetProvider yamlProvider,
+        IConfigurableRuleSetProvider yamlProvider,
         string yamlText,
         string? rootNamespaceOverride,
         CancellationToken cancellationToken)

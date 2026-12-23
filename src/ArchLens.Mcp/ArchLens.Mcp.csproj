@@ -8,6 +8,7 @@
     <ProjectReference Include="..\ArchLens.Extraction.Roslyn\ArchLens.Extraction.Roslyn.csproj" />
     <ProjectReference Include="..\ArchLens.Extraction.Metadata\ArchLens.Extraction.Metadata.csproj" />
     <ProjectReference Include="..\ArchLens.Runtime\ArchLens.Runtime.csproj" />
+    <ProjectReference Include="..\ArchLens.Application\ArchLens.Application.csproj" />
   </ItemGroup>
 
   <ItemGroup>

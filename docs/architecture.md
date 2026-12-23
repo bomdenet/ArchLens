@@ -48,6 +48,7 @@ The project references are listed below. The enforced self-check rules live in [
 | `ArchLens.Runtime` | `Model` | `WorkspaceSessionManager`, `SqliteGraphCache`, `FileChangeTracker`, `GitWorktreeBaselineExtractor` (SQLite persistence, watchers, git-worktree baselines — zero Roslyn/MSBuild dependencies). |
 | `ArchLens.Analysis` | `Model` | Algorithms (Tarjan SCC, coupling/instability, LCOM4, impact BFS, diff), built-in rules, preset definitions, `PluginLoader` (ALC), Mermaid/DOT/Structurizr/HTML/SARIF export. |
 | `ArchLens.Rules.Yaml` | `Model`, `Analysis` | Parsing `.archlens.yaml`, selecting and merging presets, custom layers, and dead-code acknowledgements. |
+| `ArchLens.Application` | `Model`, `Analysis`, `Rules.Yaml`, `Runtime` | Shared rule-loading, plugin-host, and rule-fingerprint orchestration services reused by CLI and MCP adapters. |
 | `ArchLens.Query` | `Model`, `Analysis` | Projecting `CodeGraph`, metrics, DI registrations, analyzer diagnostics, and custom metrics into in-memory SQLite. |
 | `ArchLens.Extraction.Roslyn` | `Model` | Loading `.slnx/.sln/.csproj` via Roslyn, incremental `Document` updates, analyzer execution, and `RoslynRuntimeWorkspaceHooks`. |
 | `ArchLens.Extraction.Metadata` | `Model` | Fast IL + Portable PDB extractor built on `System.Reflection.Metadata` (no MSBuild/CLR loading). |
@@ -75,9 +76,9 @@ The project references are listed below. The enforced self-check rules live in [
 | :--- | :--- | :--- | :--- |
 | `ICodeGraphExtractor` | Produce a `CodeGraph` from a target. | Implement in a new extractor project and register it in the host. | No |
 | `IIncrementalCodeGraphExtractor` | Re-extract only changed documents/projects. | Implemented by `RoslynCodeGraphExtractor`; the metadata extractor implements only `ICodeGraphExtractor`. | No |
-| `IPersistentGraphCache` | Persist snapshots across process restarts. | Built-in `SqliteGraphCache` (SQLite + GZip); custom implementations are registered in the host. | No |
+| `IPersistentGraphCache` | Persist snapshots, watched roots, and baselines across process restarts via the focused `ISnapshotCache`, `IWatchedRootSnapshotCache`, and `IBaselineSnapshotStore` contracts. | Built-in `SqliteGraphCache` (SQLite + GZip); custom implementations are registered in the host. | No |
 | `IArchitectureRule` | Enforce a custom invariant over `CodeGraph` and `NodeMetrics`. | Register in the host or ship a `.dll` plugin in `.archlens/plugins/`. | Yes |
-| `IRuleSetProvider` | Load rules from another configuration format. | Register a provider in the host (for example the YAML provider). | No |
+| `IRuleSetProvider` | Load rules from another configuration format. | Register a provider in the host (for example the YAML provider). Implement optional `IConfigurableRuleSetProvider` for overrides, presets, policy metadata, and path validation. | No |
 | `ICustomMetricCalculator` | Add numeric metrics to nodes. | Register in the host or ship a `.dll` plugin. Values appear in `NodeMetrics.CustomMetrics`, `hotspots`, `max_metric`, and the SQL `custom_metrics` table. | Yes |
 | `IEntryPointDetector` | Mark framework/reflection entry points as reachable for dead-code analysis. | Register in the host or ship a `.dll` plugin. | Yes |
 | `CodeNode.Metadata` | Attach extractor-specific string metadata without changing the core model. | Populate the dictionary from an extractor. | No |

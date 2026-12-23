@@ -18,7 +18,7 @@ Reference `ArchLens.Model` and implement one or more of the three plugin-loadabl
 | `ICustomMetricCalculator` | `hotspots`, `check` (`max_metric`), `query` (`custom_metrics`), `inspect` / `inspect_symbol`, `report`, `diff`, `batch` | Compute custom numeric metrics per node. |
 | `IEntryPointDetector` | `dead-code` / `dead_code`, `check` (`no_dead_code`), `report`, `diff` | Mark framework/reflection entry points as reachable. |
 
-Other extension points, such as `IRuleSetProvider` and `IPersistentGraphCache`, are host/DI integrations, not plugin-loadable interfaces. See [docs/architecture.md](architecture.md#extension-points).
+Other extension points, such as `IRuleSetProvider` (and its optional `IConfigurableRuleSetProvider` capability) and `IPersistentGraphCache` (split into `ISnapshotCache`, `IWatchedRootSnapshotCache`, and `IBaselineSnapshotStore`), are host/DI integrations, not plugin-loadable interfaces. See [docs/architecture.md](architecture.md#extension-points).
 
 ---
 

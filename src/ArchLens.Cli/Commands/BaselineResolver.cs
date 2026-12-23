@@ -1,4 +1,5 @@
 using ArchLens.Analysis;
+using ArchLens.Application;
 using ArchLens.Extraction.Roslyn;
 using ArchLens.Model;
 using ArchLens.Rules.Yaml;
@@ -101,12 +102,12 @@ internal static class BaselineResolver
             var rules = ctx.YamlProvider.LoadRules(
                 fullRules, rootNsOpt, presetTokens, out var yamlRootNs, out var fileFp, out var mergedPresets);
             var effRootNs = !string.IsNullOrWhiteSpace(rootNsOpt) ? rootNsOpt : yamlRootNs;
-            return (YamlRuleSetProvider.GetConfigurationFingerprint(fileFp, mergedPresets, effRootNs), CliRuleLoader.HasMethodScopedRule(rules));
+            return (RuleFingerprintService.ComputeConfigurationFingerprint(fileFp, mergedPresets, effRootNs), CliRuleLoader.HasMethodScopedRule(rules));
         }
 
         if (presetTokens is { Count: > 0 })
         {
-            var fp = YamlRuleSetProvider.GetConfigurationFingerprint(null, presetTokens, rootNsOpt);
+            var fp = RuleFingerprintService.ComputeConfigurationFingerprint(null, presetTokens, rootNsOpt);
             var rules = presetTokens.SelectMany(p => ArchitecturePresets.CreateRules(p, rootNsOpt)).ToList();
             return (fp, CliRuleLoader.HasMethodScopedRule(rules));
         }
@@ -115,7 +116,7 @@ internal static class BaselineResolver
             ?? YamlRuleSetProvider.DiscoverConfigFile(targetPath);
         if (discovered is null)
         {
-            return (YamlRuleSetProvider.GetConfigurationFingerprint(null, null, rootNsOpt), false);
+            return (RuleFingerprintService.ComputeConfigurationFingerprint(null, null, rootNsOpt), false);
         }
 
         if (ctx.YamlProvider.CanLoad(discovered))
@@ -125,7 +126,7 @@ internal static class BaselineResolver
                 var rules = ctx.YamlProvider.LoadRules(
                     discovered, rootNsOpt, null, out var yamlRootNs, out var fileFp, out var mergedPresets);
                 var effRootNs = !string.IsNullOrWhiteSpace(rootNsOpt) ? rootNsOpt : yamlRootNs;
-                return (YamlRuleSetProvider.GetConfigurationFingerprint(fileFp, mergedPresets, effRootNs), CliRuleLoader.HasMethodScopedRule(rules));
+                return (RuleFingerprintService.ComputeConfigurationFingerprint(fileFp, mergedPresets, effRootNs), CliRuleLoader.HasMethodScopedRule(rules));
             }
             catch
             {
@@ -139,11 +140,11 @@ internal static class BaselineResolver
     public static Task<string?> TryResolveGitRefRuleFingerprintAsync(
         string targetPath,
         string resolvedSha,
-        YamlRuleSetProvider yamlProvider,
+        IConfigurableRuleSetProvider yamlProvider,
         string? rootNamespaceOverride,
         string? currentRuleFingerprint = null,
         CancellationToken cancellationToken = default) =>
-        GitRefRuleFingerprintResolver.TryResolveAsync(
+        RuleFingerprintService.TryResolveGitRefRuleFingerprintAsync(
             targetPath,
             resolvedSha,
             yamlProvider,

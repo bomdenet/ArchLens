@@ -1,6 +1,7 @@
 <Solution>
   <Folder Name="/src/">
     <Project Path="src/ArchLens.Analysis/ArchLens.Analysis.csproj" />
+    <Project Path="src/ArchLens.Application/ArchLens.Application.csproj" />
     <Project Path="src/ArchLens.Cli/ArchLens.Cli.csproj" />
     <Project Path="src/ArchLens.Extraction.Metadata/ArchLens.Extraction.Metadata.csproj" />
     <Project Path="src/ArchLens.Extraction.Roslyn/ArchLens.Extraction.Roslyn.csproj" />

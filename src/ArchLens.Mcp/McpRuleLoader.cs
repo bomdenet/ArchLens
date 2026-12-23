@@ -1,4 +1,5 @@
 using ArchLens.Analysis;
+using ArchLens.Application;
 using ArchLens.Model;
 using ArchLens.Rules.Yaml;
 
@@ -25,7 +26,7 @@ internal static class McpRuleLoader
         var configurationKnown = true;
         string? discoveredZeroRulePath = null;
 
-        var presetTokensList = ResolvePresetTokens(preset, sources);
+        var presetTokensList = RuleCombinationService.ParsePresetTokens(preset, sources);
         IReadOnlyList<string>? effectivePresetsForFingerprint = presetTokensList;
 
         if (!string.IsNullOrWhiteSpace(explicitRulesPath))
@@ -41,7 +42,7 @@ internal static class McpRuleLoader
         }
         else if (presetTokensList is { Count: > 0 })
         {
-            rules = MergePresetRules(rules, presetTokensList, rootNamespace);
+            rules = RuleCombinationService.MergePresetRules(rules, presetTokensList, rootNamespace);
         }
         else if (rules.Count == 0)
         {
@@ -56,7 +57,7 @@ internal static class McpRuleLoader
         }
 
         var fingerprint = configurationKnown
-            ? YamlRuleSetProvider.GetConfigurationFingerprint(fileFingerprint, effectivePresetsForFingerprint,
+            ? RuleFingerprintService.ComputeConfigurationFingerprint(fileFingerprint, effectivePresetsForFingerprint,
                 string.IsNullOrWhiteSpace(rootNamespace) ? yamlRootNamespace : rootNamespace)
             : null;
         if (rules.Count > 0)
@@ -74,31 +75,6 @@ internal static class McpRuleLoader
             ? $"built-in defaults ('{discoveredZeroRulePath}' defines 0 rules)"
             : "built-in defaults (no .archlens.yaml found)";
         return (defaults, defaultSource, yamlRootNamespace, fingerprint);
-    }
-
-    private static List<string>? ResolvePresetTokens(string? preset, List<string> sources)
-    {
-        if (string.IsNullOrWhiteSpace(preset))
-        {
-            return null;
-        }
-
-        var presetTokens = preset.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        if (presetTokens.Length == 0)
-        {
-            throw new ArgumentException("Parameter 'preset' cannot be empty. Supported presets: clean-architecture, vertical-slice, modular-monolith, ddd, library, minimal.");
-        }
-
-        var seenPresets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var rawPreset in presetTokens)
-        {
-            var canonicalPreset = ArchitecturePresets.TryResolvePresetId(rawPreset, out var resolvedPreset) ? resolvedPreset : rawPreset;
-            if (seenPresets.Add(canonicalPreset))
-            {
-                sources.Add($"preset:{canonicalPreset}");
-            }
-        }
-        return presetTokens.ToList();
     }
 
     private static (
@@ -129,23 +105,23 @@ internal static class McpRuleLoader
         string? fileFingerprint = null;
         IReadOnlyList<string>? effectivePresets = presetTokensList;
         IReadOnlyList<IArchitectureRule> loadedFromExplicit;
-        if (provider is YamlRuleSetProvider ypExplicit)
+        if (provider is IConfigurableRuleSetProvider configurableProvider)
         {
-            loadedFromExplicit = ypExplicit.LoadRules(fullExplicit, rootNamespace, presetTokensList, out yamlRootNamespace, out fileFingerprint, out var mergedExplicitPresets);
+            loadedFromExplicit = configurableProvider.LoadRules(fullExplicit, rootNamespace, presetTokensList, out yamlRootNamespace, out fileFingerprint, out var mergedExplicitPresets);
             effectivePresets = mergedExplicitPresets;
         }
         else
         {
             loadedFromExplicit = provider.LoadRules(fullExplicit);
         }
-        if (provider is not YamlRuleSetProvider && presetTokensList is { Count: > 0 })
+        if (provider is not IConfigurableRuleSetProvider && presetTokensList is { Count: > 0 })
         {
-            rules = MergePresetRules(rules, presetTokensList, rootNamespace);
+            rules = RuleCombinationService.MergePresetRules(rules, presetTokensList, rootNamespace);
         }
         string? discoveredZeroRulePath = null;
         if (loadedFromExplicit.Count == 0 && rules.Count == 0)
         {
-            if (provider is YamlRuleSetProvider ypMeta && ypMeta.HasPolicyMetadata(fullExplicit))
+            if (provider is IConfigurableRuleSetProvider configurableMeta && configurableMeta.HasPolicyMetadata(fullExplicit))
             {
                 discoveredZeroRulePath = fullExplicit;
             }
@@ -159,7 +135,7 @@ internal static class McpRuleLoader
             rules = ArchitecturePresets.MergeRulesById(rules, loadedFromExplicit);
             sources.Add(fullExplicit);
         }
-        return (rules, yamlRootNamespace, fileFingerprint, effectivePresets, discoveredZeroRulePath, provider is YamlRuleSetProvider);
+        return (rules, yamlRootNamespace, fileFingerprint, effectivePresets, discoveredZeroRulePath, provider is IConfigurableRuleSetProvider);
     }
 
     private static (
@@ -189,9 +165,9 @@ internal static class McpRuleLoader
             if (provider is not null)
             {
                 IReadOnlyList<IArchitectureRule> loadedDiscovered;
-                if (provider is YamlRuleSetProvider ypDisc)
+                if (provider is IConfigurableRuleSetProvider configurableProvider)
                 {
-                    loadedDiscovered = ypDisc.LoadRules(discoveredPath, rootNamespace, null, out yamlRootNamespace, out fileFingerprint, out var mergedDiscPresets);
+                    loadedDiscovered = configurableProvider.LoadRules(discoveredPath, rootNamespace, null, out yamlRootNamespace, out fileFingerprint, out var mergedDiscPresets);
                     effectivePresets = mergedDiscPresets;
                 }
                 else
@@ -207,35 +183,15 @@ internal static class McpRuleLoader
                 {
                     discoveredZeroRulePath = discoveredPath;
                 }
-                configurationKnown = provider is YamlRuleSetProvider;
+                configurationKnown = provider is IConfigurableRuleSetProvider;
             }
         }
 
         return (rules, yamlRootNamespace, fileFingerprint, effectivePresets, discoveredZeroRulePath, configurationKnown);
     }
 
-    public static LoadedPlugins LoadRepoPlugins(PluginHostOptions pluginOptions, string rootPath, out string? disabledNotice)
-    {
-        disabledNotice = null;
-        if (!string.IsNullOrWhiteSpace(pluginOptions.ExplicitPluginsDirectory))
-        {
-            return PluginLoader.LoadFromDirectory(pluginOptions.ExplicitPluginsDirectory);
-        }
-
-        var pluginsDir = PluginLoader.DiscoverPluginsDirectory(rootPath);
-        if (pluginsDir is null)
-        {
-            return LoadedPlugins.Empty;
-        }
-
-        if (!pluginOptions.AllowRepoPlugins)
-        {
-            disabledNotice = $"Plugins detected in '{pluginsDir}' but not loaded (opt-in required). Start archlens-mcp with --allow-plugins or ARCHLENS_ALLOW_PLUGINS=1 to execute repository plugins.";
-            return LoadedPlugins.Empty;
-        }
-
-        return PluginLoader.LoadFromDirectory(pluginsDir);
-    }
+    public static LoadedPlugins LoadRepoPlugins(PluginHostOptions pluginOptions, string rootPath, out string? disabledNotice) =>
+        PluginHostService.LoadRepoPlugins(pluginOptions, rootPath, out disabledNotice);
 
     public static List<string> MergePluginDiagnostics(IReadOnlyList<string> diagnostics, string? notice)
     {
@@ -247,53 +203,38 @@ internal static class McpRuleLoader
 
     public static IReadOnlyList<IArchitectureRule> CombineAndValidateRules(
         IReadOnlyList<IArchitectureRule> baseRules,
-        IReadOnlyList<IArchitectureRule> pluginRules)
-    {
-        if (pluginRules.Count == 0) return baseRules;
-        var seen = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach (var r in baseRules) seen[r.Id] = r.Name;
-        foreach (var pr in pluginRules)
-        {
-            if (seen.TryGetValue(pr.Id, out var existingName))
-            {
-                throw new InvalidOperationException(
-                    $"Duplicate rule id '{pr.Id}': plugin rule '{pr.Name}' collides with existing rule '{existingName}'. Use a unique rule id in the plugin or YAML.");
-            }
-            seen[pr.Id] = pr.Name;
-        }
-        return [.. baseRules, .. pluginRules];
-    }
+        IReadOnlyList<IArchitectureRule> pluginRules) =>
+        RuleCombinationService.CombineAndValidate(baseRules, pluginRules);
 
     public static Task<string?> TryResolveGitRefRuleFingerprintAsync(
         string targetPath,
         string resolvedSha,
-        YamlRuleSetProvider? yamlProvider,
+        IConfigurableRuleSetProvider? ruleProvider,
         string? rootNamespaceOverride,
         string? currentRuleFingerprint = null,
         CancellationToken cancellationToken = default) =>
-        GitRefRuleFingerprintResolver.TryResolveAsync(
+        RuleFingerprintService.TryResolveGitRefRuleFingerprintAsync(
             targetPath,
             resolvedSha,
-            yamlProvider,
+            ruleProvider,
             rootNamespaceOverride,
             currentRuleFingerprint,
             cancellationToken,
             McpWorkspacePaths.ResolveTargetWorkspaceRoot);
 
-    private static List<IArchitectureRule> MergePresetRules(
-        List<IArchitectureRule> rules,
-        List<string> presetTokensList,
-        string? rootNamespace)
-    {
-        var seenPresets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var rawPreset in presetTokensList)
-        {
-            var canonicalPreset = ArchitecturePresets.TryResolvePresetId(rawPreset, out var resolvedPreset) ? resolvedPreset : rawPreset;
-            if (seenPresets.Add(canonicalPreset))
-            {
-                rules = ArchitecturePresets.MergeRulesById(rules, ArchitecturePresets.CreateRules(rawPreset, rootNamespace));
-            }
-        }
-        return rules;
-    }
+    public static Task<string?> TryResolveGitRefRuleFingerprintFromProvidersAsync(
+        string targetPath,
+        string resolvedSha,
+        IEnumerable<IRuleSetProvider> ruleProviders,
+        string? rootNamespaceOverride,
+        string? currentRuleFingerprint = null,
+        CancellationToken cancellationToken = default) =>
+        RuleFingerprintService.TryResolveGitRefRuleFingerprintAsync(
+            targetPath,
+            resolvedSha,
+            ruleProviders.OfType<IConfigurableRuleSetProvider>().FirstOrDefault(),
+            rootNamespaceOverride,
+            currentRuleFingerprint,
+            cancellationToken,
+            McpWorkspacePaths.ResolveTargetWorkspaceRoot);
 }

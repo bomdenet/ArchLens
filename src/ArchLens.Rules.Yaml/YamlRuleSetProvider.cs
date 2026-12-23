@@ -11,7 +11,7 @@ namespace ArchLens.Rules.Yaml;
 /// <summary>
 /// Loads declarative architecture rules from .archlens.yaml / .archlens.yml files.
 /// </summary>
-public sealed class YamlRuleSetProvider : IRuleSetProvider
+public sealed class YamlRuleSetProvider : IRuleSetProvider, IConfigurableRuleSetProvider
 {
     private static readonly IDeserializer Deserializer = new DeserializerBuilder()
         .WithNamingConvention(UnderscoredNamingConvention.Instance)
@@ -71,23 +71,30 @@ public sealed class YamlRuleSetProvider : IRuleSetProvider
 
     public IReadOnlyList<IArchitectureRule> LoadRules(
         string path, string? rootNamespaceOverride, IReadOnlyList<string>? extraPresets,
-        out string? yamlRootNamespace, out string fileFingerprint) =>
+        out string? yamlRootNamespace, out string? fileFingerprint) =>
         LoadRules(path, rootNamespaceOverride, extraPresets, out yamlRootNamespace, out fileFingerprint, out _);
 
     public IReadOnlyList<IArchitectureRule> LoadRules(
         string path, string? rootNamespaceOverride, IReadOnlyList<string>? extraPresets,
-        out string? yamlRootNamespace, out string fileFingerprint, out IReadOnlyList<string> effectivePresets)
+        out string? yamlRootNamespace, out string? fileFingerprint, out IReadOnlyList<string>? effectivePresets)
     {
         var yaml = File.ReadAllText(path);
         try
         {
-            return ParseYamlCore(yaml, path, rootNamespaceOverride, extraPresets, out yamlRootNamespace, out fileFingerprint, out effectivePresets);
+            var rules = ParseYamlCore(yaml, path, rootNamespaceOverride, extraPresets, out var parsedRootNamespace, out var parsedFingerprint, out var parsedPresets);
+            yamlRootNamespace = parsedRootNamespace;
+            fileFingerprint = parsedFingerprint;
+            effectivePresets = parsedPresets;
+            return rules;
         }
         catch (InvalidOperationException ex)
         {
             throw new InvalidDataException($"Invalid rule definition in '{path}': {ex.Message}", ex);
         }
     }
+
+    public string ComputeFileFingerprint(string path) =>
+        Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(File.ReadAllText(path))));
 
     public static string GetConfigurationFingerprint(string? fileFingerprint, IEnumerable<string>? presets, string? rootNamespace)
     {

@@ -1,3 +1,6 @@
+using System.Security.Cryptography;
+using System.Text;
+
 namespace ArchLens.Model;
 
 public sealed record ExtractionOptions(
@@ -64,6 +67,48 @@ public interface IRuleSetProvider
 }
 
 /// <summary>
+/// Optional capability for rule providers that support configuration overrides, presets, policy metadata,
+/// and path validation beyond the minimal <see cref="IRuleSetProvider"/> contract.
+/// </summary>
+public interface IConfigurableRuleSetProvider : IRuleSetProvider
+{
+    IReadOnlyList<IArchitectureRule> LoadRules(
+        string path,
+        string? rootNamespaceOverride,
+        IReadOnlyList<string>? extraPresets,
+        out string? effectiveRootNamespace,
+        out string? fileFingerprint,
+        out IReadOnlyList<string>? effectivePresets);
+
+    bool HasPolicyMetadata(string path);
+
+    string ValidateRulesFilePath(string rawPath)
+    {
+        var trimmed = rawPath.Trim();
+        if (string.IsNullOrWhiteSpace(trimmed))
+        {
+            throw new ArgumentException("'--rules' path cannot be empty. Pass an existing .archlens.yaml/.yml file or omit '--rules' to auto-discover.");
+        }
+
+        var full = Path.GetFullPath(trimmed);
+        if (!File.Exists(full))
+        {
+            throw new FileNotFoundException($"Rules file not found: '{full}'.", full);
+        }
+
+        if (!CanLoad(full))
+        {
+            throw new InvalidDataException($"Unsupported rules file format '{full}'. Expected a .yaml or .yml file.");
+        }
+
+        return full;
+    }
+
+    string ComputeFileFingerprint(string path) =>
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(File.ReadAllText(path))));
+}
+
+/// <summary>
 /// Extension point for custom numeric metrics attached to nodes.
 /// </summary>
 public interface ICustomMetricCalculator
@@ -87,12 +132,19 @@ public interface IEntryPointDetector
 /// Extension point for persistent cross-process caching of extracted ArchitectureSnapshots
 /// (e.g. backed by SQLite so MCP restarts serve warm graphs in milliseconds).
 /// </summary>
-public interface IPersistentGraphCache
+public interface ISnapshotCache
 {
     bool TryGet(string cacheKey, string contentFingerprint, out ArchitectureSnapshot? snapshot);
     void Set(string cacheKey, string contentFingerprint, ArchitectureSnapshot snapshot);
     void Invalidate(string cacheKey);
+}
 
+/// <summary>
+/// Extension point for snapshot caches that persist watched root directories and extra files
+/// to validate freshness across process restarts.
+/// </summary>
+public interface IWatchedRootSnapshotCache
+{
     bool TryGetWithWatchedRoots(
         string cacheKey,
         Func<IReadOnlyList<string>, IReadOnlyList<string>, string> fingerprintEvaluator,
@@ -111,9 +163,14 @@ public interface IPersistentGraphCache
         string contentFingerprint,
         ArchitectureSnapshot snapshot,
         IReadOnlyList<string> watchedRoots,
-        IReadOnlyList<string> extraFiles) =>
-        Set(cacheKey, contentFingerprint, snapshot);
+        IReadOnlyList<string> extraFiles) { }
+}
 
+/// <summary>
+/// Extension point for persistent storage of named baseline snapshots.
+/// </summary>
+public interface IBaselineSnapshotStore
+{
     bool TryGetBaseline(
         string baselineKey,
         out ArchitectureSnapshot? snapshot,
@@ -129,4 +186,18 @@ public interface IPersistentGraphCache
     void SetBaseline(string baselineKey, ArchitectureSnapshot snapshot, string? gitHead = null) { }
 
     void DeleteBaseline(string baselineKey) { }
+}
+
+/// <summary>
+/// Backwards-compatible aggregate of snapshot, watched-root, and baseline persistence capabilities.
+/// </summary>
+public interface IPersistentGraphCache : ISnapshotCache, IWatchedRootSnapshotCache, IBaselineSnapshotStore
+{
+    new void SetWithWatchedRoots(
+        string cacheKey,
+        string contentFingerprint,
+        ArchitectureSnapshot snapshot,
+        IReadOnlyList<string> watchedRoots,
+        IReadOnlyList<string> extraFiles) =>
+        Set(cacheKey, contentFingerprint, snapshot);
 }

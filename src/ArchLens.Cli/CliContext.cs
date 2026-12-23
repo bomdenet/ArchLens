@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using ArchLens.Analysis;
+using ArchLens.Application;
 using ArchLens.Extraction.Metadata;
 using ArchLens.Extraction.Roslyn;
 using ArchLens.Model;
@@ -152,15 +153,12 @@ internal sealed class CliContext : IDisposable
     public bool TryValidatePluginsDirectory(out int errorExitCode)
     {
         errorExitCode = 0;
-        if (Request.Options.ContainsKey("plugins") && string.IsNullOrWhiteSpace(Request.ExplicitPluginsDir))
+        var validationError = PluginHostService.ValidatePluginsDirectory(
+            Request.Options.ContainsKey("plugins"),
+            Request.ExplicitPluginsDir);
+        if (validationError is { } error)
         {
-            errorExitCode = EmitError("invalid_argument", "Option '--plugins' requires a non-empty directory path.");
-            return false;
-        }
-
-        if (!string.IsNullOrWhiteSpace(Request.ExplicitPluginsDir) && !Directory.Exists(Request.ExplicitPluginsDir))
-        {
-            errorExitCode = EmitError("path_not_found", $"Plugins directory not found: '{Path.GetFullPath(Request.ExplicitPluginsDir)}'.");
+            errorExitCode = EmitError(error.ErrorCode, error.Message);
             return false;
         }
 
@@ -169,29 +167,13 @@ internal sealed class CliContext : IDisposable
 
     public LoadedPlugins LoadPlugins(string rootPath, bool commandUsesPlugins)
     {
-        if (!commandUsesPlugins)
+        var options = new PluginHostOptions(Request.AllowPlugins, Request.ExplicitPluginsDir);
+        var plugins = PluginHostService.LoadPlugins(options, rootPath, commandUsesPlugins, out var disabledNotice);
+        if (disabledNotice is not null)
         {
-            return LoadedPlugins.Empty;
+            Console.Error.WriteLine(disabledNotice);
         }
-
-        if (!string.IsNullOrWhiteSpace(Request.ExplicitPluginsDir))
-        {
-            return PluginLoader.LoadFromDirectory(Request.ExplicitPluginsDir);
-        }
-
-        var discovered = PluginLoader.DiscoverPluginsDirectory(rootPath);
-        if (discovered is null)
-        {
-            return LoadedPlugins.Empty;
-        }
-
-        if (!Request.AllowPlugins)
-        {
-            Console.Error.WriteLine($"[Plugin] Detected plugins in '{discovered}' but skipped for safety. Pass --allow-plugins (or set ARCHLENS_ALLOW_PLUGINS=1) to load repository plugins.");
-            return LoadedPlugins.Empty;
-        }
-
-        return PluginLoader.LoadFromDirectory(discovered);
+        return plugins;
     }
 
     public int? CheckPluginLoadErrors(LoadedPlugins plugins, bool failOnError)
@@ -384,7 +366,7 @@ internal sealed class CliContext : IDisposable
 internal static class CliRuleLoader
 {
     public static LoadedRuleBundle LoadRules(
-        YamlRuleSetProvider yamlProvider,
+        IConfigurableRuleSetProvider yamlProvider,
         Dictionary<string, string> options,
         string targetPath,
         bool strictEmptyFileError = true)
@@ -394,7 +376,7 @@ internal static class CliRuleLoader
         string? yamlRootNamespace = null;
         var rootNamespaceOption = options.GetValueOrDefault("root-namespace");
 
-        List<string>? cliPresetTokens = ParsePresetTokens(options, ruleSources);
+        List<string>? cliPresetTokens = RuleCombinationService.ParsePresetTokensFromOptions(options, ruleSources);
 
         string? rulesFileFingerprint = null;
         IReadOnlyList<string>? effectivePresetsForFingerprint = cliPresetTokens;
@@ -425,7 +407,7 @@ internal static class CliRuleLoader
         }
         else if (cliPresetTokens is { Count: > 0 })
         {
-            loadedRules = LoadPresetRules(cliPresetTokens, rootNamespaceOption);
+            loadedRules = RuleCombinationService.MergePresetRules(loadedRules, cliPresetTokens, rootNamespaceOption);
         }
         else
         {
@@ -463,7 +445,7 @@ internal static class CliRuleLoader
             }
         }
 
-        var fingerprint = YamlRuleSetProvider.GetConfigurationFingerprint(
+        var fingerprint = RuleFingerprintService.ComputeConfigurationFingerprint(
             rulesFileFingerprint, effectivePresetsForFingerprint, effectiveRootNs);
 
         var requiresMethods = HasMethodScopedRule(loadedRules);
@@ -471,27 +453,8 @@ internal static class CliRuleLoader
         return new LoadedRuleBundle(loadedRules, string.Join(" + ", ruleSources), effectiveRootNs, fingerprint, requiresMethods, hasDeadCode);
     }
 
-    public static string ValidateRulesFilePath(YamlRuleSetProvider yamlProvider, string rawPath)
-    {
-        var trimmed = rawPath.Trim();
-        if (string.IsNullOrWhiteSpace(trimmed))
-        {
-            throw new ArgumentException("'--rules' path cannot be empty. Pass an existing .archlens.yaml/.yml file or omit '--rules' to auto-discover.");
-        }
-
-        var full = Path.GetFullPath(trimmed);
-        if (!File.Exists(full))
-        {
-            throw new FileNotFoundException($"Rules file not found: '{full}'.", full);
-        }
-
-        if (!yamlProvider.CanLoad(full))
-        {
-            throw new InvalidDataException($"Unsupported rules file format '{full}'. Expected a .yaml or .yml file.");
-        }
-
-        return full;
-    }
+    public static string ValidateRulesFilePath(IConfigurableRuleSetProvider yamlProvider, string rawPath) =>
+        RuleCombinationService.ValidateRulesFilePath(yamlProvider, rawPath);
 
     public static bool HasMethodScopedRule(IEnumerable<IArchitectureRule> rules) =>
         rules.Any(r => r switch
@@ -504,63 +467,8 @@ internal static class CliRuleLoader
 
     public static IReadOnlyList<IArchitectureRule> CombineAndValidate(
         IReadOnlyList<IArchitectureRule> baseRules,
-        IReadOnlyList<IArchitectureRule> pluginRules)
-    {
-        if (pluginRules.Count == 0) return baseRules;
-        var seen = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach (var r in baseRules) seen[r.Id] = r.Name;
-        foreach (var pr in pluginRules)
-        {
-            if (seen.TryGetValue(pr.Id, out var existingName))
-            {
-                throw new InvalidOperationException(
-                    $"Duplicate rule id '{pr.Id}': plugin rule '{pr.Name}' collides with existing rule '{existingName}'. Use a unique rule id in the plugin or YAML.");
-            }
-            seen[pr.Id] = pr.Name;
-        }
-        return [.. baseRules, .. pluginRules];
-    }
-
-    private static List<string>? ParsePresetTokens(Dictionary<string, string> options, List<string> ruleSources)
-    {
-        if (!options.TryGetValue("preset", out var rawPresetOption))
-        {
-            return null;
-        }
-
-        var presetTokens = rawPresetOption.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        if (presetTokens.Length == 0)
-        {
-            var available = string.Join(", ", ArchitecturePresets.All.Select(p => p.Id));
-            throw new ArgumentException($"'--preset' value cannot be empty. Supported presets: {available}.");
-        }
-
-        var seenPresets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var rawPreset in presetTokens)
-        {
-            var canonical = ArchitecturePresets.TryResolvePresetId(rawPreset, out var resolved) ? resolved : rawPreset;
-            if (seenPresets.Add(canonical))
-            {
-                ruleSources.Add($"preset:{canonical}");
-            }
-        }
-        return presetTokens.ToList();
-    }
-
-    private static List<IArchitectureRule> LoadPresetRules(List<string> presetTokens, string? rootNamespaceOption)
-    {
-        var loaded = new List<IArchitectureRule>();
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var rawPreset in presetTokens)
-        {
-            var canonical = ArchitecturePresets.TryResolvePresetId(rawPreset, out var resolved) ? resolved : rawPreset;
-            if (seen.Add(canonical))
-            {
-                loaded = ArchitecturePresets.MergeRulesById(loaded, ArchitecturePresets.CreateRules(rawPreset, rootNamespaceOption));
-            }
-        }
-        return loaded;
-    }
+        IReadOnlyList<IArchitectureRule> pluginRules) =>
+        RuleCombinationService.CombineAndValidate(baseRules, pluginRules);
 }
 
 internal static partial class CliFormatting

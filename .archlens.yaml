@@ -15,12 +15,13 @@ rules:
       - "ArchLens.Rules.*"
       - "ArchLens.Query.*"
       - "ArchLens.Runtime.*"
+      - "ArchLens.Application.*"
       - "ArchLens.Mcp.*"
       - "ArchLens.Cli.*"
 
   - id: ARCH-002
     name: Analysis does not depend on adapters or Roslyn extraction
-    description: ArchLens.Analysis must depend only on ArchLens.Model, staying independent of Roslyn, YAML, Query, Runtime, MCP, and CLI.
+    description: ArchLens.Analysis must depend only on ArchLens.Model, staying independent of Roslyn, YAML, Query, Runtime, Application, MCP, and CLI.
     severity: error
     type: forbid_dependency
     from: "ArchLens.Analysis.*"
@@ -29,6 +30,7 @@ rules:
       - "ArchLens.Rules.*"
       - "ArchLens.Query.*"
       - "ArchLens.Runtime.*"
+      - "ArchLens.Application.*"
       - "ArchLens.Mcp.*"
       - "ArchLens.Cli.*"
 
@@ -43,6 +45,7 @@ rules:
       - "ArchLens.Rules.*"
       - "ArchLens.Query.*"
       - "ArchLens.Runtime.*"
+      - "ArchLens.Application.*"
       - "ArchLens.Mcp.*"
       - "ArchLens.Cli.*"
 
@@ -56,12 +59,13 @@ rules:
       - "ArchLens.Extraction.*"
       - "ArchLens.Rules.*"
       - "ArchLens.Runtime.*"
+      - "ArchLens.Application.*"
       - "ArchLens.Mcp.*"
       - "ArchLens.Cli.*"
 
   - id: ARCH-008
     name: Rules.Yaml depends only on Model and Analysis
-    description: ArchLens.Rules.Yaml must stay independent of extraction, query, runtime, and transport adapters.
+    description: ArchLens.Rules.Yaml must stay independent of extraction, query, runtime, application, and transport adapters.
     severity: error
     type: forbid_dependency
     from: "ArchLens.Rules.Yaml.*"
@@ -69,12 +73,13 @@ rules:
       - "ArchLens.Extraction.*"
       - "ArchLens.Query.*"
       - "ArchLens.Runtime.*"
+      - "ArchLens.Application.*"
       - "ArchLens.Mcp.*"
       - "ArchLens.Cli.*"
 
   - id: ARCH-009
     name: Rules.Yaml project references stay within Model and Analysis
-    description: ArchLens.Rules.Yaml must not add project references to extraction, query, runtime, or transport adapter projects.
+    description: ArchLens.Rules.Yaml must not add project references to extraction, query, runtime, application, or transport adapter projects.
     severity: error
     type: forbid_dependency
     from: "*"
@@ -84,12 +89,13 @@ rules:
       - "ArchLens.Extraction.*"
       - "ArchLens.Query"
       - "ArchLens.Runtime"
+      - "ArchLens.Application"
       - "ArchLens.Mcp"
       - "ArchLens.Cli"
 
   - id: ARCH-010
     name: Runtime depends only on Model
-    description: ArchLens.Runtime must stay independent of extraction backends, analysis, rules, query, and transport adapters.
+    description: ArchLens.Runtime must stay independent of extraction backends, analysis, rules, query, application, and transport adapters.
     severity: error
     type: forbid_dependency
     from: "ArchLens.Runtime.*"
@@ -98,6 +104,7 @@ rules:
       - "ArchLens.Analysis.*"
       - "ArchLens.Rules.*"
       - "ArchLens.Query.*"
+      - "ArchLens.Application.*"
       - "ArchLens.Mcp.*"
       - "ArchLens.Cli.*"
 
@@ -113,6 +120,33 @@ rules:
       - "ArchLens.Extraction.*"
       - "ArchLens.Analysis"
       - "ArchLens.Rules.*"
+      - "ArchLens.Query"
+      - "ArchLens.Application"
+      - "ArchLens.Mcp"
+      - "ArchLens.Cli"
+
+  - id: ARCH-012
+    name: Application does not depend on Extraction, Query, or transport adapters
+    description: ArchLens.Application orchestrates Model, Analysis, Rules.Yaml, and Runtime without depending on concrete extractors, Query, MCP, or CLI.
+    severity: error
+    type: forbid_dependency
+    from: "ArchLens.Application.*"
+    to:
+      - "ArchLens.Extraction.*"
+      - "ArchLens.Query.*"
+      - "ArchLens.Mcp.*"
+      - "ArchLens.Cli.*"
+
+  - id: ARCH-013
+    name: Application project references exclude Extraction, Query, and adapters
+    description: ArchLens.Application must only reference Model, Analysis, Rules.Yaml, and Runtime.
+    severity: error
+    type: forbid_dependency
+    from: "*"
+    from_projects:
+      - "ArchLens.Application"
+    to_projects:
+      - "ArchLens.Extraction.*"
       - "ArchLens.Query"
       - "ArchLens.Mcp"
       - "ArchLens.Cli"
