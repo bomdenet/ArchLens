@@ -6,6 +6,7 @@ using ArchLens.Mcp;
 using ArchLens.Model;
 using ArchLens.Query;
 using ArchLens.Rules.Yaml;
+using ArchLens.Runtime;
 using ModelContextProtocol.Protocol;
 
 namespace ArchLens.Tests;

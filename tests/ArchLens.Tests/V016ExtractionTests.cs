@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using ArchLens.Extraction.Roslyn;
 using ArchLens.Model;
+using ArchLens.Runtime;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 
@@ -649,7 +650,7 @@ public sealed class V016ExtractionTests
 
             using var inner = new RoslynCodeGraphExtractor(keepWorkspacesWarm: false);
             var counting = new CountingExtractor(inner);
-            using var sessions = new WorkspaceSessionManager([counting]);
+            using var sessions = new WorkspaceSessionManager([counting], workspaceHooks: RoslynRuntimeWorkspaceHooks.Instance);
 
             var csproj = Path.Combine(tempDir, "AnApp.csproj");
             var snap1 = await sessions.GetOrLoadAsync(csproj, options: new ExtractionOptions(IncludeAnalyzerDiagnostics: true));
@@ -743,7 +744,8 @@ public sealed class V016ExtractionTests
                 Path.Combine(repoDir, "Mini.csproj"),
                 "HEAD~1",
                 persistentCache: cache,
-                restorePackages: false);
+                restorePackages: false,
+                workspaceHooks: RoslynRuntimeWorkspaceHooks.Instance);
 
             Assert.Equal(40, sha1.Length);
             Assert.NotNull(v1Snap.Graph.FindNode("Mini.Alpha"));
@@ -759,7 +761,8 @@ public sealed class V016ExtractionTests
                 Path.Combine(repoDir, "Mini.csproj"),
                 "HEAD~1",
                 persistentCache: cache,
-                restorePackages: false);
+                restorePackages: false,
+                workspaceHooks: RoslynRuntimeWorkspaceHooks.Instance);
             Assert.Equal(sha1, sha1Again);
             Assert.Equal(v1Snap.SnapshotId, v1Cached.SnapshotId);
         }

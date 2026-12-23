@@ -4,6 +4,7 @@ using ArchLens.Analysis;
 using ArchLens.Extraction.Metadata;
 using ArchLens.Extraction.Roslyn;
 using ArchLens.Model;
+using ArchLens.Runtime;
 
 namespace ArchLens.Tests;
 
@@ -107,7 +108,7 @@ public sealed class V0163ExtractionTests
             using (var roslyn1 = new RoslynCodeGraphExtractor(keepWorkspacesWarm: false))
             {
                 var counting1 = new CountingExtractor(roslyn1);
-                using var session1 = new WorkspaceSessionManager([counting1], cache1);
+                using var session1 = new WorkspaceSessionManager([counting1], cache1, workspaceHooks: RoslynRuntimeWorkspaceHooks.Instance);
                 var snapAll = await session1.GetOrLoadAsync(
                     csproj,
                     forceRefresh: true,
@@ -120,7 +121,7 @@ public sealed class V0163ExtractionTests
             using (var roslyn2 = new RoslynCodeGraphExtractor(keepWorkspacesWarm: false))
             {
                 var counting2 = new CountingExtractor(roslyn2);
-                using var session2 = new WorkspaceSessionManager([counting2], cache2);
+                using var session2 = new WorkspaceSessionManager([counting2], cache2, workspaceHooks: RoslynRuntimeWorkspaceHooks.Instance);
                 var snapArch = await session2.GetOrLoadAsync(
                     csproj,
                     options: new ExtractionOptions(IncludeAnalyzerDiagnostics: true, AnalyzerProfile: "architectural"));
@@ -138,7 +139,7 @@ public sealed class V0163ExtractionTests
             using (var roslyn3 = new RoslynCodeGraphExtractor(keepWorkspacesWarm: false))
             {
                 var counting3 = new CountingExtractor(roslyn3);
-                using var session3 = new WorkspaceSessionManager([counting3], cache3);
+                using var session3 = new WorkspaceSessionManager([counting3], cache3, workspaceHooks: RoslynRuntimeWorkspaceHooks.Instance);
                 var snapProject = await session3.GetOrLoadAsync(
                     csproj,
                     options: new ExtractionOptions(IncludeAnalyzerDiagnostics: true, AnalyzerProfile: "project"));
@@ -155,7 +156,7 @@ public sealed class V0163ExtractionTests
             using (var roslynA = new RoslynCodeGraphExtractor(keepWorkspacesWarm: false))
             {
                 var countingA = new CountingExtractor(roslynA);
-                using var sessionA = new WorkspaceSessionManager([countingA], cacheA);
+                using var sessionA = new WorkspaceSessionManager([countingA], cacheA, workspaceHooks: RoslynRuntimeWorkspaceHooks.Instance);
                 var snapArch = await sessionA.GetOrLoadAsync(
                     csproj,
                     forceRefresh: true,
@@ -168,7 +169,7 @@ public sealed class V0163ExtractionTests
             using (var roslynB = new RoslynCodeGraphExtractor(keepWorkspacesWarm: false))
             {
                 var countingB = new CountingExtractor(roslynB);
-                using var sessionB = new WorkspaceSessionManager([countingB], cacheB);
+                using var sessionB = new WorkspaceSessionManager([countingB], cacheB, workspaceHooks: RoslynRuntimeWorkspaceHooks.Instance);
                 var snapProject = await sessionB.GetOrLoadAsync(
                     csproj,
                     options: new ExtractionOptions(IncludeAnalyzerDiagnostics: true, AnalyzerProfile: "project"));
@@ -180,7 +181,7 @@ public sealed class V0163ExtractionTests
             using (var roslynC = new RoslynCodeGraphExtractor(keepWorkspacesWarm: false))
             {
                 var countingC = new CountingExtractor(roslynC);
-                using var sessionC = new WorkspaceSessionManager([countingC], cacheC);
+                using var sessionC = new WorkspaceSessionManager([countingC], cacheC, workspaceHooks: RoslynRuntimeWorkspaceHooks.Instance);
                 var snapAll = await sessionC.GetOrLoadAsync(
                     csproj,
                     options: new ExtractionOptions(IncludeAnalyzerDiagnostics: true, AnalyzerProfile: "all"));
@@ -211,7 +212,7 @@ public sealed class V0163ExtractionTests
                     ]));
                 var stubCache = new BundlelessPersistentCache(bundlelessSnapshot);
                 var countingFallback = new CountingExtractor(roslynFallback);
-                using var sessionFallback = new WorkspaceSessionManager([countingFallback], stubCache);
+                using var sessionFallback = new WorkspaceSessionManager([countingFallback], stubCache, workspaceHooks: RoslynRuntimeWorkspaceHooks.Instance);
                 var fresh = await sessionFallback.GetOrLoadAsync(
                     csproj,
                     options: new ExtractionOptions(IncludeAnalyzerDiagnostics: true, AnalyzerProfile: "project"));

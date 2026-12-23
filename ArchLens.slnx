@@ -8,6 +8,7 @@
     <Project Path="src/ArchLens.Model/ArchLens.Model.csproj" />
     <Project Path="src/ArchLens.Query/ArchLens.Query.csproj" />
     <Project Path="src/ArchLens.Rules.Yaml/ArchLens.Rules.Yaml.csproj" />
+    <Project Path="src/ArchLens.Runtime/ArchLens.Runtime.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/ArchLens.Tests/ArchLens.Tests.csproj" />

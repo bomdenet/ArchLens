@@ -25,6 +25,7 @@
     <ProjectReference Include="..\..\src\ArchLens.Mcp\ArchLens.Mcp.csproj" />
     <ProjectReference Include="..\..\src\ArchLens.Extraction.Roslyn\ArchLens.Extraction.Roslyn.csproj" />
     <ProjectReference Include="..\..\src\ArchLens.Extraction.Metadata\ArchLens.Extraction.Metadata.csproj" />
+    <ProjectReference Include="..\..\src\ArchLens.Runtime\ArchLens.Runtime.csproj" />
   </ItemGroup>
 
 </Project>

@@ -5,7 +5,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using ArchLens.Model;
 
-namespace ArchLens.Extraction.Roslyn;
+namespace ArchLens.Runtime;
 
 /// <summary>
 /// Safely extracts an ArchitectureSnapshot from any git ref (branch, tag, commit SHA, HEAD~1)
@@ -96,13 +96,15 @@ public static partial class GitWorktreeBaselineExtractor
         ExtractionOptions? options = null,
         IPersistentGraphCache? persistentCache = null,
         bool restorePackages = true,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        IRuntimeWorkspaceHooks? workspaceHooks = null)
     {
         ValidateGitRef(gitRef);
         var trimmedRef = gitRef.Trim();
         var fullTarget = Path.GetFullPath(targetPath);
         var workDir = ResolveWorkingDirectory(fullTarget)
             ?? throw new DirectoryNotFoundException($"Target path does not exist: '{fullTarget}'.");
+        var hooks = workspaceHooks ?? NullRuntimeWorkspaceHooks.Instance;
 
         var (repoRoot, resolvedSha, relTarget) = await ResolveGitTargetAsync(
             targetPath, gitRef, trimmedRef, fullTarget, workDir, cancellationToken).ConfigureAwait(false);
@@ -126,12 +128,23 @@ public static partial class GitWorktreeBaselineExtractor
             var worktreeTarget = ResolveWorktreeTarget(relTarget, tempWorktreeDir, trimmedRef, resolvedSha);
             if (restorePackages)
             {
-                await TryRestoreWorktreePackagesAsync(worktreeTarget, tempWorktreeDir, cancellationToken).ConfigureAwait(false);
+                await TryRestoreWorktreePackagesAsync(hooks, worktreeTarget, tempWorktreeDir, cancellationToken).ConfigureAwait(false);
             }
 
-            // Use keepWorkspacesWarm: false so MSBuildWorkspace is disposed before removing the temp worktree on Windows.
-            using var extractor = new RoslynCodeGraphExtractor(keepWorkspacesWarm: false);
-            var snapshot = await extractor.ExtractAsync(worktreeTarget, opt, cancellationToken);
+            // Use an isolated extractor so MSBuildWorkspace is disposed before removing the temp worktree on Windows.
+            var extractor = hooks.CreateIsolatedRoslynExtractor();
+            ArchitectureSnapshot snapshot;
+            try
+            {
+                snapshot = await extractor.ExtractAsync(worktreeTarget, opt, cancellationToken);
+            }
+            finally
+            {
+                if (extractor is IDisposable disposable)
+                {
+                    disposable.Dispose();
+                }
+            }
             snapshot = ApplyWorktreeRuleFingerprint(snapshot, worktreeTarget, tempWorktreeDir, fullTarget, repoRoot);
             SaveBaselineIfStable(persistentCache, cacheKey, snapshot, resolvedSha);
             return (snapshot, resolvedSha);
@@ -218,6 +231,7 @@ public static partial class GitWorktreeBaselineExtractor
     }
 
     private static async Task TryRestoreWorktreePackagesAsync(
+        IRuntimeWorkspaceHooks workspaceHooks,
         string worktreeTarget,
         string tempWorktreeDir,
         CancellationToken cancellationToken)
@@ -225,7 +239,7 @@ public static partial class GitWorktreeBaselineExtractor
         try
         {
             var restoreTarget = Directory.Exists(worktreeTarget)
-                ? RoslynCodeGraphExtractor.ResolveTargetFile(worktreeTarget)
+                ? workspaceHooks.ResolveTargetFile(worktreeTarget)
                 : worktreeTarget;
             if (File.Exists(restoreTarget))
             {
@@ -239,7 +253,7 @@ public static partial class GitWorktreeBaselineExtractor
         }
         catch
         {
-            // Best-effort restore: let RoslynCodeGraphExtractor report exact load status if restore failed
+            // Best-effort restore: let the extractor report exact load status if restore failed
         }
     }
 

@@ -1,7 +1,7 @@
 using System.Collections.Concurrent;
 using ArchLens.Model;
 
-namespace ArchLens.Extraction.Roslyn;
+namespace ArchLens.Runtime;
 
 /// <summary>
 /// Thread-safe stateful cache of extracted ArchitectureSnapshots with:
@@ -22,6 +22,7 @@ public sealed class WorkspaceSessionManager : IDisposable
     public static readonly TimeSpan DefaultSessionIdleTimeout = TimeSpan.FromMinutes(30);
 
     private readonly IReadOnlyList<ICodeGraphExtractor> _extractors;
+    private readonly IRuntimeWorkspaceHooks _workspaceHooks;
     private readonly IPersistentGraphCache? _persistentCache;
     private readonly ConcurrentDictionary<string, CacheEntry> _entries = new(PathKeyComparer);
     private readonly ConcurrentDictionary<string, ArchitectureSnapshot> _baselineSnapshots = new(PathKeyComparer);
@@ -42,19 +43,26 @@ public sealed class WorkspaceSessionManager : IDisposable
         IPersistentGraphCache? persistentCache = null,
         int maxCachedSessions = DefaultMaxCachedSessions,
         TimeSpan? sessionIdleTimeout = null,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        IRuntimeWorkspaceHooks? workspaceHooks = null)
     {
         if (maxCachedSessions < 1)
         {
             throw new ArgumentOutOfRangeException(nameof(maxCachedSessions), "At least one cached session must be allowed.");
         }
 
-        _extractors = extractors.ToList();
+        var extractorList = extractors.ToList();
+        _extractors = extractorList;
+        _workspaceHooks = workspaceHooks ?? ResolveWorkspaceHooks(extractorList);
         _persistentCache = persistentCache;
         _maxCachedSessions = maxCachedSessions;
         _sessionIdleTimeout = sessionIdleTimeout ?? DefaultSessionIdleTimeout;
         _timeProvider = timeProvider ?? TimeProvider.System;
     }
+
+    private static IRuntimeWorkspaceHooks ResolveWorkspaceHooks(IReadOnlyList<ICodeGraphExtractor> extractors) =>
+        extractors.OfType<IRuntimeWorkspaceHooksProvider>().FirstOrDefault()?.WorkspaceHooks
+        ?? NullRuntimeWorkspaceHooks.Instance;
 
     /// <summary>Number of snapshots currently retained in the in-memory session cache.</summary>
     public int CachedSessionCount => _entries.Count;
@@ -145,16 +153,16 @@ public sealed class WorkspaceSessionManager : IDisposable
         return null;
     }
 
-    private static ArchitectureSnapshot? TryServeWarmEntry(
+    private ArchitectureSnapshot? TryServeWarmEntry(
         CacheEntry existing,
         string targetPath,
         ExtractionOptions? options,
         ExtractionOptions opt,
         string requestedAnalyzerFilterSig)
     {
-        if (existing.Extractor is RoslynCodeGraphExtractor roslynExtractor)
+        if (existing.Extractor is IWarmSessionExtractor warmExtractor)
         {
-            roslynExtractor.TouchWarmSession(targetPath, options);
+            warmExtractor.TouchWarmSession(targetPath, options);
         }
 
         if (!opt.IncludeAnalyzerDiagnostics)
@@ -173,7 +181,7 @@ public sealed class WorkspaceSessionManager : IDisposable
         }
 
         // Fast path (<5ms): filter cached raw analyzer diagnostics without recompiling Roslyn analyzers!
-        if (RoslynAnalyzerRunner.TryReprojectFromCachedBundle(existing.Snapshot, opt, out var inMemoryProjected))
+        if (_workspaceHooks.TryReprojectAnalyzerDiagnostics(existing.Snapshot, opt, out var inMemoryProjected))
         {
             CacheProjectedSnapshot(existing, requestedAnalyzerFilterSig, inMemoryProjected);
             return inMemoryProjected;
@@ -204,7 +212,7 @@ public sealed class WorkspaceSessionManager : IDisposable
                 targetPath, existing.Snapshot, changedFiles, options, cancellationToken);
             ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
             if (opt.IncludeAnalyzerDiagnostics &&
-                RoslynAnalyzerRunner.TryReprojectFromCachedBundle(updated, opt, out var reprojected))
+                _workspaceHooks.TryReprojectAnalyzerDiagnostics(updated, opt, out var reprojected))
             {
                 updated = reprojected;
             }
@@ -313,7 +321,7 @@ public sealed class WorkspaceSessionManager : IDisposable
         }
     }
 
-    private static (List<string> Roots, List<string> Extras) BuildInitialWatchScope(
+    private (List<string> Roots, List<string> Extras) BuildInitialWatchScope(
         string fullTargetPath,
         string initialWatchRoot,
         bool isSingleBinaryTarget)
@@ -377,7 +385,7 @@ public sealed class WorkspaceSessionManager : IDisposable
         return null;
     }
 
-    private static ArchitectureSnapshot? ResolveDiskSnapshot(
+    private ArchitectureSnapshot? ResolveDiskSnapshot(
         ArchitectureSnapshot diskCached,
         ExtractionOptions opt)
     {
@@ -386,7 +394,7 @@ public sealed class WorkspaceSessionManager : IDisposable
         // diagnostics projected for a different profile.
         if (opt.IncludeAnalyzerDiagnostics)
         {
-            return RoslynAnalyzerRunner.TryReprojectFromCachedBundle(diskCached, opt, out var projected)
+            return _workspaceHooks.TryReprojectAnalyzerDiagnostics(diskCached, opt, out var projected)
                 ? projected
                 : null;
         }
@@ -422,7 +430,7 @@ public sealed class WorkspaceSessionManager : IDisposable
         return state.Tracker;
     }
 
-    private static string BuildDiskCandidateFingerprint(
+    private string BuildDiskCandidateFingerprint(
         IReadOnlyList<string> roots,
         IReadOnlyList<string> extras,
         ColdLoadState state)
@@ -449,7 +457,7 @@ public sealed class WorkspaceSessionManager : IDisposable
         return candidate.ComputeCapturedFingerprint();
     }
 
-    private static void MergeAncestorBuildInputs(
+    private void MergeAncestorBuildInputs(
         List<string> mergedRoots,
         HashSet<string> seenRoots,
         HashSet<string> mergedExtras)
@@ -457,8 +465,8 @@ public sealed class WorkspaceSessionManager : IDisposable
         var baseRoots = mergedRoots.ToList();
         foreach (var root in baseRoots)
         {
-            foreach (var file in CsprojMetadataReader.FindAncestorMsBuildFiles(root)) mergedExtras.Add(file);
-            foreach (var file in CsprojMetadataReader.FindAncestorEditorConfigs(root)) mergedExtras.Add(file);
+            foreach (var file in _workspaceHooks.FindAncestorMsBuildFiles(root)) mergedExtras.Add(file);
+            foreach (var file in _workspaceHooks.FindAncestorEditorConfigs(root)) mergedExtras.Add(file);
             if (Directory.Exists(root))
             {
                 ScanAllCsprojsUnderRoot(root, mergedRoots, seenRoots, mergedExtras);
@@ -466,7 +474,7 @@ public sealed class WorkspaceSessionManager : IDisposable
         }
     }
 
-    private static void ScanAllCsprojsUnderRoot(
+    private void ScanAllCsprojsUnderRoot(
         string root,
         List<string> mergedRoots,
         HashSet<string> seenRoots,
@@ -484,19 +492,19 @@ public sealed class WorkspaceSessionManager : IDisposable
         }
     }
 
-    private static void MergeCsprojMetadata(
+    private void MergeCsprojMetadata(
         string csproj,
         List<string> mergedRoots,
         HashSet<string> seenRoots,
         HashSet<string> mergedExtras)
     {
-        var (linkedFiles, linkedDirs) = CsprojMetadataReader.ReadLinkedCompilePaths(csproj);
+        var (linkedFiles, linkedDirs) = _workspaceHooks.ReadLinkedCompilePaths(csproj);
         foreach (var lf in linkedFiles) mergedExtras.Add(lf);
         foreach (var ld in linkedDirs)
         {
             if (seenRoots.Add(ld)) mergedRoots.Add(ld);
         }
-        foreach (var imp in CsprojMetadataReader.ReadImportedProjectFiles(csproj))
+        foreach (var imp in _workspaceHooks.ReadImportedProjectFiles(csproj))
         {
             mergedExtras.Add(imp);
         }
@@ -644,7 +652,7 @@ public sealed class WorkspaceSessionManager : IDisposable
             $"Unsupported file type '{Path.GetExtension(fullPath)}' for '{fullPath}'. Pass a .slnx, .sln, .csproj, .dll, .exe, or a directory containing one.");
     }
 
-    private static bool HasNewExternalLinkedCompilePaths(FileChangeTracker tracker, ArchitectureSnapshot snapshot)
+    private bool HasNewExternalLinkedCompilePaths(FileChangeTracker tracker, ArchitectureSnapshot snapshot)
     {
         if (tracker.RootDirectories.Count == 0 || snapshot.Graph.Projects.Count == 0)
         {
@@ -655,8 +663,8 @@ public sealed class WorkspaceSessionManager : IDisposable
         var allExtras = new List<string>(linkedExtras);
         foreach (var root in allRoots)
         {
-            allExtras.AddRange(CsprojMetadataReader.FindAncestorMsBuildFiles(root));
-            allExtras.AddRange(CsprojMetadataReader.FindAncestorEditorConfigs(root));
+            allExtras.AddRange(_workspaceHooks.FindAncestorMsBuildFiles(root));
+            allExtras.AddRange(_workspaceHooks.FindAncestorEditorConfigs(root));
         }
         return NeedsExpandedTracker(tracker, allRoots, allExtras);
     }
@@ -671,8 +679,8 @@ public sealed class WorkspaceSessionManager : IDisposable
         var allExtras = new List<string>(linkedExtraFiles);
         foreach (var root in allWatchRoots)
         {
-            allExtras.AddRange(CsprojMetadataReader.FindAncestorMsBuildFiles(root));
-            allExtras.AddRange(CsprojMetadataReader.FindAncestorEditorConfigs(root));
+            allExtras.AddRange(_workspaceHooks.FindAncestorMsBuildFiles(root));
+            allExtras.AddRange(_workspaceHooks.FindAncestorEditorConfigs(root));
         }
 
         if (!NeedsExpandedTracker(tracker, allWatchRoots, allExtras))
@@ -907,20 +915,20 @@ public sealed class WorkspaceSessionManager : IDisposable
         return files;
     }
 
-    private static List<string> CollectInitialExtraFiles(string fullTargetPath, string initialWatchRoot)
+    private List<string> CollectInitialExtraFiles(string fullTargetPath, string initialWatchRoot)
     {
         var extras = new List<string>();
-        extras.AddRange(CsprojMetadataReader.FindAncestorMsBuildFiles(initialWatchRoot));
-        extras.AddRange(CsprojMetadataReader.FindAncestorEditorConfigs(initialWatchRoot));
+        extras.AddRange(_workspaceHooks.FindAncestorMsBuildFiles(initialWatchRoot));
+        extras.AddRange(_workspaceHooks.FindAncestorEditorConfigs(initialWatchRoot));
         if (File.Exists(fullTargetPath) && fullTargetPath.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase))
         {
-            var (linkedFiles, _) = CsprojMetadataReader.ReadLinkedCompilePaths(fullTargetPath);
+            var (linkedFiles, _) = _workspaceHooks.ReadLinkedCompilePaths(fullTargetPath);
             extras.AddRange(linkedFiles);
         }
         return extras;
     }
 
-    private static (List<string> Roots, List<string> ExtraFiles) DiscoverPreExtractionScope(
+    private (List<string> Roots, List<string> ExtraFiles) DiscoverPreExtractionScope(
         string fullTargetPath,
         IEnumerable<string> initialRoots,
         IEnumerable<string> initialExtras)
@@ -1025,7 +1033,7 @@ public sealed class WorkspaceSessionManager : IDisposable
         }
     }
 
-    private static void ProcessScopeCsprojQueue(ScopeDiscoveryState state)
+    private void ProcessScopeCsprojQueue(ScopeDiscoveryState state)
     {
         while (state.CsprojQueue.Count > 0)
         {
@@ -1034,13 +1042,12 @@ public sealed class WorkspaceSessionManager : IDisposable
             AddScopeRoot(state, csprojDir);
             try
             {
-                var (linkedFiles, linkedDirs) = CsprojMetadataReader.ReadLinkedCompilePaths(csproj);
+                var (linkedFiles, linkedDirs) = _workspaceHooks.ReadLinkedCompilePaths(csproj);
                 foreach (var linkedFile in linkedFiles) AddScopeExtra(state, linkedFile);
                 foreach (var linkedDir in linkedDirs) AddScopeRoot(state, linkedDir);
-                foreach (var imported in CsprojMetadataReader.ReadImportedProjectFiles(csproj)) AddScopeExtra(state, imported);
+                foreach (var imported in _workspaceHooks.ReadImportedProjectFiles(csproj)) AddScopeExtra(state, imported);
 
-                var meta = CsprojMetadataReader.Read(csproj);
-                foreach (var relRef in meta.ProjectReferences)
+                foreach (var relRef in _workspaceHooks.ReadProjectReferencePaths(csproj))
                 {
                     AddProjectReferenceScope(state, csprojDir, relRef);
                 }
@@ -1068,16 +1075,16 @@ public sealed class WorkspaceSessionManager : IDisposable
         }
     }
 
-    private static void AddAncestorScopeExtras(ScopeDiscoveryState state)
+    private void AddAncestorScopeExtras(ScopeDiscoveryState state)
     {
         foreach (var root in state.Roots.ToList())
         {
-            foreach (var file in CsprojMetadataReader.FindAncestorMsBuildFiles(root)) AddScopeExtra(state, file);
-            foreach (var file in CsprojMetadataReader.FindAncestorEditorConfigs(root)) AddScopeExtra(state, file);
+            foreach (var file in _workspaceHooks.FindAncestorMsBuildFiles(root)) AddScopeExtra(state, file);
+            foreach (var file in _workspaceHooks.FindAncestorEditorConfigs(root)) AddScopeExtra(state, file);
         }
     }
 
-    private static (List<string> Roots, List<string> ExtraFiles) CollectWatchRootsAndExtras(string initialWatchRoot, ArchitectureSnapshot snapshot)
+    private (List<string> Roots, List<string> ExtraFiles) CollectWatchRootsAndExtras(string initialWatchRoot, ArchitectureSnapshot snapshot)
     {
         var roots = new List<string> { initialWatchRoot };
         var extraFiles = new List<string>();
@@ -1127,7 +1134,7 @@ public sealed class WorkspaceSessionManager : IDisposable
     }
 
     // Also walk transitive <ProjectReference> paths and linked <Compile Include=".." /> files
-    private static void WalkProjectReferenceWatchScope(
+    private void WalkProjectReferenceWatchScope(
         Queue<string> queue,
         List<string> roots,
         List<string> extraFiles,
@@ -1139,13 +1146,12 @@ public sealed class WorkspaceSessionManager : IDisposable
             var csprojDir = Path.GetDirectoryName(csproj);
             if (string.IsNullOrEmpty(csprojDir)) continue;
 
-            var (linkedFiles, linkedDirs) = CsprojMetadataReader.ReadLinkedCompilePaths(csproj);
+            var (linkedFiles, linkedDirs) = _workspaceHooks.ReadLinkedCompilePaths(csproj);
             extraFiles.AddRange(linkedFiles);
-            extraFiles.AddRange(CsprojMetadataReader.ReadImportedProjectFiles(csproj));
+            extraFiles.AddRange(_workspaceHooks.ReadImportedProjectFiles(csproj));
             roots.AddRange(linkedDirs);
 
-            var meta = CsprojMetadataReader.Read(csproj);
-            foreach (var relRef in meta.ProjectReferences)
+            foreach (var relRef in _workspaceHooks.ReadProjectReferencePaths(csproj))
             {
                 AppendProjectReferenceWatchScope(csprojDir, relRef, roots, queue, visitedCsprojs);
             }
@@ -1230,11 +1236,11 @@ public sealed class WorkspaceSessionManager : IDisposable
         return Path.GetDirectoryName(full) ?? Directory.GetCurrentDirectory();
     }
 
-    private static string ResolveCanonicalTargetPath(string targetPath)
+    private string ResolveCanonicalTargetPath(string targetPath)
     {
         try
         {
-            return RoslynCodeGraphExtractor.ResolveTargetFile(targetPath);
+            return _workspaceHooks.ResolveTargetFile(targetPath);
         }
         catch
         {
@@ -1272,7 +1278,7 @@ public sealed class WorkspaceSessionManager : IDisposable
         return NormalizeKey(targetPath, opt, resolvedBackend, ignoreAnalyzerFilters: opt.IncludeAnalyzerDiagnostics);
     }
 
-    private static string NormalizeKey(
+    private string NormalizeKey(
         string targetPath,
         ExtractionOptions? options,
         string? resolvedBackendName = null,

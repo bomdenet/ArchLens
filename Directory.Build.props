@@ -6,7 +6,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <Deterministic>true</Deterministic>
-    <Version>0.19.3</Version>
+    <Version>0.20.0</Version>
     <Authors>ArchLens Contributors</Authors>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageTags>architecture;roslyn;mcp;static-analysis;csharp;dotnet;metrics</PackageTags>

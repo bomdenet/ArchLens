@@ -2,7 +2,7 @@ using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
 
-namespace ArchLens.Extraction.Roslyn;
+namespace ArchLens.Runtime;
 
 /// <summary>
 /// Tracks source and project file changes across one or more workspace root directories and ancestor build files

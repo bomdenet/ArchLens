@@ -2,6 +2,7 @@ using ArchLens.Analysis;
 using ArchLens.Extraction.Roslyn;
 using ArchLens.Model;
 using ArchLens.Rules.Yaml;
+using ArchLens.Runtime;
 
 namespace ArchLens.Cli;
 
@@ -27,7 +28,8 @@ internal static class BaselineResolver
                 includeAnalyzersOverride: false,
                 scanTestReferences: scanTestRefs);
             var (snap, resolvedSha) = await GitWorktreeBaselineExtractor.ExtractAsync(
-                req.TargetPath, gitRef, baselineOpts, ctx.PersistentCache);
+                req.TargetPath, gitRef, baselineOpts, ctx.PersistentCache,
+                workspaceHooks: RoslynRuntimeWorkspaceHooks.Instance);
             if (!string.Equals(snap.RuleConfigurationFingerprint, currentRuleFingerprint, StringComparison.Ordinal))
             {
                 var gitRuleFp = await TryResolveGitRefRuleFingerprintAsync(

@@ -5,6 +5,7 @@ using ArchLens.Extraction.Roslyn;
 using ArchLens.Model;
 using ArchLens.Query;
 using ArchLens.Rules.Yaml;
+using ArchLens.Runtime;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using ModelContextProtocol;
@@ -58,6 +59,7 @@ internal static class McpHostConfigurator
         services.AddSingleton<ICodeGraphExtractor, RoslynCodeGraphExtractor>();
         services.AddSingleton<ICodeGraphExtractor, MetadataCodeGraphExtractor>();
         services.AddSingleton<IPersistentGraphCache>(_ => new SqliteGraphCache());
+        services.AddSingleton<IRuntimeWorkspaceHooks>(RoslynRuntimeWorkspaceHooks.Instance);
         services.AddSingleton<WorkspaceSessionManager>();
         services.AddSingleton<MetricsEngine>();
         services.AddSingleton<ArchitectureAnalyzerService>();

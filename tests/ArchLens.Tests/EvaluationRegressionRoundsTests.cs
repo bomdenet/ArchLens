@@ -7,6 +7,7 @@ using ArchLens.Mcp;
 using ArchLens.Model;
 using ArchLens.Query;
 using ArchLens.Rules.Yaml;
+using ArchLens.Runtime;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using ModelContextProtocol.Protocol;

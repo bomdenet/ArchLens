@@ -2,6 +2,7 @@ using ArchLens.Analysis;
 using ArchLens.Extraction.Roslyn;
 using ArchLens.Model;
 using ArchLens.Rules.Yaml;
+using ArchLens.Runtime;
 using ModelContextProtocol.Protocol;
 
 namespace ArchLens.Mcp;
@@ -373,7 +374,8 @@ internal static class McpDiffCoordinator
         if (hasGitRef)
         {
             var (gitBaseline, resolvedSha) = await GitWorktreeBaselineExtractor.ExtractAsync(
-                path, gitRef!, opts, persistentCache, cancellationToken: cancellationToken);
+                path, gitRef!, opts, persistentCache, cancellationToken: cancellationToken,
+                workspaceHooks: RoslynRuntimeWorkspaceHooks.Instance);
             if (!string.Equals(gitBaseline.RuleConfigurationFingerprint, ruleFingerprint, StringComparison.Ordinal))
             {
                 var gitRuleFp = await McpRuleLoader.TryResolveGitRefRuleFingerprintAsync(

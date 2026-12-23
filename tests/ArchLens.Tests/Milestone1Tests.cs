@@ -2,6 +2,7 @@ using ArchLens.Analysis;
 using ArchLens.Extraction.Roslyn;
 using ArchLens.Model;
 using ArchLens.Rules.Yaml;
+using ArchLens.Runtime;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using ModelTypeKind = ArchLens.Model.TypeKind;

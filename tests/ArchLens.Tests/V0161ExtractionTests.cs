@@ -6,6 +6,7 @@ using ArchLens.Extraction.Metadata;
 using ArchLens.Extraction.Roslyn;
 using ArchLens.Model;
 using ArchLens.Rules.Yaml;
+using ArchLens.Runtime;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.Diagnostics;
 using Microsoft.CodeAnalysis.Text;
@@ -318,7 +319,7 @@ public sealed class V0161ExtractionTests
             using var cache = new SqliteGraphCache(dbPath);
             using var inner = new RoslynCodeGraphExtractor(keepWorkspacesWarm: false);
             var counting1 = new CountingExtractor(inner);
-            using (var sessions1 = new WorkspaceSessionManager([counting1], cache))
+            using (var sessions1 = new WorkspaceSessionManager([counting1], cache, workspaceHooks: RoslynRuntimeWorkspaceHooks.Instance))
             {
                 await sessions1.GetOrLoadAsync(csproj, options: new ExtractionOptions(
                     IncludeAnalyzerDiagnostics: true, AnalyzerProfile: "architectural"));
@@ -333,7 +334,7 @@ public sealed class V0161ExtractionTests
 
             // Cold session reusing SQLite cache must also serve profile switches with 0 extractions!
             var counting2 = new CountingExtractor(inner);
-            using var sessions2 = new WorkspaceSessionManager([counting2], cache);
+            using var sessions2 = new WorkspaceSessionManager([counting2], cache, workspaceHooks: RoslynRuntimeWorkspaceHooks.Instance);
             var fromDisk = await sessions2.GetOrLoadAsync(csproj, options: new ExtractionOptions(
                 IncludeAnalyzerDiagnostics: true, AnalyzerProfile: "all", ElevateAnalyzerSeverity: true));
             Assert.Equal(0, counting2.ExtractCalls);
@@ -527,7 +528,8 @@ public sealed class V0161ExtractionTests
             await RunGit(tempDir, "commit -m init");
 
             var (snapshot, sha) = await GitWorktreeBaselineExtractor.ExtractAsync(
-                tempDir, "HEAD", restorePackages: false);
+                tempDir, "HEAD", restorePackages: false,
+                workspaceHooks: RoslynRuntimeWorkspaceHooks.Instance);
             Assert.Equal(40, sha.Length);
             Assert.Equal(expectedListFp, snapshot.RuleConfigurationFingerprint);
         }

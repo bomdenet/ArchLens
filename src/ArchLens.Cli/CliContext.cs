@@ -7,6 +7,7 @@ using ArchLens.Extraction.Metadata;
 using ArchLens.Extraction.Roslyn;
 using ArchLens.Model;
 using ArchLens.Rules.Yaml;
+using ArchLens.Runtime;
 
 namespace ArchLens.Cli;
 
@@ -35,7 +36,10 @@ internal sealed class CliContext : IDisposable
         RoslynExtractor = new RoslynCodeGraphExtractor(keepWorkspacesWarm: false);
         MetadataExtractor = new MetadataCodeGraphExtractor();
         PersistentCache = request.NoCache ? null : new SqliteGraphCache();
-        SessionManager = new WorkspaceSessionManager([RoslynExtractor, MetadataExtractor], PersistentCache);
+        SessionManager = new WorkspaceSessionManager(
+            [RoslynExtractor, MetadataExtractor],
+            PersistentCache,
+            workspaceHooks: RoslynRuntimeWorkspaceHooks.Instance);
         Analyzer = new ArchitectureAnalyzerService();
         YamlProvider = new YamlRuleSetProvider();
         JsonOpts = new JsonSerializerOptions

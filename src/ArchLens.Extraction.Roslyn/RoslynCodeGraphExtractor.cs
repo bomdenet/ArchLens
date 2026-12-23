@@ -18,7 +18,7 @@ namespace ArchLens.Extraction.Roslyn;
 /// Supports multi-targeted TFM selection, optional method-level call graphs, cognitive complexity, LCOM4,
 /// and warm in-place Roslyn Document incremental recompilation (updating only changed Documents in MSBuildWorkspace).
 /// </summary>
-public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, IDisposable
+public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, IWarmSessionExtractor, IRuntimeWorkspaceHooksProvider, IDisposable
 {
     public const int DefaultMaxWarmSessions = 4;
     public static readonly TimeSpan DefaultWarmSessionIdleTimeout = TimeSpan.FromMinutes(30);
@@ -46,8 +46,13 @@ public sealed class RoslynCodeGraphExtractor : IIncrementalCodeGraphExtractor, I
     /// <summary>Number of warm MSBuild workspace sessions currently retained.</summary>
     public int WarmSessionCount => _warmCache.Count;
 
-    internal void TouchWarmSession(string targetPath, ExtractionOptions? options = null) =>
+    public void TouchWarmSession(string targetPath, ExtractionOptions? options = null) =>
         _warmCache.Touch(targetPath, options);
+
+    internal static readonly IRuntimeWorkspaceHooks DefaultWorkspaceHooks =
+        new RoslynExtractorWorkspaceHooks(() => new RoslynCodeGraphExtractor(keepWorkspacesWarm: false));
+
+    public IRuntimeWorkspaceHooks WorkspaceHooks => DefaultWorkspaceHooks;
 
     public string Name => "Roslyn";
 
@@ -597,7 +602,7 @@ internal static class RoslynIncrementalGraphHelper
         {
             return null;
         }
-        if (!RoslynAnalyzerRunner.TryGetRawBundle(previousSnapshot.Graph, out var prevRawBundle) ||
+        if (!RawAnalyzerBundleStore.TryGet(previousSnapshot.Graph, out var prevRawBundle) ||
             prevRawBundle is null)
         {
             return new List<RawAnalyzerDiagnostic>();
@@ -735,7 +740,7 @@ internal static class RoslynGraphFinalizer
             accumulation.AvailableAnalyzerCategories);
         if (options.IncludeAnalyzerDiagnostics)
         {
-            RoslynAnalyzerRunner.AttachRawBundle(graph, new CachedRawAnalyzerBundle(
+            RawAnalyzerBundleStore.Attach(graph, new CachedRawAnalyzerBundle(
                 accumulation.RawAnalyzerDiagnostics ?? [],
                 accumulation.AnalyzersLoadedCount ?? 0,
                 accumulation.AvailableAnalyzerCategories ?? []));
@@ -765,7 +770,7 @@ internal static class RoslynGraphFinalizer
             availableCategories);
         if (ShouldAttachIncrementalRawBundle(options, accumulation, previousSnapshot))
         {
-            RoslynAnalyzerRunner.AttachRawBundle(graph, new CachedRawAnalyzerBundle(
+            RawAnalyzerBundleStore.Attach(graph, new CachedRawAnalyzerBundle(
                 accumulation.RawAnalyzerDiagnostics ?? [],
                 loadedCount ?? 0,
                 availableCategories ?? []));
@@ -813,7 +818,7 @@ internal static class RoslynGraphFinalizer
             return false;
         }
         return accumulation.UnaffectedProjectCount == 0 ||
-               RoslynAnalyzerRunner.TryGetRawBundle(previousSnapshot.Graph, out _);
+               RawAnalyzerBundleStore.TryGet(previousSnapshot.Graph, out _);
     }
 }
 

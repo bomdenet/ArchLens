@@ -32,6 +32,7 @@ The analysis engine operates on an immutable canonical graph model: `CodeGraph` 
 │  Extractors                                                        │
 │   ├── ArchLens.Extraction.Roslyn   (MSBuildWorkspace + incremental)│
 │   └── ArchLens.Extraction.Metadata (Fast IL + Portable PDB reader) │
+│   └── ArchLens.Runtime             (Session cache, SQLite, git)    │
 └────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -43,11 +44,12 @@ The project references are listed below. The enforced self-check rules live in [
 
 | Project | Depends On | Responsibility |
 | :--- | :--- | :--- |
-| `ArchLens.Model` | *(none)* | Canonical graph, DTOs, extension contracts. |
+| `ArchLens.Model` | *(none)* | Canonical graph, DTOs, extension contracts, runtime hooks, unified snapshot serialization DTO. |
+| `ArchLens.Runtime` | `Model` | `WorkspaceSessionManager`, `SqliteGraphCache`, `FileChangeTracker`, `GitWorktreeBaselineExtractor` (SQLite persistence, watchers, git-worktree baselines — zero Roslyn/MSBuild dependencies). |
 | `ArchLens.Analysis` | `Model` | Algorithms (Tarjan SCC, coupling/instability, LCOM4, impact BFS, diff), built-in rules, preset definitions, `PluginLoader` (ALC), Mermaid/DOT/Structurizr/HTML/SARIF export. |
 | `ArchLens.Rules.Yaml` | `Model`, `Analysis` | Parsing `.archlens.yaml`, selecting and merging presets, custom layers, and dead-code acknowledgements. |
 | `ArchLens.Query` | `Model`, `Analysis` | Projecting `CodeGraph`, metrics, DI registrations, analyzer diagnostics, and custom metrics into in-memory SQLite. |
-| `ArchLens.Extraction.Roslyn` | `Model` | Loading `.slnx/.sln/.csproj` via Roslyn, incremental `Document` updates, `WorkspaceSessionManager`, `SqliteGraphCache`. |
+| `ArchLens.Extraction.Roslyn` | `Model` | Loading `.slnx/.sln/.csproj` via Roslyn, incremental `Document` updates, analyzer execution, and `RoslynRuntimeWorkspaceHooks`. |
 | `ArchLens.Extraction.Metadata` | `Model` | Fast IL + Portable PDB extractor built on `System.Reflection.Metadata` (no MSBuild/CLR loading). |
 | `ArchLens.Mcp` | all layers | Thin MCP tool/prompt/resource wiring, compact JSON formatting, DI setup. |
 | `ArchLens.Cli` | all layers | Thin CLI for local checks, debugging, reports, and CI/CD. |
@@ -57,10 +59,11 @@ The project references are listed below. The enforced self-check rules live in [
 `.archlens.yaml` currently enforces the core boundaries:
 
 - `ArchLens.Model` must not reference any other ArchLens layer.
-- `ArchLens.Analysis` must not reference extraction, rules, query, MCP, or CLI projects.
-- `ArchLens.Extraction.*` must not reference analysis, rules, query, MCP, or CLI projects.
-- `ArchLens.Query` must not reference extraction, rules, MCP, or CLI projects.
-- `ArchLens.Rules.Yaml` must not reference extraction, query, MCP, or CLI projects (enforced for both namespaces and project references).
+- `ArchLens.Runtime` must depend only on `ArchLens.Model` (enforced for both namespaces and project references).
+- `ArchLens.Analysis` must not reference extraction, rules, query, runtime, MCP, or CLI projects.
+- `ArchLens.Extraction.*` must not reference analysis, rules, query, runtime, MCP, or CLI projects.
+- `ArchLens.Query` must not reference extraction, rules, runtime, MCP, or CLI projects.
+- `ArchLens.Rules.Yaml` must not reference extraction, query, runtime, MCP, or CLI projects (enforced for both namespaces and project references).
 - The namespace graph must remain acyclic.
 - Complexity and efferent-coupling warnings are calibrated for the repository.
 

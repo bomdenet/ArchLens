@@ -1,27 +1,10 @@
 using System.Collections.Immutable;
 using System.Globalization;
-using System.Runtime.CompilerServices;
 using ArchLens.Model;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.Diagnostics;
 
 namespace ArchLens.Extraction.Roslyn;
-
-internal sealed record RawAnalyzerDiagnostic(
-    string Id,
-    string Title,
-    string Category,
-    RuleSeverity? NaturalSeverity,
-    RuleSeverity? ElevatedSeverity,
-    RuleSeverity? ArchitecturalSeverity,
-    string Message,
-    SourceLocation? Location,
-    string? ProjectName);
-
-internal sealed record CachedRawAnalyzerBundle(
-    IReadOnlyList<RawAnalyzerDiagnostic> RawDiagnostics,
-    int LoadedAnalyzerCount,
-    IReadOnlyList<string> AvailableCategories);
 
 /// <summary>
 /// Runs Roslyn DiagnosticAnalyzers (such as Microsoft.CodeAnalysis.NetAnalyzers and Roslynator)
@@ -95,20 +78,18 @@ internal static class RoslynAnalyzerRunner
             : options;
     }
 
-    private static readonly ConditionalWeakTable<CodeGraph, CachedRawAnalyzerBundle> RawBundles = new();
-
     public static void AttachRawBundle(CodeGraph graph, CachedRawAnalyzerBundle bundle) =>
-        RawBundles.AddOrUpdate(graph, bundle);
+        RawAnalyzerBundleStore.Attach(graph, bundle);
 
     public static bool TryGetRawBundle(CodeGraph graph, out CachedRawAnalyzerBundle? bundle) =>
-        RawBundles.TryGetValue(graph, out bundle);
+        RawAnalyzerBundleStore.TryGet(graph, out bundle);
 
     public static bool TryReprojectFromCachedBundle(
         ArchitectureSnapshot baseSnapshot,
         ExtractionOptions options,
         out ArchitectureSnapshot projected)
     {
-        if (TryGetRawBundle(baseSnapshot.Graph, out var bundle) && bundle is not null)
+        if (RawAnalyzerBundleStore.TryGet(baseSnapshot.Graph, out var bundle) && bundle is not null)
         {
             projected = ReprojectFromCachedBundle(baseSnapshot, bundle, options);
             return true;
@@ -145,7 +126,7 @@ internal static class RoslynAnalyzerRunner
             analyzersLoadedCount: src.AnalyzersLoadedCount ?? bundle.LoadedAnalyzerCount,
             availableAnalyzerCategories: src.AvailableAnalyzerCategories ?? bundle.AvailableCategories,
             externalDependencies: src.ExternalDependencies);
-        AttachRawBundle(projectedGraph, bundle);
+        RawAnalyzerBundleStore.Attach(projectedGraph, bundle);
         return baseSnapshot with { Graph = projectedGraph };
     }
 

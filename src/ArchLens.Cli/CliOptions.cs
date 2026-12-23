@@ -3,6 +3,7 @@ using System.Reflection;
 using ArchLens.Analysis;
 using ArchLens.Extraction.Roslyn;
 using ArchLens.Model;
+using ArchLens.Runtime;
 
 namespace ArchLens.Cli;
 

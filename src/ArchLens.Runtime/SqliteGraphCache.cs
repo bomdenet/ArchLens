@@ -5,7 +5,7 @@ using System.Text.Json.Serialization;
 using ArchLens.Model;
 using Microsoft.Data.Sqlite;
 
-namespace ArchLens.Extraction.Roslyn;
+namespace ArchLens.Runtime;
 
 /// <summary>
 /// Persistent SQLite-backed cache of ArchitectureSnapshots using GZip-compressed JSON payloads.
@@ -424,15 +424,15 @@ public sealed class SqliteGraphCache : IPersistentGraphCache, IDisposable
         }
     }
 
-    private static CachedSnapshotDto CreateSnapshotDto(ArchitectureSnapshot snapshot)
+    private static SnapshotSerializationDocument CreateSnapshotDto(ArchitectureSnapshot snapshot)
     {
         List<RawAnalyzerDiagnostic>? rawDiagnostics = null;
-        if (RoslynAnalyzerRunner.TryGetRawBundle(snapshot.Graph, out var bundle) && bundle is not null)
+        if (RawAnalyzerBundleStore.TryGet(snapshot.Graph, out var bundle) && bundle is not null)
         {
             rawDiagnostics = bundle.RawDiagnostics.ToList();
         }
 
-        return new CachedSnapshotDto(
+        return new SnapshotSerializationDocument(
             SnapshotId: snapshot.SnapshotId,
             TargetPath: snapshot.TargetPath,
             CapturedAt: snapshot.CapturedAt,
@@ -440,9 +440,10 @@ public sealed class SqliteGraphCache : IPersistentGraphCache, IDisposable
             Nodes: snapshot.Graph.Nodes.ToList(),
             Edges: snapshot.Graph.Edges.ToList(),
             Projects: snapshot.Graph.Projects.ToList(),
-            Diagnostics: snapshot.Graph.Diagnostics.ToList(),
             DiRegistrations: snapshot.Graph.DiRegistrations.ToList(),
             AnalyzerDiagnostics: snapshot.Graph.AnalyzerDiagnostics.ToList(),
+            Version: 1,
+            Diagnostics: snapshot.Graph.Diagnostics.ToList(),
             LoadStatus: snapshot.Graph.LoadStatus,
             ExcludedTestProjectCount: snapshot.Graph.ExcludedTestProjectCount,
             MethodsIncluded: snapshot.Graph.MethodsIncluded,
@@ -615,7 +616,7 @@ public sealed class SqliteGraphCache : IPersistentGraphCache, IDisposable
             return false;
         }
 
-        var dto = JsonSerializer.Deserialize<CachedSnapshotDto>(json, JsonOptions);
+        var dto = JsonSerializer.Deserialize<SnapshotSerializationDocument>(json, JsonOptions);
         if (dto is null || string.IsNullOrWhiteSpace(dto.SnapshotId) || string.IsNullOrWhiteSpace(dto.TargetPath))
         {
             return false;
@@ -638,7 +639,7 @@ public sealed class SqliteGraphCache : IPersistentGraphCache, IDisposable
 
         if (dto.RawAnalyzerDiagnostics is not null)
         {
-            RoslynAnalyzerRunner.AttachRawBundle(graph, new CachedRawAnalyzerBundle(
+            RawAnalyzerBundleStore.Attach(graph, new CachedRawAnalyzerBundle(
                 dto.RawAnalyzerDiagnostics,
                 dto.AnalyzersLoadedCount ?? 0,
                 dto.AvailableAnalyzerCategories ?? []));
@@ -690,24 +691,4 @@ public sealed class SqliteGraphCache : IPersistentGraphCache, IDisposable
             }
         }
     }
-
-    private sealed record CachedSnapshotDto(
-        string SnapshotId,
-        string TargetPath,
-        DateTimeOffset CapturedAt,
-        string? RootPath,
-        List<CodeNode>? Nodes,
-        List<DependencyEdge>? Edges,
-        List<ProjectInfo>? Projects,
-        List<ExtractionDiagnostic>? Diagnostics,
-        List<DiRegistration>? DiRegistrations,
-        List<AnalyzerDiagnostic>? AnalyzerDiagnostics,
-        GraphLoadStatus? LoadStatus = null,
-        int ExcludedTestProjectCount = 0,
-        bool MethodsIncluded = false,
-        int? AnalyzersLoadedCount = null,
-        List<string>? AvailableAnalyzerCategories = null,
-        string? RuleConfigurationFingerprint = null,
-        List<RawAnalyzerDiagnostic>? RawAnalyzerDiagnostics = null,
-        List<ExternalDependency>? ExternalDependencies = null);
 }

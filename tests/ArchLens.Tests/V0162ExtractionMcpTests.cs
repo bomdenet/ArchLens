@@ -5,6 +5,7 @@ using ArchLens.Extraction.Metadata;
 using ArchLens.Extraction.Roslyn;
 using ArchLens.Mcp;
 using ArchLens.Model;
+using ArchLens.Runtime;
 
 namespace ArchLens.Tests;
 

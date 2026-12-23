@@ -7,6 +7,7 @@ using ArchLens.Mcp;
 using ArchLens.Model;
 using ArchLens.Query;
 using ArchLens.Rules.Yaml;
+using ArchLens.Runtime;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using ModelContextProtocol.Protocol;
@@ -111,7 +112,7 @@ public sealed class EvaluationAuditAndParityTests
             Assert.Empty(globalCycles);
 
             // 5. FileChangeTracker watches .cshtml files
-            var trackerType = typeof(RoslynCodeGraphExtractor).Assembly.GetType("ArchLens.Extraction.Roslyn.FileChangeTracker");
+            var trackerType = typeof(FileChangeTracker).Assembly.GetType("ArchLens.Runtime.FileChangeTracker");
             Assert.NotNull(trackerType);
             var watchedField = trackerType!.GetField("WatchedExtensions", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static);
             var watchedExts = Assert.IsAssignableFrom<IEnumerable<string>>(watchedField!.GetValue(null));

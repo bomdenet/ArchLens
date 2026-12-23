@@ -40,7 +40,7 @@ public static class BaselineStore
             Directory.CreateDirectory(dir);
         }
 
-        var dto = new BaselineDocument(
+        var dto = new SnapshotSerializationDocument(
             Version: 1,
             SnapshotId: snapshot.SnapshotId,
             TargetPath: snapshot.TargetPath,
@@ -99,11 +99,11 @@ public static class BaselineStore
         };
     }
 
-    private static BaselineDocument DeserializeBaselineDocument(string json, string fullPath)
+    private static SnapshotSerializationDocument DeserializeBaselineDocument(string json, string fullPath)
     {
         try
         {
-            return JsonSerializer.Deserialize<BaselineDocument>(json, JsonOptions)
+            return JsonSerializer.Deserialize<SnapshotSerializationDocument>(json, JsonOptions)
                 ?? throw new InvalidDataException($"Baseline file '{fullPath}' is empty or invalid.");
         }
         catch (JsonException ex)
@@ -112,7 +112,7 @@ public static class BaselineStore
         }
     }
 
-    private static void ValidateBaselineDocument(BaselineDocument dto, string fullPath)
+    private static void ValidateBaselineDocument(SnapshotSerializationDocument dto, string fullPath)
     {
         if (dto.Version != 1)
         {
@@ -148,7 +148,7 @@ public static class BaselineStore
         ValidateBaselineExternalDependencies(dto, fullPath, nodeIds);
     }
 
-    private static void ValidateNoNullBaselineEntries(BaselineDocument dto, string fullPath)
+    private static void ValidateNoNullBaselineEntries(SnapshotSerializationDocument dto, string fullPath)
     {
         if (dto.Nodes!.Any(n => n is null) ||
             dto.Edges!.Any(e => e is null) ||
@@ -160,7 +160,7 @@ public static class BaselineStore
         }
     }
 
-    private static HashSet<string> ValidateBaselineNodes(BaselineDocument dto, string fullPath)
+    private static HashSet<string> ValidateBaselineNodes(SnapshotSerializationDocument dto, string fullPath)
     {
         var nodeIds = new HashSet<string>(StringComparer.Ordinal);
         foreach (var n in dto.Nodes!)
@@ -181,7 +181,7 @@ public static class BaselineStore
         return nodeIds;
     }
 
-    private static void ValidateBaselineEdges(BaselineDocument dto, string fullPath, HashSet<string> nodeIds)
+    private static void ValidateBaselineEdges(SnapshotSerializationDocument dto, string fullPath, HashSet<string> nodeIds)
     {
         foreach (var e in dto.Edges!)
         {
@@ -200,7 +200,7 @@ public static class BaselineStore
         }
     }
 
-    private static void ValidateBaselineDiRegistrations(BaselineDocument dto, string fullPath)
+    private static void ValidateBaselineDiRegistrations(SnapshotSerializationDocument dto, string fullPath)
     {
         if (dto.DiRegistrations is not null &&
             dto.DiRegistrations.Any(r => string.IsNullOrWhiteSpace(r.ServiceTypeId) || string.IsNullOrWhiteSpace(r.ImplementationTypeId)))
@@ -209,7 +209,7 @@ public static class BaselineStore
         }
     }
 
-    private static void ValidateBaselineAnalyzerDiagnostics(BaselineDocument dto, string fullPath)
+    private static void ValidateBaselineAnalyzerDiagnostics(SnapshotSerializationDocument dto, string fullPath)
     {
         if (dto.AnalyzerDiagnostics is not null &&
             dto.AnalyzerDiagnostics.Any(d => string.IsNullOrWhiteSpace(d.Id) || d.Message is null))
@@ -218,7 +218,7 @@ public static class BaselineStore
         }
     }
 
-    private static void ValidateBaselineExternalDependencies(BaselineDocument dto, string fullPath, HashSet<string> nodeIds)
+    private static void ValidateBaselineExternalDependencies(SnapshotSerializationDocument dto, string fullPath, HashSet<string> nodeIds)
     {
         if (dto.ExternalDependencies is not null)
         {
@@ -520,21 +520,4 @@ public static class BaselineStore
             return false;
         }
     }
-
-    private sealed record BaselineDocument(
-        int Version,
-        string SnapshotId,
-        string TargetPath,
-        DateTimeOffset CapturedAt,
-        string? RootPath,
-        List<CodeNode>? Nodes,
-        List<DependencyEdge>? Edges,
-        List<ProjectInfo>? Projects,
-        List<DiRegistration>? DiRegistrations,
-        List<AnalyzerDiagnostic>? AnalyzerDiagnostics,
-        GraphLoadStatus? LoadStatus = null,
-        int ExcludedTestProjectCount = 0,
-        bool MethodsIncluded = false,
-        string? RuleConfigurationFingerprint = null,
-        List<ExternalDependency>? ExternalDependencies = null);
 }

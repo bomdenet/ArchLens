@@ -4,6 +4,7 @@ using ArchLens.Extraction.Roslyn;
 using ArchLens.Model;
 using ArchLens.Query;
 using ArchLens.Rules.Yaml;
+using ArchLens.Runtime;
 using Microsoft.Data.Sqlite;
 using ModelTypeKind = ArchLens.Model.TypeKind;
 

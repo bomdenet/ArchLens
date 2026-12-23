@@ -3,6 +3,7 @@ using ArchLens.Extraction.Metadata;
 using ArchLens.Extraction.Roslyn;
 using ArchLens.Model;
 using ArchLens.Rules.Yaml;
+using ArchLens.Runtime;
 
 namespace ArchLens.Tests;
 
@@ -212,7 +213,7 @@ public sealed class Milestone3Tests
 
             string firstSnapId;
             using (var cache1 = new SqliteGraphCache(dbPath))
-            using (var session1 = new WorkspaceSessionManager([counting], cache1))
+            using (var session1 = new WorkspaceSessionManager([counting], cache1, workspaceHooks: RoslynRuntimeWorkspaceHooks.Instance))
             {
                 var s1 = await session1.GetOrLoadAsync(leafCsproj);
                 firstSnapId = s1.SnapshotId;
@@ -221,7 +222,7 @@ public sealed class Milestone3Tests
 
             // Cold start with multi-root sibling ProjectReference -> MUST HIT SQLite cache!
             using (var cache2 = new SqliteGraphCache(dbPath))
-            using (var session2 = new WorkspaceSessionManager([counting], cache2))
+            using (var session2 = new WorkspaceSessionManager([counting], cache2, workspaceHooks: RoslynRuntimeWorkspaceHooks.Instance))
             {
                 var s2 = await session2.GetOrLoadAsync(leafCsproj);
                 Assert.Equal(1, extractCount);
@@ -233,7 +234,7 @@ public sealed class Milestone3Tests
             WriteFile(tempDir, "SiblingCore/CoreModel.cs", "namespace SiblingCore; public class CoreModel { } public class CoreV2 { }");
 
             using (var cache3 = new SqliteGraphCache(dbPath))
-            using (var session3 = new WorkspaceSessionManager([counting], cache3))
+            using (var session3 = new WorkspaceSessionManager([counting], cache3, workspaceHooks: RoslynRuntimeWorkspaceHooks.Instance))
             {
                 var s3 = await session3.GetOrLoadAsync(leafCsproj);
                 Assert.Equal(2, extractCount);
@@ -266,7 +267,7 @@ public sealed class Milestone3Tests
 
             string firstSnapshotId;
             using (var cache1 = new SqliteGraphCache(dbPath))
-            using (var session1 = new WorkspaceSessionManager([countingExtractor], cache1))
+            using (var session1 = new WorkspaceSessionManager([countingExtractor], cache1, workspaceHooks: RoslynRuntimeWorkspaceHooks.Instance))
             {
                 var snap1 = await session1.GetOrLoadAsync(csprojPath);
                 firstSnapshotId = snap1.SnapshotId;
@@ -278,7 +279,7 @@ public sealed class Milestone3Tests
 
             // Simulate MCP restart: brand new WorkspaceSessionManager & SqliteGraphCache -> cold-start HIT!
             using (var cache2 = new SqliteGraphCache(dbPath))
-            using (var session2 = new WorkspaceSessionManager([countingExtractor], cache2))
+            using (var session2 = new WorkspaceSessionManager([countingExtractor], cache2, workspaceHooks: RoslynRuntimeWorkspaceHooks.Instance))
             {
                 var snap2 = await session2.GetOrLoadAsync(csprojPath);
                 Assert.Equal(1, extractCount); // Extractor was NOT called!
@@ -291,7 +292,7 @@ public sealed class Milestone3Tests
             WriteFile(tempDir, "Widget.cs", "namespace CacheApp; public class Widget { } public class Gadget { }");
 
             using (var cache3 = new SqliteGraphCache(dbPath))
-            using (var session3 = new WorkspaceSessionManager([countingExtractor], cache3))
+            using (var session3 = new WorkspaceSessionManager([countingExtractor], cache3, workspaceHooks: RoslynRuntimeWorkspaceHooks.Instance))
             {
                 var snap3 = await session3.GetOrLoadAsync(csprojPath);
                 Assert.Equal(2, extractCount);
