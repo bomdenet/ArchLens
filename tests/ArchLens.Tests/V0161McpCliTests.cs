@@ -21,16 +21,22 @@ public sealed class V0161McpCliTests
         {
             var graph = new CodeGraph(
                 tempDir,
-                nodes:
                 [
                     new CodeNode(
-                        "App.SplitService", "SplitService", "App.SplitService",
-                        NodeKind.Type, "App", "App", TypeKind.Class,
-                        Lcom4: 2, LineCount: 95,
-                        Metadata: new Dictionary<string, string> { ["lcom4Clusters"] = "Alpha;Beta||Gamma" })
+                        "App.SplitService",
+                        "SplitService",
+                        "App.SplitService",
+                        NodeKind.Type,
+                        "App")
+                    {
+                        Namespace = "App",
+                        TypeKind = TypeKind.Class,
+                        LineCount = 95,
+                        Metadata = new Dictionary<string, string> { ["lcom4Clusters"] = "Alpha;Beta||Gamma" },
+                        Lcom4 = 2
+                    }
                 ],
-                edges: [],
-                methodsIncluded: false);
+                []);
 
             var extractor = new CapturingStubExtractor(graph, "Roslyn");
             using var sessions = new WorkspaceSessionManager([extractor]);
@@ -65,12 +71,16 @@ public sealed class V0161McpCliTests
 
             var graph = new CodeGraph(
                 tempDir,
-                nodes: [],
-                edges: [],
-                projects: [new ProjectInfo("App", "App.csproj", "net10.0", [], [], 0, 1)],
-                analyzerDiagnostics: diags,
-                analyzersLoadedCount: 5,
-                availableAnalyzerCategories: ["Design", "Maintainability", "Performance", "Reliability", "Security"]);
+                [],
+                [],
+                new CodeGraphOptions
+                {
+                    Projects = [new ProjectInfo("App", "App.csproj", "net10.0", [], [], 0, 1)],
+                    AnalyzerDiagnostics = diags,
+                    AnalyzersLoadedCount = 5,
+                    AvailableAnalyzerCategories = ["Design", "Maintainability", "Performance", "Reliability", "Security"]
+                }
+            );
 
             var extractor = new CapturingStubExtractor(graph, "Roslyn");
             using var sessions = new WorkspaceSessionManager([extractor]);
@@ -231,27 +241,80 @@ public sealed class V0161McpCliTests
 
             var graph = new CodeGraph(
                 tempDir,
-                nodes:
                 [
-                    new CodeNode("App.Program", "Program", "App.Program", NodeKind.Type, "App", "App", TypeKind.Class,
-                        Metadata: new Dictionary<string, string> { ["isEntryPointMain"] = "true" }),
-                    new CodeNode("App.Program.Main()", "Main", "App.Program.Main()", NodeKind.Method, "App", "App",
-                        ContainingTypeId: "App.Program",
-                        Metadata: new Dictionary<string, string> { ["isEntryPointMain"] = "true" }),
-                    new CodeNode("App.ISink", "ISink", "App.ISink", NodeKind.Type, "App", "App", TypeKind.Interface),
-                    new CodeNode("App.ISink.Send()", "Send", "App.ISink.Send()", NodeKind.Method, "App", "App",
-                        ContainingTypeId: "App.ISink"),
-                    new CodeNode("App.NullSink", "NullSink", "App.NullSink", NodeKind.Type, "App", "App", TypeKind.Class),
-                    new CodeNode("App.NullSink.Send()", "Send", "App.NullSink.Send()", NodeKind.Method, "App", "App",
-                        ContainingTypeId: "App.NullSink")
+                    new CodeNode(
+                        "App.Program",
+                        "Program",
+                        "App.Program",
+                        NodeKind.Type,
+                        "App")
+                    {
+                        Namespace = "App",
+                        TypeKind = TypeKind.Class,
+                        Metadata = new Dictionary<string, string> { ["isEntryPointMain"] = "true" }
+                    },
+                    new CodeNode(
+                        "App.Program.Main()",
+                        "Main",
+                        "App.Program.Main()",
+                        NodeKind.Method,
+                        "App")
+                    {
+                        Namespace = "App",
+                        Metadata = new Dictionary<string, string> { ["isEntryPointMain"] = "true" },
+                        ContainingTypeId = "App.Program"
+                    },
+                    new CodeNode(
+                        "App.ISink",
+                        "ISink",
+                        "App.ISink",
+                        NodeKind.Type,
+                        "App")
+                    {
+                        Namespace = "App",
+                        TypeKind = TypeKind.Interface
+                    },
+                    new CodeNode(
+                        "App.ISink.Send()",
+                        "Send",
+                        "App.ISink.Send()",
+                        NodeKind.Method,
+                        "App")
+                    {
+                        Namespace = "App",
+                        ContainingTypeId = "App.ISink"
+                    },
+                    new CodeNode(
+                        "App.NullSink",
+                        "NullSink",
+                        "App.NullSink",
+                        NodeKind.Type,
+                        "App")
+                    {
+                        Namespace = "App",
+                        TypeKind = TypeKind.Class
+                    },
+                    new CodeNode(
+                        "App.NullSink.Send()",
+                        "Send",
+                        "App.NullSink.Send()",
+                        NodeKind.Method,
+                        "App")
+                    {
+                        Namespace = "App",
+                        ContainingTypeId = "App.NullSink"
+                    }
                 ],
-                edges:
                 [
                     new DependencyEdge("App.Program", "App.ISink", DependencyKind.MethodCall),
                     new DependencyEdge("App.Program.Main()", "App.ISink.Send()", DependencyKind.MethodCall),
                     new DependencyEdge("App.NullSink", "App.ISink", DependencyKind.Implements)
                 ],
-                methodsIncluded: true);
+                new CodeGraphOptions
+                {
+                    MethodsIncluded = true
+                }
+            );
 
             using var sessions = new WorkspaceSessionManager([new CapturingStubExtractor(graph, "Roslyn")]);
             var tools = new ArchLensTools(sessions, new ArchitectureAnalyzerService(), new GraphSqlQueryEngine(), [new YamlRuleSetProvider()]);

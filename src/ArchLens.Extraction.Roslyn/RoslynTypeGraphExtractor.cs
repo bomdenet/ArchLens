@@ -358,26 +358,28 @@ internal static class RoslynTypeGraphExtractor
             xamlClasses, razorComponents, allDiWiringServicesByRegistrar, collidingTypeIds);
         var containingTypeId = ResolveContainingTypeId(type, projectName, collidingTypeIds);
 
-        nodes.Add(new CodeNode(
-            Id: typeId,
-            Name: type.Name,
-            FullName: fullName,
-            Kind: NodeKind.Type,
-            ProjectName: projectName,
-            Namespace: ns,
-            TypeKind: RoslynSymbolMetadataHelper.MapTypeKind(type),
-            Accessibility: RoslynSymbolMetadataHelper.MapAccessibility(type.DeclaredAccessibility),
-            IsAbstract: type.IsAbstract || type.TypeKind == Microsoft.CodeAnalysis.TypeKind.Interface,
-            IsStatic: type.IsStatic,
-            Location: primaryLocation,
-            LineCount: syntaxStats.LineCount,
-            CyclomaticComplexity: syntaxStats.TotalCyclomatic,
-            ConstructorParameterCount: maxCtorParams,
-            MemberCount: memberCount,
-            Metadata: typeMetadata,
-            CognitiveComplexity: syntaxStats.TotalCognitive,
-            Lcom4: lcom4,
-            ContainingTypeId: containingTypeId));
+        nodes.Add(new CodeNode
+        {
+            Id = typeId,
+            Name = type.Name,
+            FullName = fullName,
+            Kind = NodeKind.Type,
+            ProjectName = projectName,
+            Namespace = ns,
+            TypeKind = RoslynSymbolMetadataHelper.MapTypeKind(type),
+            Accessibility = RoslynSymbolMetadataHelper.MapAccessibility(type.DeclaredAccessibility),
+            IsAbstract = type.IsAbstract || type.TypeKind == Microsoft.CodeAnalysis.TypeKind.Interface,
+            IsStatic = type.IsStatic,
+            Location = primaryLocation,
+            LineCount = syntaxStats.LineCount,
+            CyclomaticComplexity = syntaxStats.TotalCyclomatic,
+            ConstructorParameterCount = maxCtorParams,
+            MemberCount = memberCount,
+            Metadata = typeMetadata,
+            CognitiveComplexity = syntaxStats.TotalCognitive,
+            Lcom4 = lcom4,
+            ContainingTypeId = containingTypeId
+        });
 
         SymbolDependencyExtractor.ExtractTypeDependencies(
             type, typeId, knownTypeIds, rootDir, getSemanticModel, edgeAggregator, options.IncludeGeneratedCode, projectNameByAssemblyName, hasUserDefinedConversions);
@@ -743,23 +745,25 @@ internal static class RoslynTypeGraphExtractor
                 knownMethodIds, edgeAggregator, projectNameByAssemblyName);
             var methodLocation = ResolveMethodLocation(isSyntheticTopLevel, impl, type, primaryLocation, rootDir, options.IncludeGeneratedCode);
 
-            nodes.Add(new CodeNode(
-                Id: methodId,
-                Name: impl.MethodKind == MethodKind.StaticConstructor ? ".cctor" : impl.Name,
-                FullName: methodId,
-                Kind: NodeKind.Method,
-                ProjectName: projectName,
-                Namespace: ns,
-                Accessibility: RoslynSymbolMetadataHelper.MapAccessibility(impl.DeclaredAccessibility),
-                IsAbstract: impl.IsAbstract,
-                IsStatic: impl.IsStatic,
-                Location: methodLocation,
-                LineCount: mLines,
-                CyclomaticComplexity: mCc,
-                ConstructorParameterCount: impl.MethodKind == MethodKind.Constructor ? impl.Parameters.Length : 0,
-                Metadata: methodMeta,
-                CognitiveComplexity: mCog,
-                ContainingTypeId: typeId));
+            nodes.Add(new CodeNode
+            {
+                Id = methodId,
+                Name = impl.MethodKind == MethodKind.StaticConstructor ? ".cctor" : impl.Name,
+                FullName = methodId,
+                Kind = NodeKind.Method,
+                ProjectName = projectName,
+                Namespace = ns,
+                Accessibility = RoslynSymbolMetadataHelper.MapAccessibility(impl.DeclaredAccessibility),
+                IsAbstract = impl.IsAbstract,
+                IsStatic = impl.IsStatic,
+                Location = methodLocation,
+                LineCount = mLines,
+                CyclomaticComplexity = mCc,
+                ConstructorParameterCount = impl.MethodKind == MethodKind.Constructor ? impl.Parameters.Length : 0,
+                Metadata = methodMeta,
+                CognitiveComplexity = mCog,
+                ContainingTypeId = typeId
+            });
 
             SymbolDependencyExtractor.ExtractMethodDependencies(
                 impl, methodId, knownMethodIds, rootDir, getSemanticModel, edgeAggregator, projectNameByAssemblyName, hasUserDefinedConversions);
@@ -1035,23 +1039,25 @@ internal static class RoslynTypeGraphExtractor
             var lfMeta = BuildLocalFunctionMetadata(
                 lfSymbol, typeId, outputKind, isReusableLibrary, lfMethodId, minimalApiHandlers, calledFromMemberBodyByTarget);
 
-            nodes.Add(new CodeNode(
-                Id: lfMethodId,
-                Name: lfSymbol.Name,
-                FullName: lfMethodId,
-                Kind: NodeKind.Method,
-                ProjectName: projectName,
-                Namespace: ns,
-                Accessibility: AccessibilityKind.Private,
-                IsAbstract: false,
-                IsStatic: lfSymbol.IsStatic,
-                Location: SymbolDependencyExtractor.ToSourceLocation(lfSyntax.GetLocation(), rootDir) ?? primaryLocation,
-                LineCount: lfLines,
-                CyclomaticComplexity: lfCc,
-                ConstructorParameterCount: 0,
-                Metadata: lfMeta,
-                CognitiveComplexity: lfCog,
-                ContainingTypeId: typeId));
+            nodes.Add(new CodeNode
+            {
+                Id = lfMethodId,
+                Name = lfSymbol.Name,
+                FullName = lfMethodId,
+                Kind = NodeKind.Method,
+                ProjectName = projectName,
+                Namespace = ns,
+                Accessibility = AccessibilityKind.Private,
+                IsAbstract = false,
+                IsStatic = lfSymbol.IsStatic,
+                Location = SymbolDependencyExtractor.ToSourceLocation(lfSyntax.GetLocation(), rootDir) ?? primaryLocation,
+                LineCount = lfLines,
+                CyclomaticComplexity = lfCc,
+                ConstructorParameterCount = 0,
+                Metadata = lfMeta,
+                CognitiveComplexity = lfCog,
+                ContainingTypeId = typeId
+            });
 
             SymbolDependencyExtractor.ExtractLocalFunctionDependencies(
                 lfSyntax, lfMethodId, knownMethodIds, rootDir, semModel, edgeAggregator, projectNameByAssemblyName, hasUserDefinedConversions);

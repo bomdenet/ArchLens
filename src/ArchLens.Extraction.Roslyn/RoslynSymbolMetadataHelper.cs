@@ -470,13 +470,15 @@ internal static class RoslynSymbolMetadataHelper
     }
 
     internal static CodeNode CreateNamespaceNode(string ns, string projectName) =>
-        new(
-            Id: $"ns:{ns}",
-            Name: ns.Contains('.') ? ns[(ns.LastIndexOf('.') + 1)..] : ns,
-            FullName: ns,
-            Kind: NodeKind.Namespace,
-            ProjectName: projectName,
-            Namespace: ns);
+        new()
+        {
+            Id = $"ns:{ns}",
+            Name = ns.Contains('.') ? ns[(ns.LastIndexOf('.') + 1)..] : ns,
+            FullName = ns,
+            Kind = NodeKind.Namespace,
+            ProjectName = projectName,
+            Namespace = ns
+        };
 
     internal static void CollectAssemblyAttributeReferencedTypes(Compilation compilation, HashSet<string> targetSet)
     {

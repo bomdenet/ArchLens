@@ -31,21 +31,23 @@ public sealed class V0163AnalysisTests
         meta.TryAdd("maxMethodCognitiveComplexity", cog.ToString());
 
         return new CodeNode(
-            Id: id,
-            Name: name,
-            FullName: id,
-            Kind: NodeKind.Type,
-            ProjectName: project,
-            Namespace: ns,
-            TypeKind: typeKind,
-            Accessibility: accessibility,
-            IsStatic: isStatic,
-            Location: new SourceLocation($"{project}/{name}.cs", 10, 1),
-            LineCount: lineCount,
-            CyclomaticComplexity: cc,
-            Metadata: meta,
-            CognitiveComplexity: cog,
-            Lcom4: lcom4);
+            id,
+            name,
+            id,
+            NodeKind.Type,
+            project)
+        {
+            Namespace = ns,
+            TypeKind = typeKind,
+            Accessibility = accessibility,
+            IsStatic = isStatic,
+            Location = new SourceLocation($"{project}/{name}.cs", 10, 1),
+            LineCount = lineCount,
+            CyclomaticComplexity = cc,
+            Metadata = meta,
+            CognitiveComplexity = cog,
+            Lcom4 = lcom4
+        };
     }
 
     private static CodeNode MakeMethod(
@@ -61,19 +63,20 @@ public sealed class V0163AnalysisTests
         var suffix = signatureSuffix ?? $"{name}()";
         var id = $"{containingTypeId}.{suffix}";
         return new CodeNode(
-            Id: id,
-            Name: name,
-            FullName: id,
-            Kind: NodeKind.Method,
-            ProjectName: project,
-            Namespace: ns,
-            Accessibility: accessibility,
-            IsStatic: isStatic,
-            LineCount: 5,
-            CyclomaticComplexity: 1,
-            CognitiveComplexity: 0,
-            ContainingTypeId: containingTypeId,
-            Metadata: metadata);
+            id,
+            name,
+            id,
+            NodeKind.Method,
+            project)
+        {
+            Namespace = ns,
+            Accessibility = accessibility,
+            IsStatic = isStatic,
+            LineCount = 5,
+            CyclomaticComplexity = 1,
+            Metadata = metadata,
+            ContainingTypeId = containingTypeId
+        };
     }
 
     private static CodeNode MakeProjectNode(
@@ -92,13 +95,15 @@ public sealed class V0163AnalysisTests
         if (isPackAsTool) meta["isPackAsTool"] = "true";
 
         return new CodeNode(
-            Id: $"{idPrefix}{name}",
-            Name: name,
-            FullName: name,
-            Kind: NodeKind.Project,
-            ProjectName: name,
-            Location: new SourceLocation(filePath, 1, 1),
-            Metadata: meta);
+            $"{idPrefix}{name}",
+            name,
+            name,
+            NodeKind.Project,
+            name)
+        {
+            Location = new SourceLocation(filePath, 1, 1),
+            Metadata = meta
+        };
     }
 
     [Fact]
@@ -115,7 +120,16 @@ public sealed class V0163AnalysisTests
             new("IDE0051", "Remove unused private members", "Style", RuleSeverity.Info, "Unused member", new SourceLocation("F.cs", 70), "App")
         };
 
-        var graph = new CodeGraph("/repo", [], [], analyzerDiagnostics: diagnostics, analyzersLoadedCount: 5);
+        var graph = new CodeGraph(
+            "/repo",
+            [],
+            [],
+            new CodeGraphOptions
+            {
+                AnalyzerDiagnostics = diagnostics,
+                AnalyzersLoadedCount = 5
+            }
+        );
         var analyzer = new ArchitectureAnalyzerService();
 
         // Architectural profile with Warning threshold: only the 3 curated Info diagnostics are hidden (not the 3 noisy Info ones)
@@ -153,9 +167,15 @@ public sealed class V0163AnalysisTests
         // When 0 Warnings exist but curated Info diagnostics exist alongside noisy Info ones,
         // note must report hiddenBySeverityCount (not falsely claim 0 matched architectural profile).
         var infoOnlyGraph = new CodeGraph(
-            "/repo", [], [],
-            analyzerDiagnostics: diagnostics.Where(d => d.Severity == RuleSeverity.Info).ToList(),
-            analyzersLoadedCount: 5);
+            "/repo",
+            [],
+            [],
+            new CodeGraphOptions
+            {
+                AnalyzerDiagnostics = diagnostics.Where(d => d.Severity == RuleSeverity.Info).ToList(),
+                AnalyzersLoadedCount = 5
+            }
+        );
         var infoOnlyArchWarn = analyzer.GetAnalyzerDiagnostics(
             infoOnlyGraph, categories: ["all"], minSeverity: RuleSeverity.Warning, profile: "architectural");
         Assert.Equal(0, infoOnlyArchWarn.TotalDiagnostics);
@@ -166,9 +186,15 @@ public sealed class V0163AnalysisTests
         // When ONLY noisy Info diagnostics exist under architectural profile, hiddenBySeverityCount is null
         // and note explains profile filtering.
         var noisyOnlyGraph = new CodeGraph(
-            "/repo", [], [],
-            analyzerDiagnostics: diagnostics.Where(d => d.Id is "CA1848" or "CA1822" or "IDE0051").ToList(),
-            analyzersLoadedCount: 5);
+            "/repo",
+            [],
+            [],
+            new CodeGraphOptions
+            {
+                AnalyzerDiagnostics = diagnostics.Where(d => d.Id is "CA1848" or "CA1822" or "IDE0051").ToList(),
+                AnalyzersLoadedCount = 5
+            }
+        );
         var noisyOnlyArchWarn = analyzer.GetAnalyzerDiagnostics(
             noisyOnlyGraph, categories: ["all"], minSeverity: RuleSeverity.Warning, profile: "architectural");
         Assert.Equal(0, noisyOnlyArchWarn.TotalDiagnostics);
@@ -217,7 +243,15 @@ public sealed class V0163AnalysisTests
             new("Mapster.Tool", "src/Mapster.Tool/Mapster.Tool.csproj", "net10.0", ["Mapster"], [], 1, 1)
         };
 
-        var graph = new CodeGraph("/repo", nodes, edges, projects);
+        var graph = new CodeGraph(
+            "/repo",
+            nodes,
+            edges,
+            new CodeGraphOptions
+            {
+                Projects = projects
+            }
+        );
         var suggestion = ArchitectureTopologyInferrer.Infer(graph);
 
         Assert.Equal("library", suggestion.RecommendedPreset);
@@ -251,12 +285,16 @@ public sealed class V0163AnalysisTests
                 new DependencyEdge("project:MyCli.Query", "project:MyCli.Analysis", DependencyKind.ProjectReference),
                 new DependencyEdge("project:MyCli.Cli", "project:MyCli.Query", DependencyKind.ProjectReference)
             ],
-            [
-                new ProjectInfo("MyCli.Model", "src/MyCli.Model/MyCli.Model.csproj", "net10.0", [], [], 1, 1),
-                new ProjectInfo("MyCli.Analysis", "src/MyCli.Analysis/MyCli.Analysis.csproj", "net10.0", ["MyCli.Model"], [], 1, 1),
-                new ProjectInfo("MyCli.Query", "src/MyCli.Query/MyCli.Query.csproj", "net10.0", ["MyCli.Analysis"], ["Microsoft.Data.Sqlite"], 1, 1),
-                new ProjectInfo("MyCli.Cli", "src/MyCli.Cli/MyCli.Cli.csproj", "net10.0", ["MyCli.Query"], [], 1, 1)
-            ]);
+            new CodeGraphOptions
+            {
+                Projects = [
+                    new ProjectInfo("MyCli.Model", "src/MyCli.Model/MyCli.Model.csproj", "net10.0", [], [], 1, 1),
+                    new ProjectInfo("MyCli.Analysis", "src/MyCli.Analysis/MyCli.Analysis.csproj", "net10.0", ["MyCli.Model"], [], 1, 1),
+                    new ProjectInfo("MyCli.Query", "src/MyCli.Query/MyCli.Query.csproj", "net10.0", ["MyCli.Analysis"], ["Microsoft.Data.Sqlite"], 1, 1),
+                    new ProjectInfo("MyCli.Cli", "src/MyCli.Cli/MyCli.Cli.csproj", "net10.0", ["MyCli.Query"], [], 1, 1)
+                ]
+            }
+        );
         var cliSuggestion = ArchitectureTopologyInferrer.Infer(cliAppGraph);
         Assert.Equal("clean-architecture", cliSuggestion.RecommendedPreset);
     }
@@ -283,11 +321,15 @@ public sealed class V0163AnalysisTests
                 new DependencyEdge("project:Acme.Web", "project:Acme", DependencyKind.ProjectReference),
                 new DependencyEdge("Acme.Models.FieldSpec", "Acme.Adapters.JsonAdapter", DependencyKind.MethodCall)
             ],
-            [
-                new ProjectInfo("Acme", "src/Acme/Acme.csproj", "net10.0", ["Acme.Core"], [], 3, 3),
-                new ProjectInfo("Acme.Core", "src/Acme.Core/Acme.Core.csproj", "net10.0", [], [], 1, 1),
-                new ProjectInfo("Acme.Web", "src/Acme.Web/Acme.Web.csproj", "net10.0", ["Acme"], ["Microsoft.AspNetCore.App"], 1, 1)
-            ]);
+            new CodeGraphOptions
+            {
+                Projects = [
+                    new ProjectInfo("Acme", "src/Acme/Acme.csproj", "net10.0", ["Acme.Core"], [], 3, 3),
+                    new ProjectInfo("Acme.Core", "src/Acme.Core/Acme.Core.csproj", "net10.0", [], [], 1, 1),
+                    new ProjectInfo("Acme.Web", "src/Acme.Web/Acme.Web.csproj", "net10.0", ["Acme"], ["Microsoft.AspNetCore.App"], 1, 1)
+                ]
+            }
+        );
 
         var sameProjSuggestion = ArchitectureTopologyInferrer.Infer(sameProjectViolationGraph);
         Assert.Equal("minimal", sameProjSuggestion.RecommendedPreset);
@@ -323,7 +365,15 @@ public sealed class V0163AnalysisTests
             new("Pkg.Extensions", "src/Pkg.Extensions/Pkg.Extensions.csproj", "net10.0", ["Pkg.Core"], [], 1, 1),
             new("Pkg.Host", "src/Pkg.Host/Pkg.Host.csproj", "net10.0", ["Pkg.Core", "Pkg.Adapters"], [], 1, 1)
         };
-        var libHeavyGraph = new CodeGraph("/repo", libHeavyNodes, libHeavyEdges, libHeavyProjects);
+        var libHeavyGraph = new CodeGraph(
+            "/repo",
+            libHeavyNodes,
+            libHeavyEdges,
+            new CodeGraphOptions
+            {
+                Projects = libHeavyProjects
+            }
+        );
         var libHeavySuggestion = ArchitectureTopologyInferrer.Infer(libHeavyGraph);
         Assert.Equal("library", libHeavySuggestion.RecommendedPreset);
 
@@ -361,7 +411,15 @@ public sealed class V0163AnalysisTests
             MakeMethod("InternalLib.UnusedPublic", "Run", "InternalLib", "InternalLib", "Run()", accessibility: AccessibilityKind.Public)
         };
 
-        var hybridGraph = new CodeGraph("/repo", hybridNodes, [], methodsIncluded: true);
+        var hybridGraph = new CodeGraph(
+            "/repo",
+            hybridNodes,
+            [],
+            new CodeGraphOptions
+            {
+                MethodsIncluded = true
+            }
+        );
 
         var hybridTypeReport = analyzer.Analyze(hybridGraph, scope: NodeKind.Type, profile: "auto");
         Assert.Equal("app", hybridTypeReport.Profile);
@@ -399,7 +457,15 @@ public sealed class V0163AnalysisTests
             MakeMethod("Mapster.Tool.DeadCommand", "Execute", "Mapster.Tool", "Mapster.Tool", "Execute()", accessibility: AccessibilityKind.Public)
         };
 
-        var suiteGraph = new CodeGraph("/repo", suiteNodes, [], methodsIncluded: true);
+        var suiteGraph = new CodeGraph(
+            "/repo",
+            suiteNodes,
+            [],
+            new CodeGraphOptions
+            {
+                MethodsIncluded = true
+            }
+        );
         var suiteReport = analyzer.Analyze(suiteGraph, scope: NodeKind.Method, profile: "auto");
         Assert.Equal("lib", suiteReport.Profile);
         Assert.DoesNotContain(suiteReport.Candidates, c => c.NodeId.Contains("CompileWithDebugInfo", StringComparison.Ordinal));

@@ -29,7 +29,7 @@ public sealed class EvaluationAuditAndParityTests
 
             // 1. GraphVisualizer sanitizes newlines from filterPattern comments
             var smallGraph = new CodeGraph(tempDir, [
-                new CodeNode("Demo.A", "A", "Demo.A", NodeKind.Type, "Demo", "Demo", TypeKind.Class)
+                new CodeNode("Demo.A", "A", "Demo.A", NodeKind.Type, "Demo") { Namespace = "Demo", TypeKind = TypeKind.Class }
             ], []);
             var maliciousFilter = "NoMatch\n  A --> B\r\n%%injected";
             var mermaid = GraphVisualizer.Export(smallGraph, "mermaid", NodeKind.Namespace, maliciousFilter);
@@ -42,10 +42,10 @@ public sealed class EvaluationAuditAndParityTests
             // 2. ImpactAnalyzer does NOT leak sibling subclasses via shared base class
             var hierNodes = new List<CodeNode>
             {
-                new("P.BaseStrat", "BaseStrat", "P.BaseStrat", NodeKind.Type, "P", "P", TypeKind.Class, IsAbstract: true),
-                new("P.RetryStrat", "RetryStrat", "P.RetryStrat", NodeKind.Type, "P", "P", TypeKind.Class),
-                new("P.TimeoutStrat", "TimeoutStrat", "P.TimeoutStrat", NodeKind.Type, "P", "P", TypeKind.Class),
-                new("P.Caller", "Caller", "P.Caller", NodeKind.Type, "P", "P", TypeKind.Class)
+                new CodeNode("P.BaseStrat", "BaseStrat", "P.BaseStrat", NodeKind.Type, "P") { Namespace = "P", TypeKind = TypeKind.Class, IsAbstract = true },
+                new CodeNode("P.RetryStrat", "RetryStrat", "P.RetryStrat", NodeKind.Type, "P") { Namespace = "P", TypeKind = TypeKind.Class },
+                new CodeNode("P.TimeoutStrat", "TimeoutStrat", "P.TimeoutStrat", NodeKind.Type, "P") { Namespace = "P", TypeKind = TypeKind.Class },
+                new CodeNode("P.Caller", "Caller", "P.Caller", NodeKind.Type, "P") { Namespace = "P", TypeKind = TypeKind.Class }
             };
             var hierEdges = new List<DependencyEdge>
             {
@@ -65,22 +65,47 @@ public sealed class EvaluationAuditAndParityTests
             //    excludePatterns excluded from TotalEvaluated/EntryPointCount, and paired operators propagate
             var dcNodes = new List<CodeNode>
             {
-                new("App.Root.Entry", "Entry", "App.Root.Entry", NodeKind.Type, "App", "App.Root", TypeKind.Class),
-                new("App.Feature.LiveTarget", "LiveTarget", "App.Feature.LiveTarget", NodeKind.Type, "App", "App.Feature", TypeKind.Class),
-                new("App.Feature.DeadTarget", "DeadTarget", "App.Feature.DeadTarget", NodeKind.Type, "App", "App.Feature", TypeKind.Class),
-                new("App.Excluded.SkippedEntry", "SkippedEntry", "App.Excluded.SkippedEntry", NodeKind.Type, "App", "App.Excluded", TypeKind.Class,
-                    Metadata: new Dictionary<string, string> { ["attributes"] = "ApiController" }),
-                new("App.Feature.Val", "Val", "App.Feature.Val", NodeKind.Type, "App", "App.Feature", TypeKind.Struct),
-                new("App.Feature.Val.op_Equality(Val, Val)", "op_Equality", "App.Feature.Val.op_Equality(Val, Val)", NodeKind.Method, "App", "App.Feature", TypeKind.Unknown, AccessibilityKind.Public, IsStatic: true, ContainingTypeId: "App.Feature.Val"),
-                new("App.Feature.Val.op_Inequality(Val, Val)", "op_Inequality", "App.Feature.Val.op_Inequality(Val, Val)", NodeKind.Method, "App", "App.Feature", TypeKind.Unknown, AccessibilityKind.Public, IsStatic: true, ContainingTypeId: "App.Feature.Val"),
-                new("App.Feature.Program.Main()", "Main", "App.Feature.Program.Main()", NodeKind.Method, "App", "App.Feature", TypeKind.Unknown, AccessibilityKind.Public, IsStatic: true, ContainingTypeId: "App.Feature.LiveTarget")
+                new CodeNode("App.Root.Entry", "Entry", "App.Root.Entry", NodeKind.Type, "App") { Namespace = "App.Root", TypeKind = TypeKind.Class },
+                new CodeNode("App.Feature.LiveTarget", "LiveTarget", "App.Feature.LiveTarget", NodeKind.Type, "App") { Namespace = "App.Feature", TypeKind = TypeKind.Class },
+                new CodeNode("App.Feature.DeadTarget", "DeadTarget", "App.Feature.DeadTarget", NodeKind.Type, "App") { Namespace = "App.Feature", TypeKind = TypeKind.Class },
+                new CodeNode("App.Excluded.SkippedEntry", "SkippedEntry", "App.Excluded.SkippedEntry", NodeKind.Type, "App")
+                {
+                    Namespace = "App.Excluded",
+                    TypeKind = TypeKind.Class,
+                    Metadata = new Dictionary<string, string> { ["attributes"] = "ApiController" }
+                },
+                new CodeNode("App.Feature.Val", "Val", "App.Feature.Val", NodeKind.Type, "App") { Namespace = "App.Feature", TypeKind = TypeKind.Struct },
+                new CodeNode("App.Feature.Val.op_Equality(Val, Val)", "op_Equality", "App.Feature.Val.op_Equality(Val, Val)", NodeKind.Method, "App")
+                {
+                    Namespace = "App.Feature",
+                    TypeKind = TypeKind.Unknown,
+                    Accessibility = AccessibilityKind.Public,
+                    IsStatic = true,
+                    ContainingTypeId = "App.Feature.Val"
+                },
+                new CodeNode("App.Feature.Val.op_Inequality(Val, Val)", "op_Inequality", "App.Feature.Val.op_Inequality(Val, Val)", NodeKind.Method, "App")
+                {
+                    Namespace = "App.Feature",
+                    TypeKind = TypeKind.Unknown,
+                    Accessibility = AccessibilityKind.Public,
+                    IsStatic = true,
+                    ContainingTypeId = "App.Feature.Val"
+                },
+                new CodeNode("App.Feature.Program.Main()", "Main", "App.Feature.Program.Main()", NodeKind.Method, "App")
+                {
+                    Namespace = "App.Feature",
+                    TypeKind = TypeKind.Unknown,
+                    Accessibility = AccessibilityKind.Public,
+                    IsStatic = true,
+                    ContainingTypeId = "App.Feature.LiveTarget"
+                }
             };
             var dcEdges = new List<DependencyEdge>
             {
                 new("App.Root.Entry", "App.Feature.LiveTarget", DependencyKind.MethodCall),
                 new("App.Feature.Program.Main()", "App.Feature.Val.op_Equality(Val, Val)", DependencyKind.MethodCall)
             };
-            var dcGraph = new CodeGraph(tempDir, dcNodes, dcEdges, methodsIncluded: true);
+            var dcGraph = new CodeGraph(tempDir, dcNodes, dcEdges, new CodeGraphOptions { MethodsIncluded = true });
             var filteredDc = analyzer.AnalyzeDeadCode(
                 dcGraph, NodeKind.Type, profile: "app",
                 filterPattern: "App.Feature.*",
@@ -99,9 +124,9 @@ public sealed class EvaluationAuditAndParityTests
             // 4. CycleDetector isolates (global) per project and top-level Program
             var globalNodes = new List<CodeNode>
             {
-                new("ProjA::Program", "Program", "Program", NodeKind.Type, "ProjA", "(global)", TypeKind.Class),
-                new("ProjB::Program", "Program", "Program", NodeKind.Type, "ProjB", "(global)", TypeKind.Class),
-                new("ProjA.Web.Ctrl", "Ctrl", "ProjA.Web.Ctrl", NodeKind.Type, "ProjA", "ProjA.Web", TypeKind.Class)
+                new CodeNode("ProjA::Program", "Program", "Program", NodeKind.Type, "ProjA") { Namespace = "(global)", TypeKind = TypeKind.Class },
+                new CodeNode("ProjB::Program", "Program", "Program", NodeKind.Type, "ProjB") { Namespace = "(global)", TypeKind = TypeKind.Class },
+                new CodeNode("ProjA.Web.Ctrl", "Ctrl", "ProjA.Web.Ctrl", NodeKind.Type, "ProjA") { Namespace = "ProjA.Web", TypeKind = TypeKind.Class }
             };
             var globalEdges = new List<DependencyEdge>
             {
@@ -120,10 +145,12 @@ public sealed class EvaluationAuditAndParityTests
 
             // 6. MCP diff(resetBaseline: true) ignores disk baseline with methodsIncluded: true;
             //    MCP analyzers blocks degraded workspaces
-            var cleanGraph = new CodeGraph(tempDir, smallGraph.Nodes, smallGraph.Edges,
-                loadStatus: new GraphLoadStatus("roslyn", 1, 1, 0, Degraded: false, Approximate: false), methodsIncluded: false);
+            var cleanGraph = new CodeGraph(tempDir, smallGraph.Nodes, smallGraph.Edges, new CodeGraphOptions
+            {
+                LoadStatus = new GraphLoadStatus("roslyn", 1, 1, 0, Degraded: false, Approximate: false)
+            });
             var diskBaseline = new ArchitectureSnapshot("disk-base", tempDir, DateTimeOffset.UtcNow,
-                new CodeGraph(tempDir, smallGraph.Nodes, smallGraph.Edges, methodsIncluded: true));
+                new CodeGraph(tempDir, smallGraph.Nodes, smallGraph.Edges, new CodeGraphOptions { MethodsIncluded = true }));
             BaselineStore.Save(Path.Combine(tempDir, ".archlens-baseline.json"), diskBaseline);
 
             using var cleanSessions = new WorkspaceSessionManager([new StubGraphExtractor(cleanGraph)]);
@@ -140,7 +167,7 @@ public sealed class EvaluationAuditAndParityTests
             Assert.DoesNotContain("includeMethods", followUpJson, StringComparison.OrdinalIgnoreCase);
 
             var degradedStatus = new GraphLoadStatus("roslyn", 2, 1, 1, Degraded: true, Approximate: false, Note: "failed");
-            var degradedGraph = new CodeGraph(tempDir, smallGraph.Nodes, smallGraph.Edges, loadStatus: degradedStatus, methodsIncluded: false);
+            var degradedGraph = new CodeGraph(tempDir, smallGraph.Nodes, smallGraph.Edges, new CodeGraphOptions { LoadStatus = degradedStatus });
             using var degradedSessions = new WorkspaceSessionManager([new StubGraphExtractor(degradedGraph, "Roslyn")]);
             var degradedTools = new ArchLensTools(degradedSessions, analyzer, new GraphSqlQueryEngine(), [new YamlRuleSetProvider()]);
             var azRes = await degradedTools.GetAnalyzerDiagnosticsAsync(tempDir);
@@ -435,8 +462,10 @@ public sealed class EvaluationAuditAndParityTests
             var emptyEnv = Path.Combine(tempDir, "secret.env");
             File.WriteAllBytes(emptyEnv, []);
             var snap = new ArchitectureSnapshot("s1", tempDir, DateTimeOffset.UtcNow,
-                new CodeGraph(tempDir, [new("A.T", "T", "A.T", NodeKind.Type, "A", "A", TypeKind.Class)], [],
-                    loadStatus: new GraphLoadStatus("roslyn", 1, 1, 0, false, false)));
+                new CodeGraph(tempDir, [new CodeNode("A.T", "T", "A.T", NodeKind.Type, "A") { Namespace = "A", TypeKind = TypeKind.Class }], [], new CodeGraphOptions
+                {
+                    LoadStatus = new GraphLoadStatus("roslyn", 1, 1, 0, false, false)
+                }));
             Assert.Throws<InvalidOperationException>(() => BaselineStore.Save(emptyEnv, snap));
 
             var analyzer = new ArchitectureAnalyzerService();
@@ -450,9 +479,9 @@ public sealed class EvaluationAuditAndParityTests
             // 4. NoCyclesRule(crossProjectOnly: true) suppresses intra-project (global) cycle even when ProjB has (global)
             var gcNodes = new List<CodeNode>
             {
-                new("GlobalA", "GlobalA", "GlobalA", NodeKind.Type, "ProjA", "(global)", TypeKind.Class),
-                new("ProjA.Sub.S", "S", "ProjA.Sub.S", NodeKind.Type, "ProjA", "ProjA.Sub", TypeKind.Class),
-                new("GlobalB", "GlobalB", "GlobalB", NodeKind.Type, "ProjB", "(global)", TypeKind.Class)
+                new CodeNode("GlobalA", "GlobalA", "GlobalA", NodeKind.Type, "ProjA") { Namespace = "(global)", TypeKind = TypeKind.Class },
+                new CodeNode("ProjA.Sub.S", "S", "ProjA.Sub.S", NodeKind.Type, "ProjA") { Namespace = "ProjA.Sub", TypeKind = TypeKind.Class },
+                new CodeNode("GlobalB", "GlobalB", "GlobalB", NodeKind.Type, "ProjB") { Namespace = "(global)", TypeKind = TypeKind.Class }
             };
             var gcEdges = new List<DependencyEdge>
             {
@@ -466,8 +495,8 @@ public sealed class EvaluationAuditAndParityTests
             // 5. HTML report DSM and diagram exports exclude suppressed parent-child namespace cycles from red highlights
             var pcNodes = new List<CodeNode>
             {
-                new("Acme.Core.A", "A", "Acme.Core.A", NodeKind.Type, "Acme", "Acme.Core", TypeKind.Class),
-                new("Acme.Core.Events.E", "E", "Acme.Core.Events.E", NodeKind.Type, "Acme", "Acme.Core.Events", TypeKind.Class)
+                new CodeNode("Acme.Core.A", "A", "Acme.Core.A", NodeKind.Type, "Acme") { Namespace = "Acme.Core", TypeKind = TypeKind.Class },
+                new CodeNode("Acme.Core.Events.E", "E", "Acme.Core.Events.E", NodeKind.Type, "Acme") { Namespace = "Acme.Core.Events", TypeKind = TypeKind.Class }
             };
             var pcEdges = new List<DependencyEdge>
             {
@@ -489,16 +518,46 @@ public sealed class EvaluationAuditAndParityTests
             // 7. DeadCodeAnalyzer: generic interface contract propagation + .cctor entry point + IL type-scope note
             var dcNodes = new List<CodeNode>
             {
-                new("App.IProc<T>", "IProc", "App.IProc<T>", NodeKind.Type, "App", "App", TypeKind.Interface, AccessibilityKind.Public),
-                new("App.IProc<T>.Measure(T)", "Measure", "App.IProc<T>.Measure(T)", NodeKind.Method, "App", "App", TypeKind.Unknown, AccessibilityKind.Public, ContainingTypeId: "App.IProc<T>"),
-                new("App.Impl", "Impl", "App.Impl", NodeKind.Type, "App", "App", TypeKind.Class, AccessibilityKind.Public),
-                new("App.Impl.Measure(int)", "Measure", "App.Impl.Measure(int)", NodeKind.Method, "App", "App", TypeKind.Unknown, AccessibilityKind.Public, ContainingTypeId: "App.Impl",
-                    Metadata: new Dictionary<string, string> { ["implementsInterface"] = "true" }),
-                new("App.Impl.cctor()", ".cctor", "App.Impl.cctor()", NodeKind.Method, "App", "App", TypeKind.Unknown, AccessibilityKind.Private, IsStatic: true, ContainingTypeId: "App.Impl"),
-                new("App.Program", "Program", "App.Program", NodeKind.Type, "App", "App", TypeKind.Class, AccessibilityKind.Internal,
-                    Metadata: new Dictionary<string, string> { ["isEntryPointMain"] = "true" }),
-                new("App.Program.Main()", "Main", "App.Program.Main()", NodeKind.Method, "App", "App", TypeKind.Unknown, AccessibilityKind.Private, IsStatic: true, ContainingTypeId: "App.Program",
-                    Metadata: new Dictionary<string, string> { ["isEntryPointMain"] = "true" })
+                new CodeNode("App.IProc<T>", "IProc", "App.IProc<T>", NodeKind.Type, "App") { Namespace = "App", TypeKind = TypeKind.Interface, Accessibility = AccessibilityKind.Public },
+                new CodeNode("App.IProc<T>.Measure(T)", "Measure", "App.IProc<T>.Measure(T)", NodeKind.Method, "App")
+                {
+                    Namespace = "App",
+                    TypeKind = TypeKind.Unknown,
+                    Accessibility = AccessibilityKind.Public,
+                    ContainingTypeId = "App.IProc<T>"
+                },
+                new CodeNode("App.Impl", "Impl", "App.Impl", NodeKind.Type, "App") { Namespace = "App", TypeKind = TypeKind.Class, Accessibility = AccessibilityKind.Public },
+                new CodeNode("App.Impl.Measure(int)", "Measure", "App.Impl.Measure(int)", NodeKind.Method, "App")
+                {
+                    Namespace = "App",
+                    TypeKind = TypeKind.Unknown,
+                    Accessibility = AccessibilityKind.Public,
+                    Metadata = new Dictionary<string, string> { ["implementsInterface"] = "true" },
+                    ContainingTypeId = "App.Impl"
+                },
+                new CodeNode("App.Impl.cctor()", ".cctor", "App.Impl.cctor()", NodeKind.Method, "App")
+                {
+                    Namespace = "App",
+                    TypeKind = TypeKind.Unknown,
+                    Accessibility = AccessibilityKind.Private,
+                    IsStatic = true,
+                    ContainingTypeId = "App.Impl"
+                },
+                new CodeNode("App.Program", "Program", "App.Program", NodeKind.Type, "App")
+                {
+                    Namespace = "App",
+                    TypeKind = TypeKind.Class,
+                    Metadata = new Dictionary<string, string> { ["isEntryPointMain"] = "true" }
+                },
+                new CodeNode("App.Program.Main()", "Main", "App.Program.Main()", NodeKind.Method, "App")
+                {
+                    Namespace = "App",
+                    TypeKind = TypeKind.Unknown,
+                    Accessibility = AccessibilityKind.Private,
+                    IsStatic = true,
+                    Metadata = new Dictionary<string, string> { ["isEntryPointMain"] = "true" },
+                    ContainingTypeId = "App.Program"
+                }
             };
             var dcEdges = new List<DependencyEdge>
             {
@@ -506,8 +565,11 @@ public sealed class EvaluationAuditAndParityTests
                 new("App.Program", "App.Impl", DependencyKind.MethodCall),
                 new("App.Program.Main()", "App.Impl.Measure(int)", DependencyKind.MethodCall)
             };
-            var ilDcGraph = new CodeGraph(tempDir, dcNodes, dcEdges,
-                loadStatus: new GraphLoadStatus("il", 1, 1, 0, false, true), methodsIncluded: true);
+            var ilDcGraph = new CodeGraph(tempDir, dcNodes, dcEdges, new CodeGraphOptions
+            {
+                LoadStatus = new GraphLoadStatus("il", 1, 1, 0, false, true),
+                MethodsIncluded = true
+            });
             var dcMethodReport = analyzer.AnalyzeDeadCode(ilDcGraph, NodeKind.Method, profile: "app");
             Assert.DoesNotContain(dcMethodReport.Candidates, c => c.NodeId == "App.IProc<T>.Measure(T)");
             Assert.DoesNotContain(dcMethodReport.Candidates, c => c.NodeId == "App.Impl.cctor()");
@@ -517,8 +579,8 @@ public sealed class EvaluationAuditAndParityTests
 
             // 8. FormatHotspots includes colliding nodeId
             var colGraph = new CodeGraph(tempDir, [
-                new("ProjA::Shared.Foo", "Foo", "Shared.Foo", NodeKind.Type, "ProjA", "Shared", TypeKind.Class, CyclomaticComplexity: 5),
-                new("ProjB::Shared.Foo", "Foo", "Shared.Foo", NodeKind.Type, "ProjB", "Shared", TypeKind.Class, CyclomaticComplexity: 5)
+                new CodeNode("ProjA::Shared.Foo", "Foo", "Shared.Foo", NodeKind.Type, "ProjA") { Namespace = "Shared", TypeKind = TypeKind.Class, CyclomaticComplexity = 5 },
+                new CodeNode("ProjB::Shared.Foo", "Foo", "Shared.Foo", NodeKind.Type, "ProjB") { Namespace = "Shared", TypeKind = TypeKind.Class, CyclomaticComplexity = 5 }
             ], []);
             var hsReport = analyzer.GetHotspots(colGraph, "complexity", null, NodeKind.Type, 10);
             var hsJson = System.Text.Json.JsonSerializer.Serialize(McpResponseFormatter.FormatHotspots(colGraph, hsReport, 0, 10, null, false));
@@ -809,11 +871,10 @@ public sealed class EvaluationAuditAndParityTests
             Directory.CreateDirectory(outsideDir);
             File.WriteAllText(Path.Combine(workspaceDir, "not-json.txt"), "root:x:0:0");
 
-            var stubGraph = new CodeGraph(
-                workspaceDir,
-                [new CodeNode("Ws.Svc", "Svc", "Ws.Svc", NodeKind.Type, "Ws", "Ws", TypeKind.Class)],
-                [],
-                [new ArchLens.Model.ProjectInfo("Ws", "Ws.csproj", "net10.0", [], [], 1, 1)]);
+            var stubGraph = new CodeGraph(workspaceDir, [new CodeNode("Ws.Svc", "Svc", "Ws.Svc", NodeKind.Type, "Ws") { Namespace = "Ws", TypeKind = TypeKind.Class }], [], new CodeGraphOptions
+            {
+                Projects = [new ArchLens.Model.ProjectInfo("Ws", "Ws.csproj", "net10.0", [], [], 1, 1)]
+            });
             var sessions = new WorkspaceSessionManager([new StubGraphExtractor(stubGraph)]);
             var tools = new ArchLensTools(sessions, new ArchitectureAnalyzerService(), new GraphSqlQueryEngine(), [new YamlRuleSetProvider()]);
 
@@ -854,18 +915,28 @@ public sealed class EvaluationAuditAndParityTests
 
             // 3. DeadCodeAnalyzer --profile auto classifies Benchmarks and tools/* executables as auxiliary
             var analyzer = new ArchitectureAnalyzerService();
-            var libNode = new CodeNode("project:MyLib", "MyLib", "MyLib", NodeKind.Project, "MyLib",
-                Location: new SourceLocation("src/MyLib/MyLib.csproj", 1, 1),
-                Metadata: new Dictionary<string, string> { ["outputKind"] = "DynamicallyLinkedLibrary" });
-            var benchNode = new CodeNode("project:Benchmarks", "Benchmarks", "Benchmarks", NodeKind.Project, "Benchmarks",
-                Location: new SourceLocation("src/Benchmarks/Benchmarks.csproj", 1, 1),
-                Metadata: new Dictionary<string, string> { ["outputKind"] = "ConsoleApplication" });
-            var toolNode = new CodeNode("project:MyTool", "MyTool", "MyTool", NodeKind.Project, "MyTool",
-                Location: new SourceLocation("tools/MyTool/MyTool.csproj", 1, 1),
-                Metadata: new Dictionary<string, string> { ["outputKind"] = "ConsoleApplication" });
-            var pubApi = new CodeNode("MyLib.PublicApi", "PublicApi", "MyLib.PublicApi", NodeKind.Type, "MyLib", "MyLib",
-                TypeKind.Class, AccessibilityKind.Public,
-                Metadata: new Dictionary<string, string> { ["outputKind"] = "DynamicallyLinkedLibrary" });
+            var libNode = new CodeNode("project:MyLib", "MyLib", "MyLib", NodeKind.Project, "MyLib")
+            {
+                Location = new SourceLocation("src/MyLib/MyLib.csproj", 1, 1),
+                Metadata = new Dictionary<string, string> { ["outputKind"] = "DynamicallyLinkedLibrary" }
+            };
+            var benchNode = new CodeNode("project:Benchmarks", "Benchmarks", "Benchmarks", NodeKind.Project, "Benchmarks")
+            {
+                Location = new SourceLocation("src/Benchmarks/Benchmarks.csproj", 1, 1),
+                Metadata = new Dictionary<string, string> { ["outputKind"] = "ConsoleApplication" }
+            };
+            var toolNode = new CodeNode("project:MyTool", "MyTool", "MyTool", NodeKind.Project, "MyTool")
+            {
+                Location = new SourceLocation("tools/MyTool/MyTool.csproj", 1, 1),
+                Metadata = new Dictionary<string, string> { ["outputKind"] = "ConsoleApplication" }
+            };
+            var pubApi = new CodeNode("MyLib.PublicApi", "PublicApi", "MyLib.PublicApi", NodeKind.Type, "MyLib")
+            {
+                Namespace = "MyLib",
+                TypeKind = TypeKind.Class,
+                Accessibility = AccessibilityKind.Public,
+                Metadata = new Dictionary<string, string> { ["outputKind"] = "DynamicallyLinkedLibrary" }
+            };
             var autoGraph = new CodeGraph(tempDir, [libNode, benchNode, toolNode, pubApi], []);
             var autoReport = analyzer.AnalyzeDeadCode(autoGraph, NodeKind.Type, profile: "auto");
             Assert.Equal("lib", autoReport.Profile);
@@ -1182,14 +1253,13 @@ public sealed class EvaluationAuditAndParityTests
                 rules: []
                 """);
 
-            var stubGraph = new CodeGraph(
-                wsDir,
-                [
-                    new CodeNode("Ws.ExcludedType", "ExcludedType", "Ws.ExcludedType", NodeKind.Type, "Ws", "Ws", TypeKind.Class, AccessibilityKind.Internal),
-                    new CodeNode("Ws.LiveType", "LiveType", "Ws.LiveType", NodeKind.Type, "Ws", "Ws", TypeKind.Class, AccessibilityKind.Public)
-                ],
-                [],
-                [new ArchLens.Model.ProjectInfo("Ws", "Ws.csproj", "net10.0", [], [], 2, 1)]);
+            var stubGraph = new CodeGraph(wsDir, [
+                    new CodeNode("Ws.ExcludedType", "ExcludedType", "Ws.ExcludedType", NodeKind.Type, "Ws") { Namespace = "Ws", TypeKind = TypeKind.Class },
+                    new CodeNode("Ws.LiveType", "LiveType", "Ws.LiveType", NodeKind.Type, "Ws") { Namespace = "Ws", TypeKind = TypeKind.Class, Accessibility = AccessibilityKind.Public }
+                ], [], new CodeGraphOptions
+            {
+                Projects = [new ArchLens.Model.ProjectInfo("Ws", "Ws.csproj", "net10.0", [], [], 2, 1)]
+            });
             var sessions = new WorkspaceSessionManager([new StubGraphExtractor(stubGraph)]);
             var tools = new ArchLensTools(sessions, new ArchitectureAnalyzerService(), new GraphSqlQueryEngine(), [new YamlRuleSetProvider()]);
 

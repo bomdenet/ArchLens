@@ -792,16 +792,19 @@ internal static class RoslynGraphFinalizer
             rootDir,
             accumulation.Nodes,
             accumulation.Edges,
-            accumulation.Projects,
-            diagnostics,
-            accumulation.DiRegistrations,
-            accumulation.AnalyzerDiagnostics,
-            loadStatus: loadStatus,
-            excludedTestProjectCount: excludedTestProjectCount,
-            methodsIncluded: options.IncludeMethods,
-            analyzersLoadedCount: analyzersLoadedCount,
-            availableAnalyzerCategories: availableAnalyzerCategories,
-            externalDependencies: accumulation.ExternalDependencies);
+            new CodeGraphOptions
+            {
+                Projects = accumulation.Projects,
+                Diagnostics = diagnostics,
+                DiRegistrations = accumulation.DiRegistrations,
+                AnalyzerDiagnostics = accumulation.AnalyzerDiagnostics,
+                LoadStatus = loadStatus,
+                ExcludedTestProjectCount = excludedTestProjectCount,
+                MethodsIncluded = options.IncludeMethods,
+                AnalyzersLoadedCount = analyzersLoadedCount,
+                AvailableAnalyzerCategories = availableAnalyzerCategories,
+                ExternalDependencies = accumulation.ExternalDependencies
+            });
     }
 
     private static bool ShouldAttachIncrementalRawBundle(

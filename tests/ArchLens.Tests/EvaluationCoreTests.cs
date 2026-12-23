@@ -286,12 +286,21 @@ public sealed class EvaluationCoreTests
     {
         var nodes = new List<CodeNode>
         {
-            new("App.ISettings", "ISettings", "App.ISettings", NodeKind.Type, "App", "App", TypeKind.Interface),
-            new("App.SettingsImpl", "SettingsImpl", "App.SettingsImpl", NodeKind.Type, "App", "App", TypeKind.Class),
-            new("App.RealConsumer", "RealConsumer", "App.RealConsumer", NodeKind.Type, "App", "App", TypeKind.Class),
-            new("App.ServiceCollectionExtensions", "ServiceCollectionExtensions", "App.ServiceCollectionExtensions", NodeKind.Type, "App", "App", TypeKind.Class, IsStatic: true),
-            new("App.Tests.Support.FakeSettings", "FakeSettings", "App.Tests.Support.FakeSettings", NodeKind.Type, "App.Tests.Support", "App.Tests.Support", TypeKind.Class,
-                Metadata: new Dictionary<string, string> { ["isTestSupportProject"] = "true" })
+            new CodeNode("App.ISettings", "ISettings", "App.ISettings", NodeKind.Type, "App") { Namespace = "App", TypeKind = TypeKind.Interface },
+            new CodeNode("App.SettingsImpl", "SettingsImpl", "App.SettingsImpl", NodeKind.Type, "App") { Namespace = "App", TypeKind = TypeKind.Class },
+            new CodeNode("App.RealConsumer", "RealConsumer", "App.RealConsumer", NodeKind.Type, "App") { Namespace = "App", TypeKind = TypeKind.Class },
+            new CodeNode("App.ServiceCollectionExtensions", "ServiceCollectionExtensions", "App.ServiceCollectionExtensions", NodeKind.Type, "App")
+            {
+                Namespace = "App",
+                TypeKind = TypeKind.Class,
+                IsStatic = true
+            },
+            new CodeNode("App.Tests.Support.FakeSettings", "FakeSettings", "App.Tests.Support.FakeSettings", NodeKind.Type, "App.Tests.Support")
+            {
+                Namespace = "App.Tests.Support",
+                TypeKind = TypeKind.Class,
+                Metadata = new Dictionary<string, string> { ["isTestSupportProject"] = "true" }
+            }
         };
 
         var edges = new List<DependencyEdge>
@@ -307,7 +316,7 @@ public sealed class EvaluationCoreTests
             new("App.ISettings", "App.SettingsImpl", ServiceLifetimeKind.Singleton, "App.ServiceCollectionExtensions", ProjectName: "App")
         };
 
-        var graph = new CodeGraph("C:/repo", nodes, edges, diRegistrations: diRegs);
+        var graph = new CodeGraph("C:/repo", nodes, edges, new CodeGraphOptions { DiRegistrations = diRegs });
         var analyzer = new ArchitectureAnalyzerService();
 
         // Default: excludes DI registration and test-support project
@@ -404,16 +413,37 @@ public sealed class EvaluationCoreTests
     {
         var nodes = new List<CodeNode>
         {
-            new("MyApp.Migrations.InitialCreate", "InitialCreate", "MyApp.Migrations.InitialCreate", NodeKind.Type, "Infra", "MyApp.Migrations", TypeKind.Class,
-                Lcom4: 5, CyclomaticComplexity: 40, Location: new SourceLocation("Migrations/InitialCreate.cs", 1, 1),
-                Metadata: new Dictionary<string, string> { ["isMigration"] = "true", ["maxMethodComplexity"] = "40" }),
-            new("MyApp.Infra.AppDbContext", "AppDbContext", "MyApp.Infra.AppDbContext", NodeKind.Type, "Infra", "MyApp.Infra", TypeKind.Class,
-                Lcom4: 6, Metadata: new Dictionary<string, string> { ["isDbContext"] = "true" }),
-            new("MyApp.Domain.Order", "Order", "MyApp.Domain.Order", NodeKind.Type, "Domain", "MyApp.Domain", TypeKind.Class,
-                Lcom4: 4, CyclomaticComplexity: 36, CognitiveComplexity: 35,
-                Metadata: new Dictionary<string, string> { ["maxMethodComplexity"] = "36", ["maxMethodCognitiveComplexity"] = "35" }),
-            new("MyApp.App.Service", "Service", "MyApp.App.Service", NodeKind.Type, "App", "MyApp.App", TypeKind.Class,
-                Location: new SourceLocation("App/Service.cs", 10, 1))
+            new CodeNode("MyApp.Migrations.InitialCreate", "InitialCreate", "MyApp.Migrations.InitialCreate", NodeKind.Type, "Infra")
+            {
+                Namespace = "MyApp.Migrations",
+                TypeKind = TypeKind.Class,
+                Location = new SourceLocation("Migrations/InitialCreate.cs", 1, 1),
+                CyclomaticComplexity = 40,
+                Metadata = new Dictionary<string, string> { ["isMigration"] = "true", ["maxMethodComplexity"] = "40" },
+                Lcom4 = 5
+            },
+            new CodeNode("MyApp.Infra.AppDbContext", "AppDbContext", "MyApp.Infra.AppDbContext", NodeKind.Type, "Infra")
+            {
+                Namespace = "MyApp.Infra",
+                TypeKind = TypeKind.Class,
+                Metadata = new Dictionary<string, string> { ["isDbContext"] = "true" },
+                Lcom4 = 6
+            },
+            new CodeNode("MyApp.Domain.Order", "Order", "MyApp.Domain.Order", NodeKind.Type, "Domain")
+            {
+                Namespace = "MyApp.Domain",
+                TypeKind = TypeKind.Class,
+                CyclomaticComplexity = 36,
+                Metadata = new Dictionary<string, string> { ["maxMethodComplexity"] = "36", ["maxMethodCognitiveComplexity"] = "35" },
+                CognitiveComplexity = 35,
+                Lcom4 = 4
+            },
+            new CodeNode("MyApp.App.Service", "Service", "MyApp.App.Service", NodeKind.Type, "App")
+            {
+                Namespace = "MyApp.App",
+                TypeKind = TypeKind.Class,
+                Location = new SourceLocation("App/Service.cs", 10, 1)
+            }
         };
 
         var edges = new List<DependencyEdge>
@@ -463,8 +493,13 @@ public sealed class EvaluationCoreTests
 
         var nodes = new List<CodeNode>
         {
-            new("CleanProj.Big", "Big", "CleanProj.Big", NodeKind.Type, "CleanProj", "CleanProj", TypeKind.Class, Lcom4: 5),
-            new("BrokenProj.Incomplete", "Incomplete", "BrokenProj.Incomplete", NodeKind.Type, "BrokenProj", "BrokenProj", TypeKind.Class, Lcom4: 5)
+            new CodeNode("CleanProj.Big", "Big", "CleanProj.Big", NodeKind.Type, "CleanProj") { Namespace = "CleanProj", TypeKind = TypeKind.Class, Lcom4 = 5 },
+            new CodeNode("BrokenProj.Incomplete", "Incomplete", "BrokenProj.Incomplete", NodeKind.Type, "BrokenProj")
+            {
+                Namespace = "BrokenProj",
+                TypeKind = TypeKind.Class,
+                Lcom4 = 5
+            }
         };
 
         var diags = new List<AnalyzerDiagnostic>
@@ -474,7 +509,7 @@ public sealed class EvaluationCoreTests
             new("CA1001", "Disposable field", "Design", RuleSeverity.Error, "Own disposable", new SourceLocation("Broken.cs", 3, 1), "BrokenProj")
         };
 
-        var graph = new CodeGraph("C:/repo", nodes, [], analyzerDiagnostics: diags, loadStatus: loadStatus);
+        var graph = new CodeGraph("C:/repo", nodes, [], new CodeGraphOptions { AnalyzerDiagnostics = diags, LoadStatus = loadStatus });
         var analyzer = new ArchitectureAnalyzerService();
 
         // CheckRules skips degraded project's violation by default and reports skippedDegradedProjects
@@ -485,7 +520,7 @@ public sealed class EvaluationCoreTests
 
         // A degraded project with no violations is still reported as excluded: an empty result
         // must never look like a clean pass.
-        var emptyDegradedGraph = new CodeGraph("C:/repo", [], [], loadStatus: loadStatus);
+        var emptyDegradedGraph = new CodeGraph("C:/repo", [], [], new CodeGraphOptions { LoadStatus = loadStatus });
         var emptyDegradedReport = analyzer.CheckRules(
             emptyDegradedGraph,
             [new NoCyclesRule("CYC", "No cycles", "", RuleSeverity.Error, NodeKind.Namespace)]);
@@ -516,7 +551,7 @@ public sealed class EvaluationCoreTests
     [Fact]
     public void Arch09_SqlQuerySupportsSchemaInfoTableAndHelpfulErrorHints()
     {
-        var graph = new CodeGraph("C:/repo", [new CodeNode("A.Foo", "Foo", "A.Foo", NodeKind.Type, "A", "A", TypeKind.Class)], []);
+        var graph = new CodeGraph("C:/repo", [new CodeNode("A.Foo", "Foo", "A.Foo", NodeKind.Type, "A") { Namespace = "A", TypeKind = TypeKind.Class }], []);
         var engine = new GraphSqlQueryEngine();
 
         // 1. schema_info table replaces PRAGMA table_info
@@ -582,13 +617,17 @@ public sealed class EvaluationCoreTests
     {
         var nodes = new List<CodeNode>
         {
-            new("Dream.Ai.Service", "Service", "Dream.Ai.Service", NodeKind.Type, "Dream.Ai", "Dream.Ai", TypeKind.Class),
-            new("Dream.Ai.Abstractions.IContract", "IContract", "Dream.Ai.Abstractions.IContract", NodeKind.Type, "Dream.Ai", "Dream.Ai.Abstractions", TypeKind.Interface),
-            new("Dream.Ai.Internal.Helper", "Helper", "Dream.Ai.Internal.Helper", NodeKind.Type, "Dream.Ai", "Dream.Ai.Internal", TypeKind.Class),
-            new("App.Data.Ctx", "Ctx", "App.Data.Ctx", NodeKind.Type, "App.Data", "App.Data", TypeKind.Class),
-            new("App.Data.Migrations.Init", "Init", "App.Data.Migrations.Init", NodeKind.Type, "App.Data", "App.Data.Migrations", TypeKind.Class),
-            new("App.Orders.OrderSvc", "OrderSvc", "App.Orders.OrderSvc", NodeKind.Type, "App.Orders", "App.Orders", TypeKind.Class),
-            new("App.Billing.InvoiceSvc", "InvoiceSvc", "App.Billing.InvoiceSvc", NodeKind.Type, "App.Billing", "App.Billing", TypeKind.Class)
+            new CodeNode("Dream.Ai.Service", "Service", "Dream.Ai.Service", NodeKind.Type, "Dream.Ai") { Namespace = "Dream.Ai", TypeKind = TypeKind.Class },
+            new CodeNode("Dream.Ai.Abstractions.IContract", "IContract", "Dream.Ai.Abstractions.IContract", NodeKind.Type, "Dream.Ai")
+            {
+                Namespace = "Dream.Ai.Abstractions",
+                TypeKind = TypeKind.Interface
+            },
+            new CodeNode("Dream.Ai.Internal.Helper", "Helper", "Dream.Ai.Internal.Helper", NodeKind.Type, "Dream.Ai") { Namespace = "Dream.Ai.Internal", TypeKind = TypeKind.Class },
+            new CodeNode("App.Data.Ctx", "Ctx", "App.Data.Ctx", NodeKind.Type, "App.Data") { Namespace = "App.Data", TypeKind = TypeKind.Class },
+            new CodeNode("App.Data.Migrations.Init", "Init", "App.Data.Migrations.Init", NodeKind.Type, "App.Data") { Namespace = "App.Data.Migrations", TypeKind = TypeKind.Class },
+            new CodeNode("App.Orders.OrderSvc", "OrderSvc", "App.Orders.OrderSvc", NodeKind.Type, "App.Orders") { Namespace = "App.Orders", TypeKind = TypeKind.Class },
+            new CodeNode("App.Billing.InvoiceSvc", "InvoiceSvc", "App.Billing.InvoiceSvc", NodeKind.Type, "App.Billing") { Namespace = "App.Billing", TypeKind = TypeKind.Class }
         };
         var edges = new List<DependencyEdge>
         {
@@ -646,7 +685,7 @@ public sealed class EvaluationCoreTests
     {
         var analyzer = new ArchitectureAnalyzerService();
 
-        var zeroGraph = new CodeGraph("C:/repo", [], [], analyzersLoadedCount: 0);
+        var zeroGraph = new CodeGraph("C:/repo", [], [], new CodeGraphOptions { AnalyzersLoadedCount = 0 });
         var zeroReport = analyzer.GetAnalyzerDiagnostics(zeroGraph, minSeverity: RuleSeverity.Warning);
         Assert.Equal(0, zeroReport.AnalyzersLoaded);
         Assert.Equal(0, zeroReport.TotalDiagnostics);
@@ -659,7 +698,7 @@ public sealed class EvaluationCoreTests
             new("CA1825", "Avoid array alloc", "Performance", RuleSeverity.Info, "Use Array.Empty", new SourceLocation("B.cs", 2, 1), "App"),
             new("CA2000", "Dispose objects", "Design", RuleSeverity.Warning, "Dispose", new SourceLocation("C.cs", 3, 1), "App")
         };
-        var loadedGraph = new CodeGraph("C:/repo", [], [], analyzerDiagnostics: diags, analyzersLoadedCount: 4);
+        var loadedGraph = new CodeGraph("C:/repo", [], [], new CodeGraphOptions { AnalyzerDiagnostics = diags, AnalyzersLoadedCount = 4 });
         var warnReport = analyzer.GetAnalyzerDiagnostics(loadedGraph, categories: ["all"], minSeverity: RuleSeverity.Warning);
 
         Assert.Equal(4, warnReport.AnalyzersLoaded);
@@ -674,17 +713,29 @@ public sealed class EvaluationCoreTests
     {
         var nodes = new List<CodeNode>
         {
-            new("App.ShellHost", "ShellHost", "App.ShellHost", NodeKind.Type, "App", "App", TypeKind.Class,
-                LineCount: 2152, CyclomaticComplexity: 382, Lcom4: 1),
-            new("App.SmallHelper", "SmallHelper", "App.SmallHelper", NodeKind.Type, "App", "App", TypeKind.Class,
-                LineCount: 40, CyclomaticComplexity: 5, Lcom4: 1)
+            new CodeNode("App.ShellHost", "ShellHost", "App.ShellHost", NodeKind.Type, "App")
+            {
+                Namespace = "App",
+                TypeKind = TypeKind.Class,
+                LineCount = 2152,
+                CyclomaticComplexity = 382,
+                Lcom4 = 1
+            },
+            new CodeNode("App.SmallHelper", "SmallHelper", "App.SmallHelper", NodeKind.Type, "App")
+            {
+                Namespace = "App",
+                TypeKind = TypeKind.Class,
+                LineCount = 40,
+                CyclomaticComplexity = 5,
+                Lcom4 = 1
+            }
         };
 
         var edges = new List<DependencyEdge>();
         for (var i = 0; i < 25; i++)
         {
             var depId = $"App.Dep{i}";
-            nodes.Add(new CodeNode(depId, $"Dep{i}", depId, NodeKind.Type, "App", "App", TypeKind.Class, LineCount: 10));
+            nodes.Add(new CodeNode(depId, $"Dep{i}", depId, NodeKind.Type, "App") { Namespace = "App", TypeKind = TypeKind.Class, LineCount = 10 });
             edges.Add(new DependencyEdge("App.ShellHost", depId, DependencyKind.TypeReference));
         }
 
@@ -721,13 +772,26 @@ public sealed class EvaluationCoreTests
 
         var nodes = new List<CodeNode>
         {
-            new("MyApp.Core.Order", "Order", "MyApp.Core.Order", NodeKind.Type, "MyApp.Core", "MyApp.Core", TypeKind.Class, AccessibilityKind.Internal,
-                Metadata: new Dictionary<string, string> { ["outputKind"] = "DynamicallyLinkedLibrary" }),
-            new("MyApp.Data.OrderRepo", "OrderRepo", "MyApp.Data.OrderRepo", NodeKind.Type, "MyApp.Data", "MyApp.Data", TypeKind.Class, AccessibilityKind.Internal,
-                Metadata: new Dictionary<string, string> { ["outputKind"] = "DynamicallyLinkedLibrary" }),
-            new("MyApp.Data.Migrations.Init", "Init", "MyApp.Data.Migrations.Init", NodeKind.Type, "MyApp.Data", "MyApp.Data.Migrations", TypeKind.Class,
-                LineCount: 800, CyclomaticComplexity: 10,
-                Metadata: new Dictionary<string, string> { ["isMigration"] = "true" })
+            new CodeNode("MyApp.Core.Order", "Order", "MyApp.Core.Order", NodeKind.Type, "MyApp.Core")
+            {
+                Namespace = "MyApp.Core",
+                TypeKind = TypeKind.Class,
+                Metadata = new Dictionary<string, string> { ["outputKind"] = "DynamicallyLinkedLibrary" }
+            },
+            new CodeNode("MyApp.Data.OrderRepo", "OrderRepo", "MyApp.Data.OrderRepo", NodeKind.Type, "MyApp.Data")
+            {
+                Namespace = "MyApp.Data",
+                TypeKind = TypeKind.Class,
+                Metadata = new Dictionary<string, string> { ["outputKind"] = "DynamicallyLinkedLibrary" }
+            },
+            new CodeNode("MyApp.Data.Migrations.Init", "Init", "MyApp.Data.Migrations.Init", NodeKind.Type, "MyApp.Data")
+            {
+                Namespace = "MyApp.Data.Migrations",
+                TypeKind = TypeKind.Class,
+                LineCount = 800,
+                CyclomaticComplexity = 10,
+                Metadata = new Dictionary<string, string> { ["isMigration"] = "true" }
+            }
         };
         var edges = new List<DependencyEdge>
         {
@@ -777,13 +841,17 @@ public sealed class EvaluationCoreTests
     {
         var nodes = new List<CodeNode>
         {
-            new("App.Core.IChatRepository", "IChatRepository", "App.Core.IChatRepository", NodeKind.Type, "App.Core", "App.Core", TypeKind.Interface)
+            new CodeNode("App.Core.IChatRepository", "IChatRepository", "App.Core.IChatRepository", NodeKind.Type, "App.Core")
+            {
+                Namespace = "App.Core",
+                TypeKind = TypeKind.Interface
+            }
         };
         var edges = new List<DependencyEdge>();
         for (var i = 0; i < 25; i++)
         {
             var consumerId = $"App.Features.Consumer{i}";
-            nodes.Add(new CodeNode(consumerId, $"Consumer{i}", consumerId, NodeKind.Type, "App.Features", "App.Features", TypeKind.Class));
+            nodes.Add(new CodeNode(consumerId, $"Consumer{i}", consumerId, NodeKind.Type, "App.Features") { Namespace = "App.Features", TypeKind = TypeKind.Class });
             edges.Add(new DependencyEdge(consumerId, "App.Core.IChatRepository", DependencyKind.FieldOrProperty));
         }
 
@@ -819,14 +887,20 @@ public sealed class EvaluationCoreTests
     {
         var nodes = new List<CodeNode>
         {
-            new("App.PartialGod", "PartialGod", "App.PartialGod", NodeKind.Type, "App", "App", TypeKind.Class,
-                LineCount: 427, CyclomaticComplexity: 85, Lcom4: 1)
+            new CodeNode("App.PartialGod", "PartialGod", "App.PartialGod", NodeKind.Type, "App")
+            {
+                Namespace = "App",
+                TypeKind = TypeKind.Class,
+                LineCount = 427,
+                CyclomaticComplexity = 85,
+                Lcom4 = 1
+            }
         };
         var edges = new List<DependencyEdge>();
         for (var i = 0; i < 25; i++)
         {
             var depId = $"App.Dep{i}";
-            nodes.Add(new CodeNode(depId, $"Dep{i}", depId, NodeKind.Type, "App", "App", TypeKind.Class, LineCount: 10));
+            nodes.Add(new CodeNode(depId, $"Dep{i}", depId, NodeKind.Type, "App") { Namespace = "App", TypeKind = TypeKind.Class, LineCount = 10 });
             edges.Add(new DependencyEdge("App.PartialGod", depId, DependencyKind.TypeReference));
         }
 
@@ -849,12 +923,16 @@ public sealed class EvaluationCoreTests
     {
         var nodes = new List<CodeNode>
         {
-            new("Dream.Ai.Orchestrator", "Orchestrator", "Dream.Ai.Orchestrator", NodeKind.Type, "Dream.Ai", "Dream.Ai", TypeKind.Class),
-            new("Dream.Ai.Abstractions.IModel", "IModel", "Dream.Ai.Abstractions.IModel", NodeKind.Type, "Dream.Ai", "Dream.Ai.Abstractions", TypeKind.Interface),
-            new("App.Data.Ctx", "Ctx", "App.Data.Ctx", NodeKind.Type, "App.Data", "App.Data", TypeKind.Class),
-            new("App.Data.Migrations.Init", "Init", "App.Data.Migrations.Init", NodeKind.Type, "App.Data", "App.Data.Migrations", TypeKind.Class),
-            new("App.Orders.OrderSvc", "OrderSvc", "App.Orders.OrderSvc", NodeKind.Type, "App", "App.Orders", TypeKind.Class),
-            new("App.Billing.InvoiceSvc", "InvoiceSvc", "App.Billing.InvoiceSvc", NodeKind.Type, "App", "App.Billing", TypeKind.Class)
+            new CodeNode("Dream.Ai.Orchestrator", "Orchestrator", "Dream.Ai.Orchestrator", NodeKind.Type, "Dream.Ai") { Namespace = "Dream.Ai", TypeKind = TypeKind.Class },
+            new CodeNode("Dream.Ai.Abstractions.IModel", "IModel", "Dream.Ai.Abstractions.IModel", NodeKind.Type, "Dream.Ai")
+            {
+                Namespace = "Dream.Ai.Abstractions",
+                TypeKind = TypeKind.Interface
+            },
+            new CodeNode("App.Data.Ctx", "Ctx", "App.Data.Ctx", NodeKind.Type, "App.Data") { Namespace = "App.Data", TypeKind = TypeKind.Class },
+            new CodeNode("App.Data.Migrations.Init", "Init", "App.Data.Migrations.Init", NodeKind.Type, "App.Data") { Namespace = "App.Data.Migrations", TypeKind = TypeKind.Class },
+            new CodeNode("App.Orders.OrderSvc", "OrderSvc", "App.Orders.OrderSvc", NodeKind.Type, "App") { Namespace = "App.Orders", TypeKind = TypeKind.Class },
+            new CodeNode("App.Billing.InvoiceSvc", "InvoiceSvc", "App.Billing.InvoiceSvc", NodeKind.Type, "App") { Namespace = "App.Billing", TypeKind = TypeKind.Class }
         };
         var edges = new List<DependencyEdge>
         {

@@ -84,26 +84,28 @@ public sealed class MetricsEngine
             peakComplexityMethodName ??= node.PeakComplexityMethodName;
             peakCognitiveMethodName ??= node.PeakCognitiveMethodName;
 
-            result[node.Id] = new NodeMetrics(
-                NodeId: node.Id,
-                Name: node.FullName,
-                Kind: NodeKind.Type,
-                AfferentCoupling: ca,
-                EfferentCoupling: ce,
-                Instability: instability,
-                Abstractness: null,
-                DistanceFromMainSequence: null,
-                CyclomaticComplexity: node.CyclomaticComplexity,
-                MaxMethodComplexity: maxMethodComplexity,
-                LineCount: node.LineCount,
-                ConstructorParameterCount: node.ConstructorParameterCount,
-                Location: node.Location,
-                CognitiveComplexity: node.CognitiveComplexity,
-                MaxMethodCognitiveComplexity: maxMethodCognitive,
-                Lcom4: node.Lcom4,
-                CustomMetrics: customByNode.GetValueOrDefault(node.Id),
-                PeakComplexityMethodName: peakComplexityMethodName,
-                PeakCognitiveMethodName: peakCognitiveMethodName);
+            result[node.Id] = new NodeMetrics
+            {
+                NodeId = node.Id,
+                Name = node.FullName,
+                Kind = NodeKind.Type,
+                AfferentCoupling = ca,
+                EfferentCoupling = ce,
+                Instability = instability,
+                Abstractness = null,
+                DistanceFromMainSequence = null,
+                CyclomaticComplexity = node.CyclomaticComplexity,
+                MaxMethodComplexity = maxMethodComplexity,
+                LineCount = node.LineCount,
+                ConstructorParameterCount = node.ConstructorParameterCount,
+                Location = node.Location,
+                CognitiveComplexity = node.CognitiveComplexity,
+                MaxMethodCognitiveComplexity = maxMethodCognitive,
+                Lcom4 = node.Lcom4,
+                CustomMetrics = customByNode.GetValueOrDefault(node.Id),
+                PeakComplexityMethodName = peakComplexityMethodName,
+                PeakCognitiveMethodName = peakCognitiveMethodName
+            };
         }
 
         return result;
@@ -421,24 +423,26 @@ public sealed class MetricsEngine
             var ca = incomingCounts.GetValueOrDefault(node.Id, 0);
             var instability = (ca + ce) == 0 ? 0.0 : Math.Round((double)ce / (ca + ce), 3);
 
-            result[node.Id] = new NodeMetrics(
-                NodeId: node.Id,
-                Name: node.FullName,
-                Kind: NodeKind.Method,
-                AfferentCoupling: ca,
-                EfferentCoupling: ce,
-                Instability: instability,
-                Abstractness: null,
-                DistanceFromMainSequence: null,
-                CyclomaticComplexity: node.CyclomaticComplexity,
-                MaxMethodComplexity: node.CyclomaticComplexity,
-                LineCount: node.LineCount,
-                ConstructorParameterCount: node.ConstructorParameterCount,
-                Location: node.Location,
-                CognitiveComplexity: node.CognitiveComplexity,
-                MaxMethodCognitiveComplexity: node.CognitiveComplexity,
-                Lcom4: 0,
-                CustomMetrics: customByNode.GetValueOrDefault(node.Id));
+            result[node.Id] = new NodeMetrics
+            {
+                NodeId = node.Id,
+                Name = node.FullName,
+                Kind = NodeKind.Method,
+                AfferentCoupling = ca,
+                EfferentCoupling = ce,
+                Instability = instability,
+                Abstractness = null,
+                DistanceFromMainSequence = null,
+                CyclomaticComplexity = node.CyclomaticComplexity,
+                MaxMethodComplexity = node.CyclomaticComplexity,
+                LineCount = node.LineCount,
+                ConstructorParameterCount = node.ConstructorParameterCount,
+                Location = node.Location,
+                CognitiveComplexity = node.CognitiveComplexity,
+                MaxMethodCognitiveComplexity = node.CognitiveComplexity,
+                Lcom4 = 0,
+                CustomMetrics = customByNode.GetValueOrDefault(node.Id)
+            };
         }
 
         return result;
@@ -479,24 +483,26 @@ public sealed class MetricsEngine
             var nsNodeId = $"ns:{ns}";
             var customMetrics = MergeNamespaceCustomMetrics(customByNode, nsNodeId, ns);
 
-            result[ns] = new NodeMetrics(
-                NodeId: nsNodeId,
-                Name: ns,
-                Kind: NodeKind.Namespace,
-                AfferentCoupling: ca,
-                EfferentCoupling: ce,
-                Instability: instability,
-                Abstractness: abstractness,
-                DistanceFromMainSequence: distance,
-                CyclomaticComplexity: totalComplexity,
-                MaxMethodComplexity: maxMethod,
-                LineCount: totalLines,
-                ConstructorParameterCount: maxCtor,
-                Location: null,
-                CognitiveComplexity: totalCognitive,
-                MaxMethodCognitiveComplexity: maxMethodCognitive,
-                Lcom4: maxLcom4,
-                CustomMetrics: customMetrics);
+            result[ns] = new NodeMetrics
+            {
+                NodeId = nsNodeId,
+                Name = ns,
+                Kind = NodeKind.Namespace,
+                AfferentCoupling = ca,
+                EfferentCoupling = ce,
+                Instability = instability,
+                Abstractness = abstractness,
+                DistanceFromMainSequence = distance,
+                CyclomaticComplexity = totalComplexity,
+                MaxMethodComplexity = maxMethod,
+                LineCount = totalLines,
+                ConstructorParameterCount = maxCtor,
+                Location = null,
+                CognitiveComplexity = totalCognitive,
+                MaxMethodCognitiveComplexity = maxMethodCognitive,
+                Lcom4 = maxLcom4,
+                CustomMetrics = customMetrics
+            };
         }
 
         return result;

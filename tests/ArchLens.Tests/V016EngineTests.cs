@@ -24,21 +24,23 @@ public sealed class V016EngineTests
         var sep = effectiveFullName.LastIndexOf('.');
         var name = sep >= 0 ? effectiveFullName[(sep + 1)..] : effectiveFullName;
         return new CodeNode(
-            Id: id,
-            Name: name,
-            FullName: effectiveFullName,
-            Kind: NodeKind.Type,
-            ProjectName: project,
-            Namespace: ns,
-            TypeKind: typeKind,
-            Accessibility: accessibility,
-            IsAbstract: isAbstract,
-            IsStatic: isStatic,
-            CyclomaticComplexity: cc,
-            CognitiveComplexity: cog,
-            Lcom4: lcom4,
-            ContainingTypeId: containingTypeId,
-            Metadata: metadata);
+            id,
+            name,
+            effectiveFullName,
+            NodeKind.Type,
+            project)
+        {
+            Namespace = ns,
+            TypeKind = typeKind,
+            Accessibility = accessibility,
+            IsAbstract = isAbstract,
+            IsStatic = isStatic,
+            CyclomaticComplexity = cc,
+            Metadata = metadata,
+            CognitiveComplexity = cog,
+            Lcom4 = lcom4,
+            ContainingTypeId = containingTypeId
+        };
     }
 
     private static CodeNode MakeMethod(
@@ -57,19 +59,21 @@ public sealed class V016EngineTests
         var suffix = signatureSuffix ?? $"{name}()";
         var id = $"{containingTypeId}.{suffix}";
         return new CodeNode(
-            Id: id,
-            Name: name,
-            FullName: id,
-            Kind: NodeKind.Method,
-            ProjectName: project,
-            Namespace: ns,
-            Accessibility: accessibility,
-            IsStatic: isStatic,
-            LineCount: lines,
-            CyclomaticComplexity: cc,
-            CognitiveComplexity: cog,
-            ContainingTypeId: containingTypeId,
-            Metadata: metadata);
+            id,
+            name,
+            id,
+            NodeKind.Method,
+            project)
+        {
+            Namespace = ns,
+            Accessibility = accessibility,
+            IsStatic = isStatic,
+            LineCount = lines,
+            CyclomaticComplexity = cc,
+            Metadata = metadata,
+            CognitiveComplexity = cog,
+            ContainingTypeId = containingTypeId
+        };
     }
 
     [Fact]
@@ -77,7 +81,15 @@ public sealed class V016EngineTests
     {
         var nodes = new List<CodeNode>
         {
-            new("proj:App", "App", "App", NodeKind.Project, "App", Metadata: new Dictionary<string, string> { ["outputKind"] = "ConsoleApplication" }),
+            new CodeNode(
+                "proj:App",
+                "App",
+                "App",
+                NodeKind.Project,
+                "App")
+            {
+                Metadata = new Dictionary<string, string> { ["outputKind"] = "ConsoleApplication" }
+            },
             MakeType("App.Program", "App", "App", metadata: new Dictionary<string, string> { ["isEntryPointMain"] = "true" }),
             MakeMethod("App.Program", "Main", "App", "App", isStatic: true, metadata: new Dictionary<string, string> { ["isEntryPointMain"] = "true" }),
 
@@ -136,7 +148,16 @@ public sealed class V016EngineTests
             new("App.ITeamWorkspace", "App.FileTeamWorkspace", ServiceLifetimeKind.Singleton)
         };
 
-        var graph = new CodeGraph("C:/repo", nodes, edges, diRegistrations: diRegs, methodsIncluded: true);
+        var graph = new CodeGraph(
+            "C:/repo",
+            nodes,
+            edges,
+            new CodeGraphOptions
+            {
+                DiRegistrations = diRegs,
+                MethodsIncluded = true
+            }
+        );
         var report = new DeadCodeAnalyzer().Analyze(graph, scope: NodeKind.Method, profile: "app");
 
         var deadIds = report.Candidates.Select(c => c.NodeId).ToHashSet(StringComparer.Ordinal);
@@ -156,11 +177,19 @@ public sealed class V016EngineTests
     {
         var nodes = new List<CodeNode>
         {
-            new("proj:App", "App", "App", NodeKind.Project, "App", Metadata: new Dictionary<string, string>
+            new CodeNode(
+                "proj:App",
+                "App",
+                "App",
+                NodeKind.Project,
+                "App")
             {
-                ["outputKind"] = "ConsoleApplication",
-                ["testReferencesScanned"] = "true"
-            }),
+                Metadata = new Dictionary<string, string>
+                {
+                    ["outputKind"] = "ConsoleApplication",
+                    ["testReferencesScanned"] = "true"
+                }
+            },
             MakeType("App.Program", "App", "App", metadata: new Dictionary<string, string> { ["isEntryPointMain"] = "true" }),
             MakeType("App.TestOnlyHelper", "App", "App", metadata: new Dictionary<string, string> { ["referencedByTests"] = "true" }),
             MakeType("App.TestOnlyTransitiveHelper", "App", "App"),
@@ -172,7 +201,15 @@ public sealed class V016EngineTests
             new("App.TestOnlyHelper", "App.TestOnlyTransitiveHelper", DependencyKind.MethodCall)
         };
 
-        var graph = new CodeGraph("C:/repo", nodes, edges, excludedTestProjectCount: 1);
+        var graph = new CodeGraph(
+            "C:/repo",
+            nodes,
+            edges,
+            new CodeGraphOptions
+            {
+                ExcludedTestProjectCount = 1
+            }
+        );
         var analyzer = new DeadCodeAnalyzer();
 
         var excludedReport = analyzer.Analyze(graph, scope: NodeKind.Type, profile: "app", includeTestOnly: false);
@@ -198,9 +235,33 @@ public sealed class V016EngineTests
     {
         var nodes = new List<CodeNode>
         {
-            new("proj:Host", "Host", "Host", NodeKind.Project, "Host", Metadata: new Dictionary<string, string> { ["outputKind"] = "ConsoleApplication" }),
-            new("proj:Sdk", "Sdk", "Sdk", NodeKind.Project, "Sdk", Metadata: new Dictionary<string, string> { ["outputKind"] = "DynamicallyLinkedLibrary", ["isReusableLibrary"] = "true" }),
-            new("proj:Internal", "Internal", "Internal", NodeKind.Project, "Internal", Metadata: new Dictionary<string, string> { ["outputKind"] = "DynamicallyLinkedLibrary" }),
+            new CodeNode(
+                "proj:Host",
+                "Host",
+                "Host",
+                NodeKind.Project,
+                "Host")
+            {
+                Metadata = new Dictionary<string, string> { ["outputKind"] = "ConsoleApplication" }
+            },
+            new CodeNode(
+                "proj:Sdk",
+                "Sdk",
+                "Sdk",
+                NodeKind.Project,
+                "Sdk")
+            {
+                Metadata = new Dictionary<string, string> { ["outputKind"] = "DynamicallyLinkedLibrary", ["isReusableLibrary"] = "true" }
+            },
+            new CodeNode(
+                "proj:Internal",
+                "Internal",
+                "Internal",
+                NodeKind.Project,
+                "Internal")
+            {
+                Metadata = new Dictionary<string, string> { ["outputKind"] = "DynamicallyLinkedLibrary" }
+            },
 
             MakeType("Host.Program", "Host", "Host", metadata: new Dictionary<string, string> { ["isEntryPointMain"] = "true", ["outputKind"] = "ConsoleApplication" }),
             MakeType("Sdk.PublicContract", "Sdk", "Sdk", accessibility: AccessibilityKind.Public,
@@ -277,7 +338,15 @@ public sealed class V016EngineTests
                 metadata: new Dictionary<string, string> { ["attributes"] = "BeforeTestRun" })
         };
 
-        var graph = new CodeGraph("C:/repo", nodes, [], methodsIncluded: true);
+        var graph = new CodeGraph(
+            "C:/repo",
+            nodes,
+            [],
+            new CodeGraphOptions
+            {
+                MethodsIncluded = true
+            }
+        );
         var analyzer = new DeadCodeAnalyzer();
 
         var typeDead = analyzer.Analyze(graph, NodeKind.Type, profile: "app").Candidates.Select(c => c.NodeId).ToHashSet(StringComparer.Ordinal);
@@ -310,7 +379,7 @@ public sealed class V016EngineTests
             MakeType("Dapper.StrongName::Dapper.SqlMapper", "Dapper", "Dapper.StrongName", fullName: "Dapper.SqlMapper")
         };
 
-        var graph = new CodeGraph("C:/repo", nodes, [], excludedTestProjectCount: 0);
+        var graph = new CodeGraph("C:/repo", nodes, []);
         var report = new DeadCodeAnalyzer().Analyze(graph, NodeKind.Type, profile: "app", testsExcluded: true);
 
         Assert.True(report.Note is null || !report.Note.Contains("Test projects are excluded by default", StringComparison.Ordinal));
@@ -486,7 +555,15 @@ public sealed class V016EngineTests
             new("App.CoreService", "App.CoreService", ServiceLifetimeKind.Singleton, RegisteredByTypeId: "App.DiRegistrar")
         };
 
-        var graph = new CodeGraph("C:/repo", nodes, edges, diRegistrations: regs);
+        var graph = new CodeGraph(
+            "C:/repo",
+            nodes,
+            edges,
+            new CodeGraphOptions
+            {
+                DiRegistrations = regs
+            }
+        );
         var result = ImpactAnalyzer.Analyze(graph, nodes[0], maxItems: 3);
 
         Assert.True(result.Truncated);
@@ -522,7 +599,15 @@ public sealed class V016EngineTests
         {
             new("App.GodClass.RenderReport()", "App.GodClass.FormatHeader()", DependencyKind.MethodCall)
         };
-        var graph = new CodeGraph("C:/repo", nodes, edges, methodsIncluded: true);
+        var graph = new CodeGraph(
+            "C:/repo",
+            nodes,
+            edges,
+            new CodeGraphOptions
+            {
+                MethodsIncluded = true
+            }
+        );
 
         var metrics = new MetricsEngine().CalculateTypeMetrics(graph)["App.GodClass"];
         Assert.Equal("ParseOrders", metrics.PeakComplexityMethodName);

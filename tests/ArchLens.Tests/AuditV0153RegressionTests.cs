@@ -277,27 +277,77 @@ public sealed class AuditV0153RegressionTests
         var nodes = new[]
         {
             new CodeNode("project:App", "App", "App", NodeKind.Project, "App"),
-            new CodeNode("App.ScopedDep", "ScopedDep", "App.ScopedDep", NodeKind.Type, "App", "App", TypeKind.Class, AccessibilityKind.Public),
-            new CodeNode("App.Wrapper<T>", "Wrapper", "App.Wrapper<T>", NodeKind.Type, "App", "App", TypeKind.Class, AccessibilityKind.Public,
-                Metadata: new Dictionary<string, string> { ["ctorParamTypes"] = "T" }),
-            new CodeNode("App.ISvc", "ISvc", "App.ISvc", NodeKind.Type, "App", "App", TypeKind.Interface, AccessibilityKind.Public),
-            new CodeNode("App.SafeImpl", "SafeImpl", "App.SafeImpl", NodeKind.Type, "App", "App", TypeKind.Class, AccessibilityKind.Public),
-            new CodeNode("App.BadImpl", "BadImpl", "App.BadImpl", NodeKind.Type, "App", "App", TypeKind.Class, AccessibilityKind.Public,
-                Metadata: new Dictionary<string, string> { ["ctorParamTypes"] = "App.ScopedDep" }),
-            new CodeNode("App.IRepo<T>", "IRepo", "App.IRepo<T>", NodeKind.Type, "App", "App", TypeKind.Interface, AccessibilityKind.Public),
-            new CodeNode("App.ClosedRepo", "ClosedRepo", "App.ClosedRepo", NodeKind.Type, "App", "App", TypeKind.Class, AccessibilityKind.Public),
-            new CodeNode("App.OpenRepo<T>", "OpenRepo", "App.OpenRepo<T>", NodeKind.Type, "App", "App", TypeKind.Class, AccessibilityKind.Public,
-                Metadata: new Dictionary<string, string> { ["ctorParamTypes"] = "App.ScopedDep" }),
-            new CodeNode("App.Order", "Order", "App.Order", NodeKind.Type, "App", "App", TypeKind.Class, AccessibilityKind.Public),
-            new CodeNode("App.MultiConsumer", "MultiConsumer", "App.MultiConsumer", NodeKind.Type, "App", "App", TypeKind.Class, AccessibilityKind.Public,
-                Metadata: new Dictionary<string, string> { ["ctorParamTypes"] = "many:App.IRepo<App.Order>" }),
-            new CodeNode("App.KeyedConsumer", "KeyedConsumer", "App.KeyedConsumer", NodeKind.Type, "App", "App", TypeKind.Class, AccessibilityKind.Public,
-                Metadata: new Dictionary<string, string> { ["ctorParamTypes"] = "key:\"k1\"|App.ISvc;key:\"k2\"|App.ISvc" }),
-            new CodeNode("App.BranchFallback", "BranchFallback", "App.BranchFallback", NodeKind.Type, "App", "App", TypeKind.Class, AccessibilityKind.Public,
-                Metadata: new Dictionary<string, string> { ["ctorParamTypes"] = "App.ScopedDep" }),
-            new CodeNode("App.IBranchSvc", "IBranchSvc", "App.IBranchSvc", NodeKind.Type, "App", "App", TypeKind.Interface, AccessibilityKind.Public),
-            new CodeNode("App.BranchConsumer", "BranchConsumer", "App.BranchConsumer", NodeKind.Type, "App", "App", TypeKind.Class, AccessibilityKind.Public,
-                Metadata: new Dictionary<string, string> { ["ctorParamTypes"] = "App.IBranchSvc" })
+            new CodeNode("App.ScopedDep", "ScopedDep", "App.ScopedDep", NodeKind.Type, "App")
+            {
+                Namespace = "App",
+                TypeKind = TypeKind.Class,
+                Accessibility = AccessibilityKind.Public
+            },
+            new CodeNode("App.Wrapper<T>", "Wrapper", "App.Wrapper<T>", NodeKind.Type, "App")
+            {
+                Namespace = "App",
+                TypeKind = TypeKind.Class,
+                Accessibility = AccessibilityKind.Public,
+                Metadata = new Dictionary<string, string> { ["ctorParamTypes"] = "T" }
+            },
+            new CodeNode("App.ISvc", "ISvc", "App.ISvc", NodeKind.Type, "App") { Namespace = "App", TypeKind = TypeKind.Interface, Accessibility = AccessibilityKind.Public },
+            new CodeNode("App.SafeImpl", "SafeImpl", "App.SafeImpl", NodeKind.Type, "App") { Namespace = "App", TypeKind = TypeKind.Class, Accessibility = AccessibilityKind.Public },
+            new CodeNode("App.BadImpl", "BadImpl", "App.BadImpl", NodeKind.Type, "App")
+            {
+                Namespace = "App",
+                TypeKind = TypeKind.Class,
+                Accessibility = AccessibilityKind.Public,
+                Metadata = new Dictionary<string, string> { ["ctorParamTypes"] = "App.ScopedDep" }
+            },
+            new CodeNode("App.IRepo<T>", "IRepo", "App.IRepo<T>", NodeKind.Type, "App") { Namespace = "App", TypeKind = TypeKind.Interface, Accessibility = AccessibilityKind.Public },
+            new CodeNode("App.ClosedRepo", "ClosedRepo", "App.ClosedRepo", NodeKind.Type, "App")
+            {
+                Namespace = "App",
+                TypeKind = TypeKind.Class,
+                Accessibility = AccessibilityKind.Public
+            },
+            new CodeNode("App.OpenRepo<T>", "OpenRepo", "App.OpenRepo<T>", NodeKind.Type, "App")
+            {
+                Namespace = "App",
+                TypeKind = TypeKind.Class,
+                Accessibility = AccessibilityKind.Public,
+                Metadata = new Dictionary<string, string> { ["ctorParamTypes"] = "App.ScopedDep" }
+            },
+            new CodeNode("App.Order", "Order", "App.Order", NodeKind.Type, "App") { Namespace = "App", TypeKind = TypeKind.Class, Accessibility = AccessibilityKind.Public },
+            new CodeNode("App.MultiConsumer", "MultiConsumer", "App.MultiConsumer", NodeKind.Type, "App")
+            {
+                Namespace = "App",
+                TypeKind = TypeKind.Class,
+                Accessibility = AccessibilityKind.Public,
+                Metadata = new Dictionary<string, string> { ["ctorParamTypes"] = "many:App.IRepo<App.Order>" }
+            },
+            new CodeNode("App.KeyedConsumer", "KeyedConsumer", "App.KeyedConsumer", NodeKind.Type, "App")
+            {
+                Namespace = "App",
+                TypeKind = TypeKind.Class,
+                Accessibility = AccessibilityKind.Public,
+                Metadata = new Dictionary<string, string> { ["ctorParamTypes"] = "key:\"k1\"|App.ISvc;key:\"k2\"|App.ISvc" }
+            },
+            new CodeNode("App.BranchFallback", "BranchFallback", "App.BranchFallback", NodeKind.Type, "App")
+            {
+                Namespace = "App",
+                TypeKind = TypeKind.Class,
+                Accessibility = AccessibilityKind.Public,
+                Metadata = new Dictionary<string, string> { ["ctorParamTypes"] = "App.ScopedDep" }
+            },
+            new CodeNode("App.IBranchSvc", "IBranchSvc", "App.IBranchSvc", NodeKind.Type, "App")
+            {
+                Namespace = "App",
+                TypeKind = TypeKind.Interface,
+                Accessibility = AccessibilityKind.Public
+            },
+            new CodeNode("App.BranchConsumer", "BranchConsumer", "App.BranchConsumer", NodeKind.Type, "App")
+            {
+                Namespace = "App",
+                TypeKind = TypeKind.Class,
+                Accessibility = AccessibilityKind.Public,
+                Metadata = new Dictionary<string, string> { ["ctorParamTypes"] = "App.IBranchSvc" }
+            }
         };
 
         var regs = new[]
@@ -320,7 +370,7 @@ public sealed class AuditV0153RegressionTests
             new DiRegistration("App.BranchConsumer", "App.BranchConsumer", ServiceLifetimeKind.Singleton, "App.Program", ProjectName: "App")
         };
 
-        var graph = new CodeGraph("/repo", nodes, [], diRegistrations: regs);
+        var graph = new CodeGraph("/repo", nodes, [], new CodeGraphOptions { DiRegistrations = regs });
         var report = DiGraphAnalyzer.Analyze(graph);
 
         Assert.Contains(report.CaptiveDependencies, c => c.ConsumerTypeId == "App.Wrapper<App.ScopedDep>" && c.DependencyTypeId == "App.ScopedDep");
@@ -336,9 +386,9 @@ public sealed class AuditV0153RegressionTests
         var globalNodes = new[]
         {
             new CodeNode("project:App", "App", "App", NodeKind.Project, "App"),
-            new CodeNode("App::(global)", "(global)", "(global)", NodeKind.Namespace, "App", "(global)"),
-            new CodeNode("Program", "Program", "Program", NodeKind.Type, "App", "(global)", TypeKind.Class, AccessibilityKind.Public),
-            new CodeNode("Helper", "Helper", "Helper", NodeKind.Type, "App", "(global)", TypeKind.Class, AccessibilityKind.Public),
+            new CodeNode("App::(global)", "(global)", "(global)", NodeKind.Namespace, "App") { Namespace = "(global)" },
+            new CodeNode("Program", "Program", "Program", NodeKind.Type, "App") { Namespace = "(global)", TypeKind = TypeKind.Class, Accessibility = AccessibilityKind.Public },
+            new CodeNode("Helper", "Helper", "Helper", NodeKind.Type, "App") { Namespace = "(global)", TypeKind = TypeKind.Class, Accessibility = AccessibilityKind.Public },
         };
         var globalEdges = new[]
         {
@@ -352,30 +402,87 @@ public sealed class AuditV0153RegressionTests
         // 2. DeadCode: explicit interface impl arity matching, type-level ack in method scope, [ModuleInitializer], [Generator], non-tool on [McpServerToolType]
         var dcNodes = new[]
         {
-            new CodeNode("project:App", "App", "App", NodeKind.Project, "App",
-                Metadata: new Dictionary<string, string> { ["outputKind"] = "ConsoleApplication" }),
-            new CodeNode("App.Program", "Program", "App.Program", NodeKind.Type, "App", "App", TypeKind.Class, AccessibilityKind.Public),
-            new CodeNode("App.Program.Main()", "Main", "App.Program.Main()", NodeKind.Method, "App", "App", Accessibility: AccessibilityKind.Public, IsStatic: true, ContainingTypeId: "App.Program"),
-            new CodeNode("App.IWorker", "IWorker", "App.IWorker", NodeKind.Type, "App", "App", TypeKind.Interface, AccessibilityKind.Public),
-            new CodeNode("App.IWorker.Run(int)", "Run", "App.IWorker.Run(int)", NodeKind.Method, "App", "App", Accessibility: AccessibilityKind.Public, ContainingTypeId: "App.IWorker"),
-            new CodeNode("App.Worker", "Worker", "App.Worker", NodeKind.Type, "App", "App", TypeKind.Class, AccessibilityKind.Public),
-            new CodeNode("App.Worker.App.IWorker.Run(int)", "App.IWorker.Run", "App.Worker.App.IWorker.Run(int)", NodeKind.Method, "App", "App", Accessibility: AccessibilityKind.Private, ContainingTypeId: "App.Worker",
-                Metadata: new Dictionary<string, string> { ["implementsInterface"] = "true" }),
-            new CodeNode("App.Worker.Run(string, int)", "Run", "App.Worker.Run(string, int)", NodeKind.Method, "App", "App", Accessibility: AccessibilityKind.Public, ContainingTypeId: "App.Worker"),
-            new CodeNode("App.AckedType", "AckedType", "App.AckedType", NodeKind.Type, "App", "App", TypeKind.Class, AccessibilityKind.Internal),
-            new CodeNode("App.AckedType.Run(int)", "Run", "App.AckedType.Run(int)", NodeKind.Method, "App", "App", Accessibility: AccessibilityKind.Public, ContainingTypeId: "App.AckedType",
-                Metadata: new Dictionary<string, string> { ["implementsInterface"] = "true" }),
-            new CodeNode("App.ModuleBoot", "ModuleBoot", "App.ModuleBoot", NodeKind.Type, "App", "App", TypeKind.Class, AccessibilityKind.Internal,
-                Metadata: new Dictionary<string, string> { ["hasRuntimeEntryMethods"] = "true" }),
-            new CodeNode("App.ModuleBoot.Init()", "Init", "App.ModuleBoot.Init()", NodeKind.Method, "App", "App", Accessibility: AccessibilityKind.Internal, IsStatic: true, ContainingTypeId: "App.ModuleBoot",
-                Metadata: new Dictionary<string, string> { ["attributes"] = "System.Runtime.CompilerServices.ModuleInitializerAttribute" }),
-            new CodeNode("App.MyGen", "MyGen", "App.MyGen", NodeKind.Type, "App", "App", TypeKind.Class, AccessibilityKind.Public,
-                Metadata: new Dictionary<string, string> { ["attributes"] = "Microsoft.CodeAnalysis.GeneratorAttribute" }),
-            new CodeNode("App.Tools", "Tools", "App.Tools", NodeKind.Type, "App", "App", TypeKind.Class, AccessibilityKind.Public,
-                Metadata: new Dictionary<string, string> { ["attributes"] = "ModelContextProtocol.Server.McpServerToolTypeAttribute" }),
-            new CodeNode("App.Tools.ActiveTool()", "ActiveTool", "App.Tools.ActiveTool()", NodeKind.Method, "App", "App", Accessibility: AccessibilityKind.Public, ContainingTypeId: "App.Tools",
-                Metadata: new Dictionary<string, string> { ["attributes"] = "ModelContextProtocol.Server.McpServerToolAttribute" }),
-            new CodeNode("App.Tools.UnusedHelper()", "UnusedHelper", "App.Tools.UnusedHelper()", NodeKind.Method, "App", "App", Accessibility: AccessibilityKind.Public, ContainingTypeId: "App.Tools")
+            new CodeNode("project:App", "App", "App", NodeKind.Project, "App")
+            {
+                Metadata = new Dictionary<string, string> { ["outputKind"] = "ConsoleApplication" }
+            },
+            new CodeNode("App.Program", "Program", "App.Program", NodeKind.Type, "App") { Namespace = "App", TypeKind = TypeKind.Class, Accessibility = AccessibilityKind.Public },
+            new CodeNode("App.Program.Main()", "Main", "App.Program.Main()", NodeKind.Method, "App")
+            {
+                Namespace = "App",
+                Accessibility = AccessibilityKind.Public,
+                IsStatic = true,
+                ContainingTypeId = "App.Program"
+            },
+            new CodeNode("App.IWorker", "IWorker", "App.IWorker", NodeKind.Type, "App") { Namespace = "App", TypeKind = TypeKind.Interface, Accessibility = AccessibilityKind.Public },
+            new CodeNode("App.IWorker.Run(int)", "Run", "App.IWorker.Run(int)", NodeKind.Method, "App")
+            {
+                Namespace = "App",
+                Accessibility = AccessibilityKind.Public,
+                ContainingTypeId = "App.IWorker"
+            },
+            new CodeNode("App.Worker", "Worker", "App.Worker", NodeKind.Type, "App") { Namespace = "App", TypeKind = TypeKind.Class, Accessibility = AccessibilityKind.Public },
+            new CodeNode("App.Worker.App.IWorker.Run(int)", "App.IWorker.Run", "App.Worker.App.IWorker.Run(int)", NodeKind.Method, "App")
+            {
+                Namespace = "App",
+                Accessibility = AccessibilityKind.Private,
+                Metadata = new Dictionary<string, string> { ["implementsInterface"] = "true" },
+                ContainingTypeId = "App.Worker"
+            },
+            new CodeNode("App.Worker.Run(string, int)", "Run", "App.Worker.Run(string, int)", NodeKind.Method, "App")
+            {
+                Namespace = "App",
+                Accessibility = AccessibilityKind.Public,
+                ContainingTypeId = "App.Worker"
+            },
+            new CodeNode("App.AckedType", "AckedType", "App.AckedType", NodeKind.Type, "App") { Namespace = "App", TypeKind = TypeKind.Class },
+            new CodeNode("App.AckedType.Run(int)", "Run", "App.AckedType.Run(int)", NodeKind.Method, "App")
+            {
+                Namespace = "App",
+                Accessibility = AccessibilityKind.Public,
+                Metadata = new Dictionary<string, string> { ["implementsInterface"] = "true" },
+                ContainingTypeId = "App.AckedType"
+            },
+            new CodeNode("App.ModuleBoot", "ModuleBoot", "App.ModuleBoot", NodeKind.Type, "App")
+            {
+                Namespace = "App",
+                TypeKind = TypeKind.Class,
+                Metadata = new Dictionary<string, string> { ["hasRuntimeEntryMethods"] = "true" }
+            },
+            new CodeNode("App.ModuleBoot.Init()", "Init", "App.ModuleBoot.Init()", NodeKind.Method, "App")
+            {
+                Namespace = "App",
+                IsStatic = true,
+                Metadata = new Dictionary<string, string> { ["attributes"] = "System.Runtime.CompilerServices.ModuleInitializerAttribute" },
+                ContainingTypeId = "App.ModuleBoot"
+            },
+            new CodeNode("App.MyGen", "MyGen", "App.MyGen", NodeKind.Type, "App")
+            {
+                Namespace = "App",
+                TypeKind = TypeKind.Class,
+                Accessibility = AccessibilityKind.Public,
+                Metadata = new Dictionary<string, string> { ["attributes"] = "Microsoft.CodeAnalysis.GeneratorAttribute" }
+            },
+            new CodeNode("App.Tools", "Tools", "App.Tools", NodeKind.Type, "App")
+            {
+                Namespace = "App",
+                TypeKind = TypeKind.Class,
+                Accessibility = AccessibilityKind.Public,
+                Metadata = new Dictionary<string, string> { ["attributes"] = "ModelContextProtocol.Server.McpServerToolTypeAttribute" }
+            },
+            new CodeNode("App.Tools.ActiveTool()", "ActiveTool", "App.Tools.ActiveTool()", NodeKind.Method, "App")
+            {
+                Namespace = "App",
+                Accessibility = AccessibilityKind.Public,
+                Metadata = new Dictionary<string, string> { ["attributes"] = "ModelContextProtocol.Server.McpServerToolAttribute" },
+                ContainingTypeId = "App.Tools"
+            },
+            new CodeNode("App.Tools.UnusedHelper()", "UnusedHelper", "App.Tools.UnusedHelper()", NodeKind.Method, "App")
+            {
+                Namespace = "App",
+                Accessibility = AccessibilityKind.Public,
+                ContainingTypeId = "App.Tools"
+            }
         };
         var dcEdges = new[]
         {
@@ -412,10 +519,23 @@ public sealed class AuditV0153RegressionTests
         var impNodes = new[]
         {
             new CodeNode("project:App", "App", "App", NodeKind.Project, "App"),
-            new CodeNode("App.GrandBase", "GrandBase", "App.GrandBase", NodeKind.Type, "App", "App", TypeKind.Class, AccessibilityKind.Public, IsAbstract: true, MemberCount: 1, CyclomaticComplexity: 0),
-            new CodeNode("App.MidBase", "MidBase", "App.MidBase", NodeKind.Type, "App", "App", TypeKind.Class, AccessibilityKind.Public, IsAbstract: true),
-            new CodeNode("App.LeafImpl", "LeafImpl", "App.LeafImpl", NodeKind.Type, "App", "App", TypeKind.Class, AccessibilityKind.Public),
-            new CodeNode("App.Consumer", "Consumer", "App.Consumer", NodeKind.Type, "App", "App", TypeKind.Class, AccessibilityKind.Public)
+            new CodeNode("App.GrandBase", "GrandBase", "App.GrandBase", NodeKind.Type, "App")
+            {
+                Namespace = "App",
+                TypeKind = TypeKind.Class,
+                Accessibility = AccessibilityKind.Public,
+                IsAbstract = true,
+                MemberCount = 1
+            },
+            new CodeNode("App.MidBase", "MidBase", "App.MidBase", NodeKind.Type, "App")
+            {
+                Namespace = "App",
+                TypeKind = TypeKind.Class,
+                Accessibility = AccessibilityKind.Public,
+                IsAbstract = true
+            },
+            new CodeNode("App.LeafImpl", "LeafImpl", "App.LeafImpl", NodeKind.Type, "App") { Namespace = "App", TypeKind = TypeKind.Class, Accessibility = AccessibilityKind.Public },
+            new CodeNode("App.Consumer", "Consumer", "App.Consumer", NodeKind.Type, "App") { Namespace = "App", TypeKind = TypeKind.Class, Accessibility = AccessibilityKind.Public }
         };
         var impEdges = new[]
         {
@@ -460,11 +580,21 @@ public sealed class AuditV0153RegressionTests
         {
             new CodeNode("project:Domain", "Domain", "Domain", NodeKind.Project, "Domain"),
             new CodeNode("project:Infra", "Infra", "Infra", NodeKind.Project, "Infra"),
-            new CodeNode("Domain.A", "A", "Domain.A", NodeKind.Type, "Domain", "Domain", TypeKind.Class, AccessibilityKind.Public,
-                Location: new SourceLocation(Path.Combine(repoRoot, "src", "Domain", "A.cs"), 10, 1)),
-            new CodeNode("Infra.B", "B", "Infra.B", NodeKind.Type, "Infra", "Infra", TypeKind.Class, AccessibilityKind.Public,
-                Location: new SourceLocation(Path.Combine(repoRoot, "src", "Infra", "B.cs"), 20, 1)),
-            new CodeNode("Domain.C", "C", "Domain.C", NodeKind.Type, "Domain", "Domain", TypeKind.Class, AccessibilityKind.Public)
+            new CodeNode("Domain.A", "A", "Domain.A", NodeKind.Type, "Domain")
+            {
+                Namespace = "Domain",
+                TypeKind = TypeKind.Class,
+                Accessibility = AccessibilityKind.Public,
+                Location = new SourceLocation(Path.Combine(repoRoot, "src", "Domain", "A.cs"), 10, 1)
+            },
+            new CodeNode("Infra.B", "B", "Infra.B", NodeKind.Type, "Infra")
+            {
+                Namespace = "Infra",
+                TypeKind = TypeKind.Class,
+                Accessibility = AccessibilityKind.Public,
+                Location = new SourceLocation(Path.Combine(repoRoot, "src", "Infra", "B.cs"), 20, 1)
+            },
+            new CodeNode("Domain.C", "C", "Domain.C", NodeKind.Type, "Domain") { Namespace = "Domain", TypeKind = TypeKind.Class, Accessibility = AccessibilityKind.Public }
         };
         var edges = new[]
         {
@@ -499,12 +629,12 @@ public sealed class AuditV0153RegressionTests
         // 4. DiffSnapshots: stable ViolationKey for NoDeadCodeRule when dead node's reason wording changes (0 incoming -> unreachable island)
         var dcBaseNodes = new[]
         {
-            new CodeNode("project:App", "App", "App", NodeKind.Project, "App", Metadata: new Dictionary<string, string> { ["outputKind"] = "ConsoleApplication" }),
-            new CodeNode("App.Program", "Program", "App.Program", NodeKind.Type, "App", "App", TypeKind.Class, AccessibilityKind.Public),
-            new CodeNode("App.DeadA", "DeadA", "App.DeadA", NodeKind.Type, "App", "App", TypeKind.Class, AccessibilityKind.Internal)
+            new CodeNode("project:App", "App", "App", NodeKind.Project, "App") { Metadata = new Dictionary<string, string> { ["outputKind"] = "ConsoleApplication" } },
+            new CodeNode("App.Program", "Program", "App.Program", NodeKind.Type, "App") { Namespace = "App", TypeKind = TypeKind.Class, Accessibility = AccessibilityKind.Public },
+            new CodeNode("App.DeadA", "DeadA", "App.DeadA", NodeKind.Type, "App") { Namespace = "App", TypeKind = TypeKind.Class }
         };
         var dcCurNodes = dcBaseNodes.Append(
-            new CodeNode("App.DeadB", "DeadB", "App.DeadB", NodeKind.Type, "App", "App", TypeKind.Class, AccessibilityKind.Internal)).ToArray();
+            new CodeNode("App.DeadB", "DeadB", "App.DeadB", NodeKind.Type, "App") { Namespace = "App", TypeKind = TypeKind.Class }).ToArray();
         var dcBaseSnap = new ArchitectureSnapshot("b", repoRoot, DateTimeOffset.UtcNow, new CodeGraph(repoRoot, dcBaseNodes, []));
         var dcCurSnap = new ArchitectureSnapshot("c", repoRoot, DateTimeOffset.UtcNow,
             new CodeGraph(repoRoot, dcCurNodes, [new DependencyEdge("App.DeadB", "App.DeadA", DependencyKind.MethodCall)]));

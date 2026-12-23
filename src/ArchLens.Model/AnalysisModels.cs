@@ -1,25 +1,27 @@
 namespace ArchLens.Model;
 
-public sealed record NodeMetrics(
-    string NodeId,
-    string Name,
-    NodeKind Kind,
-    int AfferentCoupling,
-    int EfferentCoupling,
-    double Instability,
-    double? Abstractness,
-    double? DistanceFromMainSequence,
-    int CyclomaticComplexity,
-    int MaxMethodComplexity,
-    int LineCount,
-    int ConstructorParameterCount,
-    SourceLocation? Location = null,
-    int CognitiveComplexity = 0,
-    int MaxMethodCognitiveComplexity = 0,
-    int Lcom4 = 0,
-    IReadOnlyDictionary<string, double>? CustomMetrics = null,
-    string? PeakComplexityMethodName = null,
-    string? PeakCognitiveMethodName = null);
+public sealed record NodeMetrics
+{
+    public required string NodeId { get; init; }
+    public required string Name { get; init; }
+    public required NodeKind Kind { get; init; }
+    public int AfferentCoupling { get; init; }
+    public int EfferentCoupling { get; init; }
+    public double Instability { get; init; }
+    public double? Abstractness { get; init; }
+    public double? DistanceFromMainSequence { get; init; }
+    public int CyclomaticComplexity { get; init; }
+    public int MaxMethodComplexity { get; init; }
+    public int LineCount { get; init; }
+    public int ConstructorParameterCount { get; init; }
+    public SourceLocation? Location { get; init; }
+    public int CognitiveComplexity { get; init; }
+    public int MaxMethodCognitiveComplexity { get; init; }
+    public int Lcom4 { get; init; }
+    public IReadOnlyDictionary<string, double>? CustomMetrics { get; init; }
+    public string? PeakComplexityMethodName { get; init; }
+    public string? PeakCognitiveMethodName { get; init; }
+}
 
 public sealed record RuleViolation(
     string RuleId,
@@ -66,27 +68,29 @@ public sealed record ImpactAnalysisResult(
     string? Note = null,
     IReadOnlyList<ImpactNode>? TopDirectDependents = null);
 
-public sealed record SnapshotDiffResult(
-    string BaselineSnapshotId,
-    string CurrentSnapshotId,
-    int TypeCountDelta,
-    int EdgeCountDelta,
-    int CycleCountDelta,
-    int ViolationCountDelta,
-    IReadOnlyList<CycleInfo> AddedCycles,
-    IReadOnlyList<CycleInfo> ResolvedCycles,
-    IReadOnlyList<RuleViolation> NewViolations,
-    IReadOnlyList<RuleViolation> ResolvedViolations,
-    bool VacuousConfiguration = false,
-    string? Note = null,
-    int? BaselineViolationCount = null,
-    int? CurrentViolationCount = null,
-    bool ConfigurationError = false,
-    bool? BaselineRulesDiffer = null,
-    int? TotalComplexityDelta = null,
-    int? TotalCognitiveDelta = null,
-    int? DeadCodeCountDelta = null,
-    string? BaselineSource = null);
+public sealed record SnapshotDiffResult
+{
+    public required string BaselineSnapshotId { get; init; }
+    public required string CurrentSnapshotId { get; init; }
+    public int TypeCountDelta { get; init; }
+    public int EdgeCountDelta { get; init; }
+    public int CycleCountDelta { get; init; }
+    public int ViolationCountDelta { get; init; }
+    public required IReadOnlyList<CycleInfo> AddedCycles { get; init; }
+    public required IReadOnlyList<CycleInfo> ResolvedCycles { get; init; }
+    public required IReadOnlyList<RuleViolation> NewViolations { get; init; }
+    public required IReadOnlyList<RuleViolation> ResolvedViolations { get; init; }
+    public bool VacuousConfiguration { get; init; }
+    public string? Note { get; init; }
+    public int? BaselineViolationCount { get; init; }
+    public int? CurrentViolationCount { get; init; }
+    public bool ConfigurationError { get; init; }
+    public bool? BaselineRulesDiffer { get; init; }
+    public int? TotalComplexityDelta { get; init; }
+    public int? TotalCognitiveDelta { get; init; }
+    public int? DeadCodeCountDelta { get; init; }
+    public string? BaselineSource { get; init; }
+}
 
 public sealed record DiRegistration(
     string ServiceTypeId,

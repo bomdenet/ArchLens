@@ -13,28 +13,75 @@ public sealed class Milestone2Tests
     {
         var nodes = new List<CodeNode>
         {
-            new("App.Program", "Program", "App.Program", NodeKind.Type, "App", "App", TypeKind.Class, AccessibilityKind.Internal,
-                Metadata: new Dictionary<string, string> { ["isEntryPointMain"] = "true", ["outputKind"] = "ConsoleApplication" }),
-            new("App.UsedService", "UsedService", "App.UsedService", NodeKind.Type, "App", "App", TypeKind.Class, AccessibilityKind.Internal,
-                Metadata: new Dictionary<string, string> { ["outputKind"] = "ConsoleApplication" }),
-            new("App.OrdersController", "OrdersController", "App.OrdersController", NodeKind.Type, "App", "App", TypeKind.Class, AccessibilityKind.Public,
-                Metadata: new Dictionary<string, string> { ["attributes"] = "ApiControllerAttribute", ["outputKind"] = "ConsoleApplication" }),
-            new("App.CreateOrderHandler", "CreateOrderHandler", "App.CreateOrderHandler", NodeKind.Type, "App", "App", TypeKind.Class, AccessibilityKind.Internal,
-                Metadata: new Dictionary<string, string> { ["baseTypes"] = "MediatR.IRequestHandler<CreateOrder>", ["outputKind"] = "ConsoleApplication" }),
-            new("App.OrderConsumer", "OrderConsumer", "App.OrderConsumer", NodeKind.Type, "App", "App", TypeKind.Class, AccessibilityKind.Internal,
-                Metadata: new Dictionary<string, string> { ["baseTypes"] = "MassTransit.IConsumer<OrderCreated>", ["outputKind"] = "ConsoleApplication" }),
-            new("App.DiRegisteredService", "DiRegisteredService", "App.DiRegisteredService", NodeKind.Type, "App", "App", TypeKind.Class, AccessibilityKind.Internal,
-                Metadata: new Dictionary<string, string> { ["outputKind"] = "ConsoleApplication" }),
-            new("App.OrderTests", "OrderTests", "App.OrderTests", NodeKind.Type, "App", "App", TypeKind.Class, AccessibilityKind.Public,
-                Metadata: new Dictionary<string, string> { ["attributes"] = "TestFixtureAttribute", ["outputKind"] = "ConsoleApplication" }),
-            new("Lib.PublicContract", "PublicContract", "Lib.PublicContract", NodeKind.Type, "Lib", "Lib", TypeKind.Class, AccessibilityKind.Public,
-                Metadata: new Dictionary<string, string> { ["outputKind"] = "DynamicallyLinkedLibrary" }),
-            new("App.DeadOrphan", "DeadOrphan", "App.DeadOrphan", NodeKind.Type, "App", "App", TypeKind.Class, AccessibilityKind.Internal,
-                Metadata: new Dictionary<string, string> { ["outputKind"] = "ConsoleApplication" }),
-            new("App.DeadIslandA", "DeadIslandA", "App.DeadIslandA", NodeKind.Type, "App", "App", TypeKind.Class, AccessibilityKind.Internal,
-                Metadata: new Dictionary<string, string> { ["outputKind"] = "ConsoleApplication" }),
-            new("App.DeadIslandB", "DeadIslandB", "App.DeadIslandB", NodeKind.Type, "App", "App", TypeKind.Class, AccessibilityKind.Internal,
-                Metadata: new Dictionary<string, string> { ["outputKind"] = "ConsoleApplication" })
+            new CodeNode("App.Program", "Program", "App.Program", NodeKind.Type, "App")
+            {
+                Namespace = "App",
+                TypeKind = TypeKind.Class,
+                Metadata = new Dictionary<string, string> { ["isEntryPointMain"] = "true", ["outputKind"] = "ConsoleApplication" }
+            },
+            new CodeNode("App.UsedService", "UsedService", "App.UsedService", NodeKind.Type, "App")
+            {
+                Namespace = "App",
+                TypeKind = TypeKind.Class,
+                Metadata = new Dictionary<string, string> { ["outputKind"] = "ConsoleApplication" }
+            },
+            new CodeNode("App.OrdersController", "OrdersController", "App.OrdersController", NodeKind.Type, "App")
+            {
+                Namespace = "App",
+                TypeKind = TypeKind.Class,
+                Accessibility = AccessibilityKind.Public,
+                Metadata = new Dictionary<string, string> { ["attributes"] = "ApiControllerAttribute", ["outputKind"] = "ConsoleApplication" }
+            },
+            new CodeNode("App.CreateOrderHandler", "CreateOrderHandler", "App.CreateOrderHandler", NodeKind.Type, "App")
+            {
+                Namespace = "App",
+                TypeKind = TypeKind.Class,
+                Metadata = new Dictionary<string, string> { ["baseTypes"] = "MediatR.IRequestHandler<CreateOrder>", ["outputKind"] = "ConsoleApplication" }
+            },
+            new CodeNode("App.OrderConsumer", "OrderConsumer", "App.OrderConsumer", NodeKind.Type, "App")
+            {
+                Namespace = "App",
+                TypeKind = TypeKind.Class,
+                Metadata = new Dictionary<string, string> { ["baseTypes"] = "MassTransit.IConsumer<OrderCreated>", ["outputKind"] = "ConsoleApplication" }
+            },
+            new CodeNode("App.DiRegisteredService", "DiRegisteredService", "App.DiRegisteredService", NodeKind.Type, "App")
+            {
+                Namespace = "App",
+                TypeKind = TypeKind.Class,
+                Metadata = new Dictionary<string, string> { ["outputKind"] = "ConsoleApplication" }
+            },
+            new CodeNode("App.OrderTests", "OrderTests", "App.OrderTests", NodeKind.Type, "App")
+            {
+                Namespace = "App",
+                TypeKind = TypeKind.Class,
+                Accessibility = AccessibilityKind.Public,
+                Metadata = new Dictionary<string, string> { ["attributes"] = "TestFixtureAttribute", ["outputKind"] = "ConsoleApplication" }
+            },
+            new CodeNode("Lib.PublicContract", "PublicContract", "Lib.PublicContract", NodeKind.Type, "Lib")
+            {
+                Namespace = "Lib",
+                TypeKind = TypeKind.Class,
+                Accessibility = AccessibilityKind.Public,
+                Metadata = new Dictionary<string, string> { ["outputKind"] = "DynamicallyLinkedLibrary" }
+            },
+            new CodeNode("App.DeadOrphan", "DeadOrphan", "App.DeadOrphan", NodeKind.Type, "App")
+            {
+                Namespace = "App",
+                TypeKind = TypeKind.Class,
+                Metadata = new Dictionary<string, string> { ["outputKind"] = "ConsoleApplication" }
+            },
+            new CodeNode("App.DeadIslandA", "DeadIslandA", "App.DeadIslandA", NodeKind.Type, "App")
+            {
+                Namespace = "App",
+                TypeKind = TypeKind.Class,
+                Metadata = new Dictionary<string, string> { ["outputKind"] = "ConsoleApplication" }
+            },
+            new CodeNode("App.DeadIslandB", "DeadIslandB", "App.DeadIslandB", NodeKind.Type, "App")
+            {
+                Namespace = "App",
+                TypeKind = TypeKind.Class,
+                Metadata = new Dictionary<string, string> { ["outputKind"] = "ConsoleApplication" }
+            }
         };
 
         var edges = new List<DependencyEdge>
@@ -50,7 +97,7 @@ public sealed class Milestone2Tests
             new("App.DiRegisteredService", "App.DiRegisteredService", ServiceLifetimeKind.Scoped)
         };
 
-        var graph = new CodeGraph("C:/repo", nodes, edges, diRegistrations: diRegs);
+        var graph = new CodeGraph("C:/repo", nodes, edges, new CodeGraphOptions { DiRegistrations = diRegs });
         var analyzer = new ArchitectureAnalyzerService();
 
         var report = analyzer.AnalyzeDeadCode(graph, NodeKind.Type, treatPublicApiAsEntryPoint: true);
@@ -299,14 +346,14 @@ public sealed class Milestone2Tests
         {
             var nodes = new List<CodeNode>
             {
-                new("App.Domain.Order", "Order", "App.Domain.Order", NodeKind.Type, "App", "App.Domain", TypeKind.Class),
-                new("App.Infra.Repo", "Repo", "App.Infra.Repo", NodeKind.Type, "App", "App.Infra", TypeKind.Class)
+                new CodeNode("App.Domain.Order", "Order", "App.Domain.Order", NodeKind.Type, "App") { Namespace = "App.Domain", TypeKind = TypeKind.Class },
+                new CodeNode("App.Infra.Repo", "Repo", "App.Infra.Repo", NodeKind.Type, "App") { Namespace = "App.Infra", TypeKind = TypeKind.Class }
             };
-            var baselineGraph = new CodeGraph(
-                tempDir, nodes,
-                edges: [new("App.Infra.Repo", "App.Domain.Order", DependencyKind.MethodCall)],
-                projects: [new("App", "App.csproj", "net10.0", [], [], 2, 2)],
-                diRegistrations: [new("App.Infra.Repo", "App.Infra.Repo", ServiceLifetimeKind.Scoped)]);
+            var baselineGraph = new CodeGraph(tempDir, nodes, [new("App.Infra.Repo", "App.Domain.Order", DependencyKind.MethodCall)], new CodeGraphOptions
+            {
+                Projects = [new("App", "App.csproj", "net10.0", [], [], 2, 2)],
+                DiRegistrations = [new("App.Infra.Repo", "App.Infra.Repo", ServiceLifetimeKind.Scoped)]
+            });
 
             var baselineSnap = new ArchitectureSnapshot("snap-base", Path.Combine(tempDir, "App.csproj"), DateTimeOffset.UtcNow.AddMinutes(-5), baselineGraph);
             var baselinePath = Path.Combine(tempDir, BaselineStore.DefaultFileName);
@@ -539,8 +586,13 @@ public sealed class Milestone2Tests
     [Fact]
     public void SnapshotDiff_DoesNotFlagImprovedMetricViolationAsNewViolation()
     {
-        var baseNode = new CodeNode("App.Big", "Big", "App.Big", NodeKind.Type, "App", "App", TypeKind.Class,
-            CyclomaticComplexity: 20, Metadata: new Dictionary<string, string> { ["maxMethodComplexity"] = "20" });
+        var baseNode = new CodeNode("App.Big", "Big", "App.Big", NodeKind.Type, "App")
+        {
+            Namespace = "App",
+            TypeKind = TypeKind.Class,
+            CyclomaticComplexity = 20,
+            Metadata = new Dictionary<string, string> { ["maxMethodComplexity"] = "20" }
+        };
         var improvedNode = baseNode with
         {
             CyclomaticComplexity = 17,

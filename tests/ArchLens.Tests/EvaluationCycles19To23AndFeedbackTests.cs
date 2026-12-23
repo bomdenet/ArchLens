@@ -48,20 +48,17 @@ public sealed class EvaluationCycles19To23AndFeedbackTests
             Assert.Contains("exclude_from", misplacedEx.Message);
 
             // 2. AllowOnlyDependenciesRule with from: "*" is NOT vacuously skipped as same-source-layer
-            var allowGraph = new CodeGraph(
-                rootPath: tempDir,
-                nodes:
-                [
-                    new CodeNode("App.Api.Ctrl", "Ctrl", "App.Api.Ctrl", NodeKind.Type, "App", "App.Api", TypeKind.Class),
-                    new CodeNode("App.Core.Svc", "Svc", "App.Core.Svc", NodeKind.Type, "App", "App.Core", TypeKind.Class),
-                    new CodeNode("App.Legacy.Old", "Old", "App.Legacy.Old", NodeKind.Type, "App", "App.Legacy", TypeKind.Class)
-                ],
-                edges:
-                [
+            var allowGraph = new CodeGraph(tempDir, [
+                    new CodeNode("App.Api.Ctrl", "Ctrl", "App.Api.Ctrl", NodeKind.Type, "App") { Namespace = "App.Api", TypeKind = TypeKind.Class },
+                    new CodeNode("App.Core.Svc", "Svc", "App.Core.Svc", NodeKind.Type, "App") { Namespace = "App.Core", TypeKind = TypeKind.Class },
+                    new CodeNode("App.Legacy.Old", "Old", "App.Legacy.Old", NodeKind.Type, "App") { Namespace = "App.Legacy", TypeKind = TypeKind.Class }
+                ], [
                     new DependencyEdge("App.Api.Ctrl", "App.Core.Svc", DependencyKind.MethodCall),
                     new DependencyEdge("App.Api.Ctrl", "App.Legacy.Old", DependencyKind.MethodCall)
-                ],
-                projects: [new ArchLens.Model.ProjectInfo("App", "App.csproj", "net10.0", [], [], 3, 2)]);
+                ], new CodeGraphOptions
+            {
+                Projects = [new ArchLens.Model.ProjectInfo("App", "App.csproj", "net10.0", [], [], 3, 2)]
+            });
             var allowRule = new AllowOnlyDependenciesRule("ALL-1", "Only Core", "", RuleSeverity.Error, "*", ["App.Core.*"]);
             var allowReport = analyzer.CheckRules(allowGraph, [allowRule]);
             Assert.Single(allowReport.Violations);
@@ -79,30 +76,25 @@ public sealed class EvaluationCycles19To23AndFeedbackTests
             Assert.Equal(vacuousReport.EvaluatedRules!.Count, vacuousReport.RulesEvaluated);
 
             // 4. DiffSnapshots filters namespace cycles by NoCyclesRule.TargetPattern
-            var baseCycleGraph = new CodeGraph(
-                rootPath: tempDir,
-                nodes:
-                [
-                    new CodeNode("App.OutA.X", "X", "App.OutA.X", NodeKind.Type, "App", "App.OutA", TypeKind.Class),
-                    new CodeNode("App.OutB.Y", "Y", "App.OutB.Y", NodeKind.Type, "App", "App.OutB", TypeKind.Class)
-                ],
-                edges: [],
-                projects: [new ArchLens.Model.ProjectInfo("App", "App.csproj", "net10.0", [], [], 2, 0)]);
-            var currCycleGraph = new CodeGraph(
-                rootPath: tempDir,
-                nodes:
-                [
-                    new CodeNode("App.OutA.X", "X", "App.OutA.X", NodeKind.Type, "App", "App.OutA", TypeKind.Class),
-                    new CodeNode("App.OutB.Y", "Y", "App.OutB.Y", NodeKind.Type, "App", "App.OutB", TypeKind.Class),
-                    new CodeNode("ns:App.OutA", "App.OutA", "App.OutA", NodeKind.Namespace, "App", "App.OutA"),
-                    new CodeNode("ns:App.OutB", "App.OutB", "App.OutB", NodeKind.Namespace, "App", "App.OutB")
-                ],
-                edges:
-                [
+            var baseCycleGraph = new CodeGraph(tempDir, [
+                    new CodeNode("App.OutA.X", "X", "App.OutA.X", NodeKind.Type, "App") { Namespace = "App.OutA", TypeKind = TypeKind.Class },
+                    new CodeNode("App.OutB.Y", "Y", "App.OutB.Y", NodeKind.Type, "App") { Namespace = "App.OutB", TypeKind = TypeKind.Class }
+                ], [], new CodeGraphOptions
+            {
+                Projects = [new ArchLens.Model.ProjectInfo("App", "App.csproj", "net10.0", [], [], 2, 0)]
+            });
+            var currCycleGraph = new CodeGraph(tempDir, [
+                    new CodeNode("App.OutA.X", "X", "App.OutA.X", NodeKind.Type, "App") { Namespace = "App.OutA", TypeKind = TypeKind.Class },
+                    new CodeNode("App.OutB.Y", "Y", "App.OutB.Y", NodeKind.Type, "App") { Namespace = "App.OutB", TypeKind = TypeKind.Class },
+                    new CodeNode("ns:App.OutA", "App.OutA", "App.OutA", NodeKind.Namespace, "App") { Namespace = "App.OutA" },
+                    new CodeNode("ns:App.OutB", "App.OutB", "App.OutB", NodeKind.Namespace, "App") { Namespace = "App.OutB" }
+                ], [
                     new DependencyEdge("App.OutA.X", "App.OutB.Y", DependencyKind.MethodCall),
                     new DependencyEdge("App.OutB.Y", "App.OutA.X", DependencyKind.MethodCall)
-                ],
-                projects: [new ArchLens.Model.ProjectInfo("App", "App.csproj", "net10.0", [], [], 2, 2)]);
+                ], new CodeGraphOptions
+            {
+                Projects = [new ArchLens.Model.ProjectInfo("App", "App.csproj", "net10.0", [], [], 2, 2)]
+            });
             var narrowCycleRule = new NoCyclesRule("CYC-1", "Scoped", "", RuleSeverity.Error, NodeKind.Namespace, targetPattern: "App.InScope.*");
             var scopedDiff = analyzer.DiffSnapshots(
                 new ArchitectureSnapshot("b1", tempDir, DateTimeOffset.UtcNow, baseCycleGraph),
@@ -130,12 +122,10 @@ public sealed class EvaluationCycles19To23AndFeedbackTests
             }
 
             // 7. WorkspaceSessionManager: degraded snapshot is not auto-seeded as implicit session baseline
-            var degGraph = new CodeGraph(
-                rootPath: tempDir,
-                nodes: [],
-                edges: [],
-                projects: [],
-                loadStatus: new GraphLoadStatus("roslyn", 1, 0, 1, Degraded: true, Approximate: false, Note: "broken"));
+            var degGraph = new CodeGraph(tempDir, [], [], new CodeGraphOptions
+            {
+                LoadStatus = new GraphLoadStatus("roslyn", 1, 0, 1, Degraded: true, Approximate: false, Note: "broken")
+            });
             using var degMgr = new WorkspaceSessionManager([new StubGraphExtractor(degGraph)]);
             _ = await degMgr.GetOrLoadAsync(tempDir);
             Assert.Null(degMgr.GetBaseline(tempDir));
@@ -342,8 +332,16 @@ public sealed class EvaluationCycles19To23AndFeedbackTests
                 """);
             var sliceGraph = new CodeGraph(tempDir,
                 [
-                    new("App.Features.Orders.Handler", "Handler", "App.Features.Orders.Handler", NodeKind.Type, "App", "App.Features.Orders", TypeKind.Class),
-                    new("App.Features.Billing.Contracts.Invoice", "Invoice", "App.Features.Billing.Contracts.Invoice", NodeKind.Type, "App", "App.Features.Billing.Contracts", TypeKind.Class)
+                    new CodeNode("App.Features.Orders.Handler", "Handler", "App.Features.Orders.Handler", NodeKind.Type, "App")
+                    {
+                        Namespace = "App.Features.Orders",
+                        TypeKind = TypeKind.Class
+                    },
+                    new CodeNode("App.Features.Billing.Contracts.Invoice", "Invoice", "App.Features.Billing.Contracts.Invoice", NodeKind.Type, "App")
+                    {
+                        Namespace = "App.Features.Billing.Contracts",
+                        TypeKind = TypeKind.Class
+                    }
                 ],
                 [
                     new("App.Features.Orders.Handler", "App.Features.Billing.Contracts.Invoice", DependencyKind.Parameter)
@@ -352,10 +350,7 @@ public sealed class EvaluationCycles19To23AndFeedbackTests
             Assert.Equal(1, sliceCheck.TotalViolations);
 
             // 3. MaxMetricRule(scope: Method) fails closed when MethodsIncluded == false (AL-02)
-            var noMethodsGraph = new CodeGraph(tempDir,
-                [new("App.Foo", "Foo", "App.Foo", NodeKind.Type, "App", "App", TypeKind.Class)],
-                [],
-                methodsIncluded: false);
+            var noMethodsGraph = new CodeGraph(tempDir, [new CodeNode("App.Foo", "Foo", "App.Foo", NodeKind.Type, "App") { Namespace = "App", TypeKind = TypeKind.Class }], []);
             var methodMetricRule = new MaxMetricRule("MET-M", "Method CC", "", RuleSeverity.Error, "cyclomatic_complexity", 5, scope: NodeKind.Method);
             var noMethodCheck = analyzer.CheckRules(noMethodsGraph, [methodMetricRule]);
             Assert.True(noMethodCheck.ConfigurationError);
@@ -390,13 +385,12 @@ public sealed class EvaluationCycles19To23AndFeedbackTests
             }
 
             // 7. Analyzer diagnostics reconciled into EvaluatedRules (AUD-02)
-            var diagGraph = new CodeGraph(tempDir,
-                [new("App.Foo", "Foo", "App.Foo", NodeKind.Type, "App", "App", TypeKind.Class)],
-                [],
-                analyzerDiagnostics:
-                [
+            var diagGraph = new CodeGraph(tempDir, [new CodeNode("App.Foo", "Foo", "App.Foo", NodeKind.Type, "App") { Namespace = "App", TypeKind = TypeKind.Class }], [], new CodeGraphOptions
+            {
+                AnalyzerDiagnostics = [
                     new AnalyzerDiagnostic("CA1822", "Mark static", "Performance", RuleSeverity.Warning, "Mark static", new SourceLocation("Foo.cs", 5), "App")
-                ]);
+                ]
+            });
             var diagCheck = analyzer.CheckRules(diagGraph, [new NoCyclesRule("CYC", "Cycles", "", RuleSeverity.Error, NodeKind.Namespace)], includeAnalyzerDiagnostics: true);
             Assert.NotNull(diagCheck.EvaluatedRules);
             Assert.Equal(diagCheck.RulesEvaluated, diagCheck.EvaluatedRules!.Count);
@@ -409,13 +403,13 @@ public sealed class EvaluationCycles19To23AndFeedbackTests
             Assert.True(vacDiff.ConfigurationError);
 
             // 9. Exact unqualified method name without params matches full method signature before suffix/contains (IMP-01)
-            var methGraph = new CodeGraph(tempDir,
-                [
-                    new("App.Svc.Run()", "Run", "App.Svc.Run()", NodeKind.Method, "App", "App", ContainingTypeId: "App.Svc"),
-                    new("App.Other.Run()", "Run", "App.Other.Run()", NodeKind.Method, "App", "App", ContainingTypeId: "App.Other")
-                ],
-                [],
-                methodsIncluded: true);
+            var methGraph = new CodeGraph(tempDir, [
+                    new CodeNode("App.Svc.Run()", "Run", "App.Svc.Run()", NodeKind.Method, "App") { Namespace = "App", ContainingTypeId = "App.Svc" },
+                    new CodeNode("App.Other.Run()", "Run", "App.Other.Run()", NodeKind.Method, "App") { Namespace = "App", ContainingTypeId = "App.Other" }
+                ], [], new CodeGraphOptions
+            {
+                MethodsIncluded = true
+            });
             var (resolvedM, ambigM) = ArchitectureAnalyzerService.ResolveNodeWithAmbiguity(methGraph, "App.Svc.Run");
             Assert.NotNull(resolvedM);
             Assert.Empty(ambigM);
@@ -554,8 +548,8 @@ public sealed class EvaluationCycles19To23AndFeedbackTests
 
             // 1. GodClassRule metric drift on an already-baselined type produces 0 new/resolved violations (AL-01)
             var godRule = new GodClassRule("GOD-1", "God class", "", RuleSeverity.Error, maxLines: 500, maxComplexity: 50, maxCoupling: 20, minConditions: 1);
-            var g1 = new CodeGraph(tempDir, [new("App.Big", "Big", "App.Big", NodeKind.Type, "App", "App", TypeKind.Class, LineCount: 525)], []);
-            var g2 = new CodeGraph(tempDir, [new("App.Big", "Big", "App.Big", NodeKind.Type, "App", "App", TypeKind.Class, LineCount: 526)], []);
+            var g1 = new CodeGraph(tempDir, [new CodeNode("App.Big", "Big", "App.Big", NodeKind.Type, "App") { Namespace = "App", TypeKind = TypeKind.Class, LineCount = 525 }], []);
+            var g2 = new CodeGraph(tempDir, [new CodeNode("App.Big", "Big", "App.Big", NodeKind.Type, "App") { Namespace = "App", TypeKind = TypeKind.Class, LineCount = 526 }], []);
             var godDiff = analyzer.DiffSnapshots(
                 new ArchitectureSnapshot("s1", tempDir, DateTimeOffset.UtcNow, g1),
                 new ArchitectureSnapshot("s2", tempDir, DateTimeOffset.UtcNow, g2),
@@ -564,14 +558,14 @@ public sealed class EvaluationCycles19To23AndFeedbackTests
             Assert.Empty(godDiff.ResolvedViolations);
 
             // 2. DiffSnapshots symmetrically excludes degraded baseline projects when excludeDegradedProjects=true (MCP-01)
-            var degBaseGraph = new CodeGraph(tempDir,
-                [new("Broken.Bad", "Bad", "Broken.Bad", NodeKind.Type, "Broken", "Broken", TypeKind.Class)],
-                [],
-                loadStatus: new GraphLoadStatus("roslyn", 2, 1, 1, true, false, DegradedProjects: ["Broken"]));
-            var healthyCurrGraph = new CodeGraph(tempDir,
-                [new("Broken.Bad", "Bad", "Broken.Bad", NodeKind.Type, "Broken", "Broken", TypeKind.Class)],
-                [],
-                loadStatus: new GraphLoadStatus("roslyn", 2, 2, 0, false, false));
+            var degBaseGraph = new CodeGraph(tempDir, [new CodeNode("Broken.Bad", "Bad", "Broken.Bad", NodeKind.Type, "Broken") { Namespace = "Broken", TypeKind = TypeKind.Class }], [], new CodeGraphOptions
+            {
+                LoadStatus = new GraphLoadStatus("roslyn", 2, 1, 1, true, false, DegradedProjects: ["Broken"])
+            });
+            var healthyCurrGraph = new CodeGraph(tempDir, [new CodeNode("Broken.Bad", "Bad", "Broken.Bad", NodeKind.Type, "Broken") { Namespace = "Broken", TypeKind = TypeKind.Class }], [], new CodeGraphOptions
+            {
+                LoadStatus = new GraphLoadStatus("roslyn", 2, 2, 0, false, false)
+            });
             var namingRule = new NamingConventionRule("NAME-1", "Naming", "", RuleSeverity.Error, "Broken.*", "I*");
             var degDiff = analyzer.DiffSnapshots(
                 new ArchitectureSnapshot("b", tempDir, DateTimeOffset.UtcNow, degBaseGraph),
@@ -581,14 +575,13 @@ public sealed class EvaluationCycles19To23AndFeedbackTests
             Assert.Empty(degDiff.NewViolations);
 
             // 3. YAML rule colliding with Roslyn analyzer ID gets separate EvaluatedRuleSummary rows (MCP-05)
-            var colGraph = new CodeGraph(tempDir,
-                [new("App.Bad", "Bad", "App.Bad", NodeKind.Type, "App", "App", TypeKind.Class)],
-                [],
-                analyzerDiagnostics:
-                [
+            var colGraph = new CodeGraph(tempDir, [new CodeNode("App.Bad", "Bad", "App.Bad", NodeKind.Type, "App") { Namespace = "App", TypeKind = TypeKind.Class }], [], new CodeGraphOptions
+            {
+                AnalyzerDiagnostics = [
                     new AnalyzerDiagnostic("CA1822", "Mark static", "Performance", RuleSeverity.Warning, "Mark static", new SourceLocation("Bad.cs", 1), "App"),
                     new AnalyzerDiagnostic("CA1822", "Mark static", "Performance", RuleSeverity.Warning, "Mark static 2", new SourceLocation("Bad.cs", 2), "App")
-                ]);
+                ]
+            });
             var colReport = analyzer.CheckRules(colGraph, [new NamingConventionRule("CA1822", "Custom naming", "", RuleSeverity.Error, "App.*", "I*")], includeAnalyzerDiagnostics: true);
             Assert.NotNull(colReport.EvaluatedRules);
             Assert.Equal(2, colReport.EvaluatedRules!.Count);
@@ -734,15 +727,13 @@ public sealed class EvaluationCycles19To23AndFeedbackTests
             var analyzer = new ArchitectureAnalyzerService();
 
             // 1. MCP-01: Colliding analyzer diagnostic ID gets namespaced as analyzer:{id}
-            var collideGraph = new CodeGraph(
-                rootPath: tempDir,
-                nodes: [new CodeNode("C22.Sample", "Sample", "C22.Sample", NodeKind.Type, "C22", "C22", TypeKind.Class)],
-                edges: [],
-                projects: [new ArchLens.Model.ProjectInfo("C22", "C22.csproj", "net10.0", [], [], 1, 1)],
-                analyzerDiagnostics:
-                [
+            var collideGraph = new CodeGraph(tempDir, [new CodeNode("C22.Sample", "Sample", "C22.Sample", NodeKind.Type, "C22") { Namespace = "C22", TypeKind = TypeKind.Class }], [], new CodeGraphOptions
+            {
+                Projects = [new ArchLens.Model.ProjectInfo("C22", "C22.csproj", "net10.0", [], [], 1, 1)],
+                AnalyzerDiagnostics = [
                     new AnalyzerDiagnostic("CA1822", "Mark members as static", "Performance", RuleSeverity.Info, "Member can be static", new SourceLocation("Sample.cs", 5, 1), "C22")
-                ]);
+                ]
+            });
             var collidingRule = new MaxMetricRule("CA1822", "Custom CA1822 rule", "Custom colliding rule", RuleSeverity.Warning, "lines", 0, scope: NodeKind.Type);
             var collideReport = analyzer.CheckRules(collideGraph, [collidingRule], includeAnalyzerDiagnostics: true);
             Assert.Contains(collideReport.EvaluatedRules!, r => r.Id == "CA1822" && r.Name == "Custom CA1822 rule");
@@ -751,40 +742,34 @@ public sealed class EvaluationCycles19To23AndFeedbackTests
             Assert.Contains(collideReport.Violations, v => v.RuleId == "analyzer:CA1822");
 
             // 2. MCP-02: Expanding an SCC (X<->Y -> X<->Y<->Z) must NOT report X<->Y as resolved
-            var baseCycleGraph = new CodeGraph(
-                rootPath: tempDir,
-                nodes:
-                [
-                    new CodeNode("ns:App.X", "App.X", "App.X", NodeKind.Namespace, "App", "App.X"),
-                    new CodeNode("ns:App.Y", "App.Y", "App.Y", NodeKind.Namespace, "App", "App.Y"),
-                    new CodeNode("App.X.A", "A", "App.X.A", NodeKind.Type, "App", "App.X", TypeKind.Class),
-                    new CodeNode("App.Y.B", "B", "App.Y.B", NodeKind.Type, "App", "App.Y", TypeKind.Class)
-                ],
-                edges:
-                [
+            var baseCycleGraph = new CodeGraph(tempDir, [
+                    new CodeNode("ns:App.X", "App.X", "App.X", NodeKind.Namespace, "App") { Namespace = "App.X" },
+                    new CodeNode("ns:App.Y", "App.Y", "App.Y", NodeKind.Namespace, "App") { Namespace = "App.Y" },
+                    new CodeNode("App.X.A", "A", "App.X.A", NodeKind.Type, "App") { Namespace = "App.X", TypeKind = TypeKind.Class },
+                    new CodeNode("App.Y.B", "B", "App.Y.B", NodeKind.Type, "App") { Namespace = "App.Y", TypeKind = TypeKind.Class }
+                ], [
                     new DependencyEdge("App.X.A", "App.Y.B", DependencyKind.FieldOrProperty),
                     new DependencyEdge("App.Y.B", "App.X.A", DependencyKind.FieldOrProperty)
-                ],
-                projects: [new ArchLens.Model.ProjectInfo("App", "App.csproj", "net10.0", [], [], 2, 2)]);
-            var grownCycleGraph = new CodeGraph(
-                rootPath: tempDir,
-                nodes:
-                [
-                    new CodeNode("ns:App.X", "App.X", "App.X", NodeKind.Namespace, "App", "App.X"),
-                    new CodeNode("ns:App.Y", "App.Y", "App.Y", NodeKind.Namespace, "App", "App.Y"),
-                    new CodeNode("ns:App.Z", "App.Z", "App.Z", NodeKind.Namespace, "App", "App.Z"),
-                    new CodeNode("App.X.A", "A", "App.X.A", NodeKind.Type, "App", "App.X", TypeKind.Class),
-                    new CodeNode("App.Y.B", "B", "App.Y.B", NodeKind.Type, "App", "App.Y", TypeKind.Class),
-                    new CodeNode("App.Z.C", "C", "App.Z.C", NodeKind.Type, "App", "App.Z", TypeKind.Class)
-                ],
-                edges:
-                [
+                ], new CodeGraphOptions
+            {
+                Projects = [new ArchLens.Model.ProjectInfo("App", "App.csproj", "net10.0", [], [], 2, 2)]
+            });
+            var grownCycleGraph = new CodeGraph(tempDir, [
+                    new CodeNode("ns:App.X", "App.X", "App.X", NodeKind.Namespace, "App") { Namespace = "App.X" },
+                    new CodeNode("ns:App.Y", "App.Y", "App.Y", NodeKind.Namespace, "App") { Namespace = "App.Y" },
+                    new CodeNode("ns:App.Z", "App.Z", "App.Z", NodeKind.Namespace, "App") { Namespace = "App.Z" },
+                    new CodeNode("App.X.A", "A", "App.X.A", NodeKind.Type, "App") { Namespace = "App.X", TypeKind = TypeKind.Class },
+                    new CodeNode("App.Y.B", "B", "App.Y.B", NodeKind.Type, "App") { Namespace = "App.Y", TypeKind = TypeKind.Class },
+                    new CodeNode("App.Z.C", "C", "App.Z.C", NodeKind.Type, "App") { Namespace = "App.Z", TypeKind = TypeKind.Class }
+                ], [
                     new DependencyEdge("App.X.A", "App.Y.B", DependencyKind.FieldOrProperty),
                     new DependencyEdge("App.Y.B", "App.X.A", DependencyKind.FieldOrProperty),
                     new DependencyEdge("App.X.A", "App.Z.C", DependencyKind.FieldOrProperty),
                     new DependencyEdge("App.Z.C", "App.X.A", DependencyKind.FieldOrProperty)
-                ],
-                projects: [new ArchLens.Model.ProjectInfo("App", "App.csproj", "net10.0", [], [], 3, 3)]);
+                ], new CodeGraphOptions
+            {
+                Projects = [new ArchLens.Model.ProjectInfo("App", "App.csproj", "net10.0", [], [], 3, 3)]
+            });
             var diffReport = analyzer.DiffSnapshots(
                 new ArchitectureSnapshot("b1", tempDir, DateTimeOffset.UtcNow.AddMinutes(-1), baseCycleGraph),
                 new ArchitectureSnapshot("c1", tempDir, DateTimeOffset.UtcNow, grownCycleGraph));
@@ -1030,8 +1015,8 @@ public sealed class EvaluationCycles19To23AndFeedbackTests
             const string configPath = ".archlens.yaml";
             var nodes = new CodeNode[]
             {
-                new("App.Parent", "Parent", "App.Parent", NodeKind.Type, "App", "App"),
-                new("App.Child.Component", "Component", "App.Child.Component", NodeKind.Type, "App", "App.Child")
+                new CodeNode("App.Parent", "Parent", "App.Parent", NodeKind.Type, "App") { Namespace = "App" },
+                new CodeNode("App.Child.Component", "Component", "App.Child.Component", NodeKind.Type, "App") { Namespace = "App.Child" }
             };
             var graph = new CodeGraph(tempDir, nodes,
                 [
@@ -1079,8 +1064,8 @@ public sealed class EvaluationCycles19To23AndFeedbackTests
     {
         var nodes = new CodeNode[]
         {
-            new("App.First.Node", "Node", "App.First.Node", NodeKind.Type, "First", "App.First"),
-            new("App.Second.Node", "Node", "App.Second.Node", NodeKind.Type, "Second", "App.Second")
+            new CodeNode("App.First.Node", "Node", "App.First.Node", NodeKind.Type, "First") { Namespace = "App.First" },
+            new CodeNode("App.Second.Node", "Node", "App.Second.Node", NodeKind.Type, "Second") { Namespace = "App.Second" }
         };
         var graph = new CodeGraph("C:/repo", nodes,
             [
@@ -1123,9 +1108,9 @@ public sealed class EvaluationCycles19To23AndFeedbackTests
             """);
         var graph = new CodeGraph("C:/repo",
             [
-                new("App.Legacy", "Legacy", "App.Legacy", NodeKind.Type, "App", "App", LineCount: 20),
-                new("App.LegacyGrew", "LegacyGrew", "App.LegacyGrew", NodeKind.Type, "App", "App", LineCount: 21),
-                new("App.New", "New", "App.New", NodeKind.Type, "App", "App", LineCount: 20)
+                new CodeNode("App.Legacy", "Legacy", "App.Legacy", NodeKind.Type, "App") { Namespace = "App", LineCount = 20 },
+                new CodeNode("App.LegacyGrew", "LegacyGrew", "App.LegacyGrew", NodeKind.Type, "App") { Namespace = "App", LineCount = 21 },
+                new CodeNode("App.New", "New", "App.New", NodeKind.Type, "App") { Namespace = "App", LineCount = 20 }
             ], []);
 
         var report = new ArchitectureAnalyzerService().CheckRules(graph, rules);
@@ -1144,10 +1129,10 @@ public sealed class EvaluationCycles19To23AndFeedbackTests
         var graph = new CodeGraph("C:/repo",
             [
                 target,
-                new("A.Request", "Request", "A.Request", NodeKind.Type, "App", ContainingTypeId: "A"),
+                new CodeNode("A.Request", "Request", "A.Request", NodeKind.Type, "App") { ContainingTypeId = "A" },
                 new("Agent", "Agent", "Agent", NodeKind.Type, "App"),
-                new("Agent.Event", "Event", "Agent.Event", NodeKind.Type, "App", ContainingTypeId: "Agent"),
-                new("Agent.Event.Payload", "Payload", "Agent.Event.Payload", NodeKind.Type, "App", ContainingTypeId: "Agent.Event"),
+                new CodeNode("Agent.Event", "Event", "Agent.Event", NodeKind.Type, "App") { ContainingTypeId = "Agent" },
+                new CodeNode("Agent.Event.Payload", "Payload", "Agent.Event.Payload", NodeKind.Type, "App") { ContainingTypeId = "Agent.Event" },
                 new("Caller", "Caller", "Caller", NodeKind.Type, "App")
             ],
             [
@@ -1179,11 +1164,15 @@ public sealed class EvaluationCycles19To23AndFeedbackTests
             // 1. Generic type query without <T> resolves to type, NOT unrelated consumer method with Box<int> parameter
             var resNodes = new List<CodeNode>
             {
-                new("Imp.Box<T>", "Box<T>", "Imp.Box<T>", NodeKind.Type, "App", "Imp", TypeKind.Class),
-                new("Imp.OnlyCaller", "OnlyCaller", "Imp.OnlyCaller", NodeKind.Type, "App", "Imp", TypeKind.Class),
-                new("Imp.OnlyCaller.Consume(Imp.Box<int>)", "Consume", "Imp.OnlyCaller.Consume(Imp.Box<int>)", NodeKind.Method, "App", "Imp", ContainingTypeId: "Imp.OnlyCaller")
+                new CodeNode("Imp.Box<T>", "Box<T>", "Imp.Box<T>", NodeKind.Type, "App") { Namespace = "Imp", TypeKind = TypeKind.Class },
+                new CodeNode("Imp.OnlyCaller", "OnlyCaller", "Imp.OnlyCaller", NodeKind.Type, "App") { Namespace = "Imp", TypeKind = TypeKind.Class },
+                new CodeNode("Imp.OnlyCaller.Consume(Imp.Box<int>)", "Consume", "Imp.OnlyCaller.Consume(Imp.Box<int>)", NodeKind.Method, "App")
+                {
+                    Namespace = "Imp",
+                    ContainingTypeId = "Imp.OnlyCaller"
+                }
             };
-            var resGraph = new CodeGraph(tempDir, resNodes, [], methodsIncluded: true);
+            var resGraph = new CodeGraph(tempDir, resNodes, [], new CodeGraphOptions { MethodsIncluded = true });
             var (resolved, ambiguous) = ArchitectureAnalyzerService.ResolveNodeWithAmbiguity(resGraph, "Imp.Box");
             Assert.Empty(ambiguous);
             Assert.NotNull(resolved);
@@ -1193,19 +1182,76 @@ public sealed class EvaluationCycles19To23AndFeedbackTests
             //    and skips marker interfaces / data base classes so dead entities report 0 dependents
             var impNodes = new List<CodeNode>
             {
-                new("App.Container<T>.EntryA<U>", "EntryA<U>", "App.Container<T>.EntryA<U>", NodeKind.Type, "App", "App", TypeKind.Class, Location: new SourceLocation("A.cs", 1, 1), LineCount: 3),
-                new("App.Container<T>.EntryB<U>", "EntryB<U>", "App.Container<T>.EntryB<U>", NodeKind.Type, "App", "App", TypeKind.Class, Location: new SourceLocation("A.cs", 5, 1), LineCount: 3),
-                new("App.ServiceSetup", "ServiceSetup", "App.ServiceSetup", NodeKind.Type, "App", "App", TypeKind.Class, Location: new SourceLocation("S.cs", 1, 1), LineCount: 10),
-                new("App.IAggregateRoot", "IAggregateRoot", "App.IAggregateRoot", NodeKind.Type, "App", "App", TypeKind.Interface, Location: new SourceLocation("M.cs", 1, 1), LineCount: 1, MemberCount: 0),
-                new("App.BaseEntity", "BaseEntity", "App.BaseEntity", NodeKind.Type, "App", "App", TypeKind.Class, IsAbstract: true, Location: new SourceLocation("B.cs", 1, 1), LineCount: 4, CyclomaticComplexity: 0, MemberCount: 1),
-                new("App.DeadBuyer", "DeadBuyer", "App.DeadBuyer", NodeKind.Type, "App", "App", TypeKind.Class, Location: new SourceLocation("D.cs", 1, 1), LineCount: 4),
-                new("App.CatalogConfig", "CatalogConfig", "App.CatalogConfig", NodeKind.Type, "App", "App", TypeKind.Class, Location: new SourceLocation("C.cs", 1, 1), LineCount: 10),
-                new("App.Container<T>.IWorker<U>", "IWorker<U>", "App.Container<T>.IWorker<U>", NodeKind.Type, "App", "App", TypeKind.Interface, MemberCount: 1),
-                new("App.Container<T>.IWorker<U>.Execute(T, U)", "Execute", "App.Container<T>.IWorker<U>.Execute(T, U)", NodeKind.Method, "App", "App", ContainingTypeId: "App.Container<T>.IWorker<U>"),
-                new("App.WorkerImpl", "WorkerImpl", "App.WorkerImpl", NodeKind.Type, "App", "App", TypeKind.Class),
-                new("App.WorkerImpl.Execute(int, string)", "Execute", "App.WorkerImpl.Execute(int, string)", NodeKind.Method, "App", "App", ContainingTypeId: "App.WorkerImpl"),
-                new("App.WorkerCaller", "WorkerCaller", "App.WorkerCaller", NodeKind.Type, "App", "App", TypeKind.Class),
-                new("App.WorkerCaller.Run()", "Run", "App.WorkerCaller.Run()", NodeKind.Method, "App", "App", ContainingTypeId: "App.WorkerCaller")
+                new CodeNode("App.Container<T>.EntryA<U>", "EntryA<U>", "App.Container<T>.EntryA<U>", NodeKind.Type, "App")
+                {
+                    Namespace = "App",
+                    TypeKind = TypeKind.Class,
+                    Location = new SourceLocation("A.cs", 1, 1),
+                    LineCount = 3
+                },
+                new CodeNode("App.Container<T>.EntryB<U>", "EntryB<U>", "App.Container<T>.EntryB<U>", NodeKind.Type, "App")
+                {
+                    Namespace = "App",
+                    TypeKind = TypeKind.Class,
+                    Location = new SourceLocation("A.cs", 5, 1),
+                    LineCount = 3
+                },
+                new CodeNode("App.ServiceSetup", "ServiceSetup", "App.ServiceSetup", NodeKind.Type, "App")
+                {
+                    Namespace = "App",
+                    TypeKind = TypeKind.Class,
+                    Location = new SourceLocation("S.cs", 1, 1),
+                    LineCount = 10
+                },
+                new CodeNode("App.IAggregateRoot", "IAggregateRoot", "App.IAggregateRoot", NodeKind.Type, "App")
+                {
+                    Namespace = "App",
+                    TypeKind = TypeKind.Interface,
+                    Location = new SourceLocation("M.cs", 1, 1),
+                    LineCount = 1
+                },
+                new CodeNode("App.BaseEntity", "BaseEntity", "App.BaseEntity", NodeKind.Type, "App")
+                {
+                    Namespace = "App",
+                    TypeKind = TypeKind.Class,
+                    IsAbstract = true,
+                    Location = new SourceLocation("B.cs", 1, 1),
+                    LineCount = 4,
+                    MemberCount = 1
+                },
+                new CodeNode("App.DeadBuyer", "DeadBuyer", "App.DeadBuyer", NodeKind.Type, "App")
+                {
+                    Namespace = "App",
+                    TypeKind = TypeKind.Class,
+                    Location = new SourceLocation("D.cs", 1, 1),
+                    LineCount = 4
+                },
+                new CodeNode("App.CatalogConfig", "CatalogConfig", "App.CatalogConfig", NodeKind.Type, "App")
+                {
+                    Namespace = "App",
+                    TypeKind = TypeKind.Class,
+                    Location = new SourceLocation("C.cs", 1, 1),
+                    LineCount = 10
+                },
+                new CodeNode("App.Container<T>.IWorker<U>", "IWorker<U>", "App.Container<T>.IWorker<U>", NodeKind.Type, "App")
+                {
+                    Namespace = "App",
+                    TypeKind = TypeKind.Interface,
+                    MemberCount = 1
+                },
+                new CodeNode("App.Container<T>.IWorker<U>.Execute(T, U)", "Execute", "App.Container<T>.IWorker<U>.Execute(T, U)", NodeKind.Method, "App")
+                {
+                    Namespace = "App",
+                    ContainingTypeId = "App.Container<T>.IWorker<U>"
+                },
+                new CodeNode("App.WorkerImpl", "WorkerImpl", "App.WorkerImpl", NodeKind.Type, "App") { Namespace = "App", TypeKind = TypeKind.Class },
+                new CodeNode("App.WorkerImpl.Execute(int, string)", "Execute", "App.WorkerImpl.Execute(int, string)", NodeKind.Method, "App")
+                {
+                    Namespace = "App",
+                    ContainingTypeId = "App.WorkerImpl"
+                },
+                new CodeNode("App.WorkerCaller", "WorkerCaller", "App.WorkerCaller", NodeKind.Type, "App") { Namespace = "App", TypeKind = TypeKind.Class },
+                new CodeNode("App.WorkerCaller.Run()", "Run", "App.WorkerCaller.Run()", NodeKind.Method, "App") { Namespace = "App", ContainingTypeId = "App.WorkerCaller" }
             };
             var impEdges = new List<DependencyEdge>
             {
@@ -1221,7 +1267,7 @@ public sealed class EvaluationCycles19To23AndFeedbackTests
             {
                 new("App.Container<int>.EntryB<string>", "App.Container<int>.EntryB<string>", ServiceLifetimeKind.Singleton, RegisteredByTypeId: "App.ServiceSetup")
             };
-            var impGraph = new CodeGraph(tempDir, impNodes, impEdges, diRegistrations: impDi, methodsIncluded: true);
+            var impGraph = new CodeGraph(tempDir, impNodes, impEdges, new CodeGraphOptions { DiRegistrations = impDi, MethodsIncluded = true });
 
             var entryAImpact = analyzer.AnalyzeImpact(impGraph, "App.Container<T>.EntryA<U>", excludeRegistrations: true)!;
             Assert.Equal(1, entryAImpact.DirectDependentsCount);
@@ -1236,16 +1282,24 @@ public sealed class EvaluationCycles19To23AndFeedbackTests
             // 3. DiGraphAnalyzer: unconditional Add* wins over trailing cross-project TryAdd*
             var diNodes = new List<CodeNode>
             {
-                new("App.IFoo", "IFoo", "App.IFoo", NodeKind.Type, "App", "App", TypeKind.Interface),
-                new("App.IBar", "IBar", "App.IBar", NodeKind.Type, "App", "App", TypeKind.Interface),
-                new("App.ScopedFoo", "ScopedFoo", "App.ScopedFoo", NodeKind.Type, "App", "App", TypeKind.Class),
-                new("App.SingletonFoo", "SingletonFoo", "App.SingletonFoo", NodeKind.Type, "Infra", "Infra", TypeKind.Class),
-                new("App.SingletonBar", "SingletonBar", "App.SingletonBar", NodeKind.Type, "App", "App", TypeKind.Class),
-                new("App.ScopedBar", "ScopedBar", "App.ScopedBar", NodeKind.Type, "Infra", "Infra", TypeKind.Class),
-                new("App.ConsumerFoo", "ConsumerFoo", "App.ConsumerFoo", NodeKind.Type, "App", "App", TypeKind.Class,
-                    Metadata: new Dictionary<string, string> { ["ctorParamTypes"] = "App.IFoo" }),
-                new("App.ConsumerBar", "ConsumerBar", "App.ConsumerBar", NodeKind.Type, "App", "App", TypeKind.Class,
-                    Metadata: new Dictionary<string, string> { ["ctorParamTypes"] = "App.IBar" })
+                new CodeNode("App.IFoo", "IFoo", "App.IFoo", NodeKind.Type, "App") { Namespace = "App", TypeKind = TypeKind.Interface },
+                new CodeNode("App.IBar", "IBar", "App.IBar", NodeKind.Type, "App") { Namespace = "App", TypeKind = TypeKind.Interface },
+                new CodeNode("App.ScopedFoo", "ScopedFoo", "App.ScopedFoo", NodeKind.Type, "App") { Namespace = "App", TypeKind = TypeKind.Class },
+                new CodeNode("App.SingletonFoo", "SingletonFoo", "App.SingletonFoo", NodeKind.Type, "Infra") { Namespace = "Infra", TypeKind = TypeKind.Class },
+                new CodeNode("App.SingletonBar", "SingletonBar", "App.SingletonBar", NodeKind.Type, "App") { Namespace = "App", TypeKind = TypeKind.Class },
+                new CodeNode("App.ScopedBar", "ScopedBar", "App.ScopedBar", NodeKind.Type, "Infra") { Namespace = "Infra", TypeKind = TypeKind.Class },
+                new CodeNode("App.ConsumerFoo", "ConsumerFoo", "App.ConsumerFoo", NodeKind.Type, "App")
+                {
+                    Namespace = "App",
+                    TypeKind = TypeKind.Class,
+                    Metadata = new Dictionary<string, string> { ["ctorParamTypes"] = "App.IFoo" }
+                },
+                new CodeNode("App.ConsumerBar", "ConsumerBar", "App.ConsumerBar", NodeKind.Type, "App")
+                {
+                    Namespace = "App",
+                    TypeKind = TypeKind.Class,
+                    Metadata = new Dictionary<string, string> { ["ctorParamTypes"] = "App.IBar" }
+                }
             };
             var diRegs = new List<DiRegistration>
             {
@@ -1256,7 +1310,7 @@ public sealed class EvaluationCycles19To23AndFeedbackTests
                 new("App.ConsumerFoo", "App.ConsumerFoo", ServiceLifetimeKind.Singleton, ProjectName: "App"),
                 new("App.ConsumerBar", "App.ConsumerBar", ServiceLifetimeKind.Singleton, ProjectName: "App")
             };
-            var diGraph = new CodeGraph(tempDir, diNodes, [], diRegistrations: diRegs);
+            var diGraph = new CodeGraph(tempDir, diNodes, [], new CodeGraphOptions { DiRegistrations = diRegs });
             var diReport = analyzer.AnalyzeDi(diGraph);
             Assert.Contains(diReport.CaptiveDependencies, c => c.ConsumerTypeId == "App.ConsumerFoo");
             Assert.DoesNotContain(diReport.CaptiveDependencies, c => c.ConsumerTypeId == "App.ConsumerBar");

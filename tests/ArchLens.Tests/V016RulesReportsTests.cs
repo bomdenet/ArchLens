@@ -31,32 +31,36 @@ public sealed class V016RulesReportsTests
         meta.TryAdd("maxMethodCognitiveComplexity", cognitive.ToString());
 
         return new CodeNode(
-            Id: fullName,
-            Name: shortName,
-            FullName: fullName,
-            Kind: NodeKind.Type,
-            ProjectName: project,
-            Namespace: ns,
-            TypeKind: typeKind,
-            Accessibility: accessibility,
-            Location: location ?? new SourceLocation($"{project}/{shortName}.cs", 10, 1),
-            LineCount: lineCount,
-            CyclomaticComplexity: cc,
-            ConstructorParameterCount: ctorParams,
-            Metadata: meta,
-            CognitiveComplexity: cognitive,
-            Lcom4: lcom4);
+            fullName,
+            shortName,
+            fullName,
+            NodeKind.Type,
+            project)
+        {
+            Namespace = ns,
+            TypeKind = typeKind,
+            Accessibility = accessibility,
+            Location = location ?? new SourceLocation($"{project}/{shortName}.cs", 10, 1),
+            LineCount = lineCount,
+            CyclomaticComplexity = cc,
+            ConstructorParameterCount = ctorParams,
+            Metadata = meta,
+            CognitiveComplexity = cognitive,
+            Lcom4 = lcom4
+        };
     }
 
     private static CodeNode MakeProjectNode(string name, string filePath, string outputKind = "DynamicallyLinkedLibrary") =>
-        new(
-            Id: $"proj:{name}",
-            Name: name,
-            FullName: name,
-            Kind: NodeKind.Project,
-            ProjectName: name,
-            Location: new SourceLocation(filePath, 1, 1),
-            Metadata: new Dictionary<string, string>(StringComparer.Ordinal) { ["outputKind"] = outputKind });
+        new CodeNode(
+            $"proj:{name}",
+            name,
+            name,
+            NodeKind.Project,
+            name)
+        {
+            Location = new SourceLocation(filePath, 1, 1),
+            Metadata = new Dictionary<string, string>(StringComparer.Ordinal) { ["outputKind"] = outputKind }
+        };
 
     [Fact]
     public void Presets_CalibratedThresholds_AndExpandedLayerAliases_AvoidFalsePositives()
@@ -99,7 +103,8 @@ public sealed class V016RulesReportsTests
         Assert.Contains(cleanReport.Violations, v => v.RuleId == "CLEAN-002" && v.NodeId == "MyApp.UseCases.CreateOrder" && v.TargetNodeId == "MyApp.Bot.TelegramHandler");
 
         // Rootless 'App.Application -> App.Domain' must NOT falsely fire CLEAN-002 even though Presentation includes 'App'
-        var appRootGraph = new CodeGraph("/repo",
+        var appRootGraph = new CodeGraph(
+            "/repo",
             [
                 MakeType("App.Domain.Order", "App.Domain", "Domain"),
                 MakeType("App.Application.OrderService", "App.Application", "Application")
@@ -221,10 +226,14 @@ public sealed class V016RulesReportsTests
                 MakeType("SandboxApp.Program", "SandboxApp", "SandboxApp")
             ],
             [],
-            [
-                new ProjectInfo("MySdk", "src/MySdk/MySdk.csproj", "net10.0", [], [], 2, 2),
-                new ProjectInfo("SandboxApp", "sandbox/SandboxApp/SandboxApp.csproj", "net10.0", ["MySdk"], [], 1, 1)
-            ]);
+            new CodeGraphOptions
+            {
+                Projects = [
+                    new ProjectInfo("MySdk", "src/MySdk/MySdk.csproj", "net10.0", [], [], 2, 2),
+                    new ProjectInfo("SandboxApp", "sandbox/SandboxApp/SandboxApp.csproj", "net10.0", ["MySdk"], [], 1, 1)
+                ]
+            }
+        );
         var libSuggestion = analyzer.SuggestConfig(libGraph);
         Assert.Equal("library", libSuggestion.RecommendedPreset);
         Assert.Equal("MySdk", libSuggestion.RootNamespace);
@@ -242,7 +251,11 @@ public sealed class V016RulesReportsTests
                 MakeType("ContosoUniversity.Pages.Departments.IndexModel", "ContosoUniversity.Pages.Departments", "ContosoUniversity")
             ],
             [],
-            [new ProjectInfo("ContosoUniversity", "ContosoUniversity/ContosoUniversity.csproj", "net10.0", [], ["Microsoft.AspNetCore.App"], 2, 2)]);
+            new CodeGraphOptions
+            {
+                Projects = [new ProjectInfo("ContosoUniversity", "ContosoUniversity/ContosoUniversity.csproj", "net10.0", [], ["Microsoft.AspNetCore.App"], 2, 2)]
+            }
+        );
         var vsaSuggestion = ArchitectureTopologyInferrer.Infer(vsaGraph);
         Assert.Equal("vertical-slice", vsaSuggestion.RecommendedPreset);
         Assert.NotEmpty(yamlProvider.ParseYaml(vsaSuggestion.Yaml));
@@ -256,7 +269,11 @@ public sealed class V016RulesReportsTests
                 MakeType("Shop.Modules.Billing.BillingService", "Shop.Modules.Billing", "Shop.Host")
             ],
             [],
-            [new ProjectInfo("Shop.Host", "src/Shop.Host/Shop.Host.csproj", "net10.0", [], [], 2, 2)]);
+            new CodeGraphOptions
+            {
+                Projects = [new ProjectInfo("Shop.Host", "src/Shop.Host/Shop.Host.csproj", "net10.0", [], [], 2, 2)]
+            }
+        );
         var modSuggestion = ArchitectureTopologyInferrer.Infer(modGraph);
         Assert.Equal("modular-monolith", modSuggestion.RecommendedPreset);
         Assert.NotEmpty(yamlProvider.ParseYaml(modSuggestion.Yaml));
@@ -277,13 +294,17 @@ public sealed class V016RulesReportsTests
                 MakeType("Dream.OpenRouter.OpenRouterClient", "Dream.OpenRouter", "Dream.OpenRouter")
             ],
             [],
-            [
-                new ProjectInfo("PoliticalBot.App", "src/PoliticalBot.App/PoliticalBot.App.csproj", "net10.0", ["PoliticalBot.Data", "PoliticalBot.Llm", "PoliticalBot.SharedKernel"], [], 1, 1),
-                new ProjectInfo("PoliticalBot.Data", "src/PoliticalBot.Data/PoliticalBot.Data.csproj", "net10.0", ["PoliticalBot.SharedKernel"], ["Microsoft.EntityFrameworkCore"], 1, 1),
-                new ProjectInfo("PoliticalBot.Llm", "src/PoliticalBot.Llm/PoliticalBot.Llm.csproj", "net10.0", ["PoliticalBot.SharedKernel", "Dream.OpenRouter"], [], 1, 1),
-                new ProjectInfo("PoliticalBot.SharedKernel", "src/PoliticalBot.SharedKernel/PoliticalBot.SharedKernel.csproj", "net10.0", [], [], 1, 1),
-                new ProjectInfo("Dream.OpenRouter", "vendor/Dream.OpenRouter/Dream.OpenRouter.csproj", "net10.0", [], [], 1, 1)
-            ]);
+            new CodeGraphOptions
+            {
+                Projects = [
+                    new ProjectInfo("PoliticalBot.App", "src/PoliticalBot.App/PoliticalBot.App.csproj", "net10.0", ["PoliticalBot.Data", "PoliticalBot.Llm", "PoliticalBot.SharedKernel"], [], 1, 1),
+                    new ProjectInfo("PoliticalBot.Data", "src/PoliticalBot.Data/PoliticalBot.Data.csproj", "net10.0", ["PoliticalBot.SharedKernel"], ["Microsoft.EntityFrameworkCore"], 1, 1),
+                    new ProjectInfo("PoliticalBot.Llm", "src/PoliticalBot.Llm/PoliticalBot.Llm.csproj", "net10.0", ["PoliticalBot.SharedKernel", "Dream.OpenRouter"], [], 1, 1),
+                    new ProjectInfo("PoliticalBot.SharedKernel", "src/PoliticalBot.SharedKernel/PoliticalBot.SharedKernel.csproj", "net10.0", [], [], 1, 1),
+                    new ProjectInfo("Dream.OpenRouter", "vendor/Dream.OpenRouter/Dream.OpenRouter.csproj", "net10.0", [], [], 1, 1)
+                ]
+            }
+        );
         var botSuggestion = ArchitectureTopologyInferrer.Infer(botGraph);
         Assert.Equal("clean-architecture", botSuggestion.RecommendedPreset);
         Assert.Equal("PoliticalBot", botSuggestion.RootNamespace);
@@ -302,7 +323,11 @@ public sealed class V016RulesReportsTests
                 MakeType("Feedback.IntakeStore", "Feedback", "Feedback")
             ],
             [],
-            [new ProjectInfo("Feedback", "Feedback.csproj", "net10.0", [], [], 2, 2)]);
+            new CodeGraphOptions
+            {
+                Projects = [new ProjectInfo("Feedback", "Feedback.csproj", "net10.0", [], [], 2, 2)]
+            }
+        );
         var flatSuggestion = ArchitectureTopologyInferrer.Infer(flatGraph);
         Assert.Equal("minimal", flatSuggestion.RecommendedPreset);
         Assert.NotEmpty(yamlProvider.ParseYaml(flatSuggestion.Yaml));
@@ -349,7 +374,8 @@ public sealed class V016RulesReportsTests
         Assert.Contains(rules, r => r.Id == "R-ALLOW");
 
         // Verify alias layer mappings actually wired into CLEAN-001 (core -> infra/data/ui)
-        var graph = new CodeGraph("/repo",
+        var graph = new CodeGraph(
+            "/repo",
             [
                 MakeType("MyApp.Kernel.Order", "MyApp.Kernel", "KernelProj"),
                 MakeType("MyApp.Postgres.Db", "MyApp.Postgres", "InfraProj"),
@@ -385,7 +411,16 @@ public sealed class V016RulesReportsTests
             new("CA2213", "Disposable fields", "Usage", RuleSeverity.Error, "Dispose field", new SourceLocation("A.cs", 80), "ProjA")
         };
 
-        var graph = new CodeGraph("/repo", [], [], analyzerDiagnostics: diagnostics, analyzersLoadedCount: 5);
+        var graph = new CodeGraph(
+            "/repo",
+            [],
+            [],
+            new CodeGraphOptions
+            {
+                AnalyzerDiagnostics = diagnostics,
+                AnalyzersLoadedCount = 5
+            }
+        );
         var analyzer = new ArchitectureAnalyzerService();
 
         // 1. Default report computes RuleSummary, ByCategory, ByProject
@@ -423,14 +458,16 @@ public sealed class V016RulesReportsTests
     [Fact]
     public void DiffSnapshots_ComputesComplexityCognitiveDeadCodeDeltas_AndBaselineSource()
     {
-        var baseGraph = new CodeGraph("/repo",
+        var baseGraph = new CodeGraph(
+            "/repo",
             [
                 MakeType("App.Program", "App", "App", cc: 5, cognitive: 4, metadata: new Dictionary<string, string> { ["isEntryPointMain"] = "true" }),
                 MakeType("App.Used", "App", "App", cc: 10, cognitive: 8)
             ],
             [new DependencyEdge("App.Program", "App.Used", DependencyKind.MethodCall)]);
 
-        var currGraph = new CodeGraph("/repo",
+        var currGraph = new CodeGraph(
+            "/repo",
             [
                 MakeType("App.Program", "App", "App", cc: 5, cognitive: 4, metadata: new Dictionary<string, string> { ["isEntryPointMain"] = "true" }),
                 MakeType("App.Used", "App", "App", cc: 17, cognitive: 15),
@@ -528,11 +565,14 @@ public sealed class V016RulesReportsTests
                 new DependencyEdge("MyApp.A.ServiceA", "MyApp.A.Sub.Child", DependencyKind.MethodCall),
                 new DependencyEdge("MyApp.A.Sub.Child", "MyApp.A.ServiceA", DependencyKind.MethodCall)
             ],
-            analyzerDiagnostics:
-            [
-                new AnalyzerDiagnostic("CA2000", "Dispose objects", "Reliability", RuleSeverity.Warning, "Dispose handle", new SourceLocation("ServiceA.cs", 12), "MyApp")
-            ],
-            analyzersLoadedCount: 2);
+            new CodeGraphOptions
+            {
+                AnalyzerDiagnostics = [
+                    new AnalyzerDiagnostic("CA2000", "Dispose objects", "Reliability", RuleSeverity.Warning, "Dispose handle", new SourceLocation("ServiceA.cs", 12), "MyApp")
+                ],
+                AnalyzersLoadedCount = 2
+            }
+        );
 
         var snap = new ArchitectureSnapshot("snap-1", @"C:\Users\alice\source\repos\MyApp\MyApp.slnx", DateTimeOffset.UtcNow, graph);
         var rulesReport = new RuleCheckReport(
@@ -582,8 +622,15 @@ public sealed class V016RulesReportsTests
         Directory.CreateDirectory(tempDir);
         try
         {
-            var graph = new CodeGraph(tempDir, [MakeType("App.Order", "App", "App")], [],
-                [new ProjectInfo("App", "App.csproj", "net10.0", [], [], 1, 1)]);
+            var graph = new CodeGraph(
+                tempDir,
+                [MakeType("App.Order", "App", "App")],
+                [],
+                new CodeGraphOptions
+                {
+                    Projects = [new ProjectInfo("App", "App.csproj", "net10.0", [], [], 1, 1)]
+                }
+            );
             var snap = new ArchitectureSnapshot("snap-compact", tempDir, DateTimeOffset.UtcNow, graph);
 
             var compactPath = Path.Combine(tempDir, ".archlens-baseline.json");

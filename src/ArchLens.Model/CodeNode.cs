@@ -1,28 +1,47 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Text.Json.Serialization;
 
 namespace ArchLens.Model;
 
-public sealed record CodeNode(
-    string Id,
-    string Name,
-    string FullName,
-    NodeKind Kind,
-    string ProjectName,
-    string? Namespace = null,
-    TypeKind? TypeKind = null,
-    AccessibilityKind Accessibility = AccessibilityKind.Internal,
-    bool IsAbstract = false,
-    bool IsStatic = false,
-    SourceLocation? Location = null,
-    int LineCount = 0,
-    int CyclomaticComplexity = 0,
-    int ConstructorParameterCount = 0,
-    int MemberCount = 0,
-    IReadOnlyDictionary<string, string>? Metadata = null,
-    int CognitiveComplexity = 0,
-    int Lcom4 = 0,
-    string? ContainingTypeId = null)
+public sealed record CodeNode
 {
+    [JsonConstructor]
+    public CodeNode() { }
+
+    [SetsRequiredMembers]
+    public CodeNode(
+        string id,
+        string name,
+        string fullName,
+        NodeKind kind,
+        string projectName)
+    {
+        Id = id;
+        Name = name;
+        FullName = fullName;
+        Kind = kind;
+        ProjectName = projectName;
+    }
+
+    public required string Id { get; init; }
+    public required string Name { get; init; }
+    public required string FullName { get; init; }
+    public required NodeKind Kind { get; init; }
+    public required string ProjectName { get; init; }
+    public string? Namespace { get; init; }
+    public TypeKind? TypeKind { get; init; }
+    public AccessibilityKind Accessibility { get; init; } = AccessibilityKind.Internal;
+    public bool IsAbstract { get; init; }
+    public bool IsStatic { get; init; }
+    public SourceLocation? Location { get; init; }
+    public int LineCount { get; init; }
+    public int CyclomaticComplexity { get; init; }
+    public int ConstructorParameterCount { get; init; }
+    public int MemberCount { get; init; }
+    public IReadOnlyDictionary<string, string>? Metadata { get; init; }
+    public int CognitiveComplexity { get; init; }
+    public int Lcom4 { get; init; }
+    public string? ContainingTypeId { get; init; }
     public string? GetMetadataValue(string key) =>
         Metadata is not null && Metadata.TryGetValue(key, out var value) && !string.IsNullOrWhiteSpace(value)
             ? value

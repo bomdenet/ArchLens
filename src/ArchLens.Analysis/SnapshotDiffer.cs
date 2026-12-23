@@ -72,30 +72,32 @@ internal static class SnapshotDiffer
             baseline,
             current);
 
-        return new SnapshotDiffResult(
-            BaselineSnapshotId: baseline.SnapshotId,
-            CurrentSnapshotId: current.SnapshotId,
-            TypeCountDelta: currTypeNodes.Count - baseTypeNodes.Count,
-            EdgeCountDelta: current.Graph.Edges.Count - baseline.Graph.Edges.Count,
-            CycleCountDelta: cycleCountDelta,
-            ViolationCountDelta: currViolations.Count - baseViolations.Count,
-            AddedCycles: addedCycles,
-            ResolvedCycles: resolvedCycles,
-            NewViolations: newViolations,
-            ResolvedViolations: resolvedViolations,
-            VacuousConfiguration: SnapshotDiffGraphComparer.ResolveVacuousConfiguration(currReport),
-            Note: diffNotes.Count > 0 ? string.Join(" ", diffNotes) : null,
-            BaselineViolationCount: baseViolations.Count,
-            CurrentViolationCount: currViolations.Count,
-            ConfigurationError: SnapshotDiffGraphComparer.ComputeConfigurationError(
+        return new SnapshotDiffResult
+        {
+            BaselineSnapshotId = baseline.SnapshotId,
+            CurrentSnapshotId = current.SnapshotId,
+            TypeCountDelta = currTypeNodes.Count - baseTypeNodes.Count,
+            EdgeCountDelta = current.Graph.Edges.Count - baseline.Graph.Edges.Count,
+            CycleCountDelta = cycleCountDelta,
+            ViolationCountDelta = currViolations.Count - baseViolations.Count,
+            AddedCycles = addedCycles,
+            ResolvedCycles = resolvedCycles,
+            NewViolations = newViolations,
+            ResolvedViolations = resolvedViolations,
+            VacuousConfiguration = SnapshotDiffGraphComparer.ResolveVacuousConfiguration(currReport),
+            Note = diffNotes.Count > 0 ? string.Join(" ", diffNotes) : null,
+            BaselineViolationCount = baseViolations.Count,
+            CurrentViolationCount = currViolations.Count,
+            ConfigurationError = SnapshotDiffGraphComparer.ComputeConfigurationError(
                 incompatibleMethodBaseline,
                 baseReport,
                 currReport),
-            BaselineRulesDiffer: baselineRulesDiffer,
-            TotalComplexityDelta: totalComplexityDelta,
-            TotalCognitiveDelta: totalCognitiveDelta,
-            DeadCodeCountDelta: deadCodeCountDelta,
-            BaselineSource: baselineSource);
+            BaselineRulesDiffer = baselineRulesDiffer,
+            TotalComplexityDelta = totalComplexityDelta,
+            TotalCognitiveDelta = totalCognitiveDelta,
+            DeadCodeCountDelta = deadCodeCountDelta,
+            BaselineSource = baselineSource
+        };
     }
 
     private static int? ComputeCognitiveDelta(

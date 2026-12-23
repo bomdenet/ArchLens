@@ -207,9 +207,17 @@ public sealed class V0163ExtractionTests
                     "stale-id",
                     csproj,
                     DateTimeOffset.UtcNow,
-                    new CodeGraph(tempDir, [], [], [], analyzerDiagnostics: [
-                        new AnalyzerDiagnostic("CA9999", "Stale", "Design", RuleSeverity.Warning, "Stale", null, "LeakApp")
-                    ]));
+                    new CodeGraph(
+                        tempDir,
+                        [],
+                        [],
+                        new CodeGraphOptions
+                        {
+                            AnalyzerDiagnostics = [
+                                new AnalyzerDiagnostic("CA9999", "Stale", "Design", RuleSeverity.Warning, "Stale", null, "LeakApp")
+                            ]
+                        }
+                    ));
                 var stubCache = new BundlelessPersistentCache(bundlelessSnapshot);
                 var countingFallback = new CountingExtractor(roslynFallback);
                 using var sessionFallback = new WorkspaceSessionManager([countingFallback], stubCache, workspaceHooks: RoslynRuntimeWorkspaceHooks.Instance);

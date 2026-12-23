@@ -700,8 +700,18 @@ public sealed class V016ExtractionTests
             using var cache = new SqliteGraphCache(dbPath);
             Assert.True(cache.IsAvailable);
 
-            var graph = new CodeGraph(tempDir,
-                [new CodeNode("Demo.Foo", "Foo", "Demo.Foo", NodeKind.Type, "Demo", "Demo", TypeKind.Class)],
+            var graph = new CodeGraph(
+                tempDir,
+                [new CodeNode(
+                    "Demo.Foo",
+                    "Foo",
+                    "Demo.Foo",
+                    NodeKind.Type,
+                    "Demo")
+                {
+                    Namespace = "Demo",
+                    TypeKind = TypeKind.Class
+                }],
                 []);
             var snap = new ArchitectureSnapshot("snap-test-1", tempDir, DateTimeOffset.UtcNow, graph)
             {

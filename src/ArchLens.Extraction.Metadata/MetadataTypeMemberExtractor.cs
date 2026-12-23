@@ -590,22 +590,24 @@ internal static class MetadataTypeMemberExtractor
             mMeta, isExplicitInterfaceImpl, isImplicitInterfaceImpl, explicitImplInterface,
             matchesInSolutionInterface, hasExternalInterfaces, ctx);
 
-        ctx.Nodes.Add(new CodeNode(
-            Id: methodId,
-            Name: isCctor ? ".cctor" : isCtor ? simpleName : mName,
-            FullName: methodId,
-            Kind: NodeKind.Method,
-            ProjectName: projectName,
-            Namespace: ns,
-            Accessibility: MetadataTypeClassifier.MapMethodAccessibility(md.Attributes),
-            IsAbstract: md.Attributes.HasFlag(MethodAttributes.Abstract),
-            IsStatic: md.Attributes.HasFlag(MethodAttributes.Static),
-            Location: edgeLoc,
-            LineCount: Math.Max(1, methodLines),
-            CyclomaticComplexity: methodCc,
-            ConstructorParameterCount: isCtor ? ctorParamCount : 0,
-            Metadata: mMeta,
-            ContainingTypeId: typeId));
+        ctx.Nodes.Add(new CodeNode
+        {
+            Id = methodId,
+            Name = isCctor ? ".cctor" : isCtor ? simpleName : mName,
+            FullName = methodId,
+            Kind = NodeKind.Method,
+            ProjectName = projectName,
+            Namespace = ns,
+            Accessibility = MetadataTypeClassifier.MapMethodAccessibility(md.Attributes),
+            IsAbstract = md.Attributes.HasFlag(MethodAttributes.Abstract),
+            IsStatic = md.Attributes.HasFlag(MethodAttributes.Static),
+            Location = edgeLoc,
+            LineCount = Math.Max(1, methodLines),
+            CyclomaticComplexity = methodCc,
+            ConstructorParameterCount = isCtor ? ctorParamCount : 0,
+            Metadata = mMeta,
+            ContainingTypeId = typeId
+        });
 
         // Emit explicit Inherits edge for MethodImpl covariant return overrides or normal in-solution overrides
         EmitMethodInheritanceEdge(

@@ -176,26 +176,81 @@ public sealed class V016McpTests
         {
             var graph = new CodeGraph(
                 tempDir,
-                nodes:
                 [
-                    new CodeNode("proj:Acme.Domain", "Acme.Domain", "Acme.Domain", NodeKind.Project, "Acme.Domain", null),
-                    new CodeNode("proj:Acme.Application", "Acme.Application", "Acme.Application", NodeKind.Project, "Acme.Application", null),
-                    new CodeNode("proj:Acme.Infrastructure", "Acme.Infrastructure", "Acme.Infrastructure", NodeKind.Project, "Acme.Infrastructure", null),
-                    new CodeNode("proj:Acme.Api", "Acme.Api", "Acme.Api", NodeKind.Project, "Acme.Api", null,
-                        Metadata: new Dictionary<string, string> { ["outputKind"] = "ConsoleApplication" }),
-                    new CodeNode("Acme.Domain.Order", "Order", "Acme.Domain.Order", NodeKind.Type, "Acme.Domain", "Acme.Domain", TypeKind.Class),
-                    new CodeNode("Acme.Application.OrderService", "OrderService", "Acme.Application.OrderService", NodeKind.Type, "Acme.Application", "Acme.Application", TypeKind.Class),
-                    new CodeNode("Acme.Infrastructure.OrderRepo", "OrderRepo", "Acme.Infrastructure.OrderRepo", NodeKind.Type, "Acme.Infrastructure", "Acme.Infrastructure", TypeKind.Class),
-                    new CodeNode("Acme.Api.OrdersController", "OrdersController", "Acme.Api.OrdersController", NodeKind.Type, "Acme.Api", "Acme.Api", TypeKind.Class)
+                    new CodeNode("proj:Acme.Domain", "Acme.Domain", "Acme.Domain", NodeKind.Project, "Acme.Domain"),
+                    new CodeNode(
+                        "proj:Acme.Application",
+                        "Acme.Application",
+                        "Acme.Application",
+                        NodeKind.Project,
+                        "Acme.Application"),
+                    new CodeNode(
+                        "proj:Acme.Infrastructure",
+                        "Acme.Infrastructure",
+                        "Acme.Infrastructure",
+                        NodeKind.Project,
+                        "Acme.Infrastructure"),
+                    new CodeNode(
+                        "proj:Acme.Api",
+                        "Acme.Api",
+                        "Acme.Api",
+                        NodeKind.Project,
+                        "Acme.Api")
+                    {
+                        Metadata = new Dictionary<string, string> { ["outputKind"] = "ConsoleApplication" }
+                    },
+                    new CodeNode(
+                        "Acme.Domain.Order",
+                        "Order",
+                        "Acme.Domain.Order",
+                        NodeKind.Type,
+                        "Acme.Domain")
+                    {
+                        Namespace = "Acme.Domain",
+                        TypeKind = TypeKind.Class
+                    },
+                    new CodeNode(
+                        "Acme.Application.OrderService",
+                        "OrderService",
+                        "Acme.Application.OrderService",
+                        NodeKind.Type,
+                        "Acme.Application")
+                    {
+                        Namespace = "Acme.Application",
+                        TypeKind = TypeKind.Class
+                    },
+                    new CodeNode(
+                        "Acme.Infrastructure.OrderRepo",
+                        "OrderRepo",
+                        "Acme.Infrastructure.OrderRepo",
+                        NodeKind.Type,
+                        "Acme.Infrastructure")
+                    {
+                        Namespace = "Acme.Infrastructure",
+                        TypeKind = TypeKind.Class
+                    },
+                    new CodeNode(
+                        "Acme.Api.OrdersController",
+                        "OrdersController",
+                        "Acme.Api.OrdersController",
+                        NodeKind.Type,
+                        "Acme.Api")
+                    {
+                        Namespace = "Acme.Api",
+                        TypeKind = TypeKind.Class
+                    }
                 ],
-                edges: [],
-                projects:
-                [
-                    new ProjectInfo("Acme.Domain", "src/Acme.Domain/Acme.Domain.csproj", "net10.0", [], [], 1, 1),
-                    new ProjectInfo("Acme.Application", "src/Acme.Application/Acme.Application.csproj", "net10.0", ["Acme.Domain"], [], 1, 1),
-                    new ProjectInfo("Acme.Infrastructure", "src/Acme.Infrastructure/Acme.Infrastructure.csproj", "net10.0", ["Acme.Application"], [], 1, 1),
-                    new ProjectInfo("Acme.Api", "src/Acme.Api/Acme.Api.csproj", "net10.0", ["Acme.Application", "Acme.Infrastructure"], [], 1, 1)
-                ]);
+                [],
+                new CodeGraphOptions
+                {
+                    Projects = [
+                        new ProjectInfo("Acme.Domain", "src/Acme.Domain/Acme.Domain.csproj", "net10.0", [], [], 1, 1),
+                        new ProjectInfo("Acme.Application", "src/Acme.Application/Acme.Application.csproj", "net10.0", ["Acme.Domain"], [], 1, 1),
+                        new ProjectInfo("Acme.Infrastructure", "src/Acme.Infrastructure/Acme.Infrastructure.csproj", "net10.0", ["Acme.Application"], [], 1, 1),
+                        new ProjectInfo("Acme.Api", "src/Acme.Api/Acme.Api.csproj", "net10.0", ["Acme.Application", "Acme.Infrastructure"], [], 1, 1)
+                    ]
+                }
+            );
 
             using var sessions = new WorkspaceSessionManager([new CapturingStubExtractor(graph)]);
             var tools = new ArchLensTools(sessions, new ArchitectureAnalyzerService(), new GraphSqlQueryEngine(), [new YamlRuleSetProvider()]);
@@ -230,20 +285,48 @@ public sealed class V016McpTests
         {
             var graph = new CodeGraph(
                 tempDir,
-                nodes:
                 [
-                    new CodeNode("App.Program", "Program", "App.Program", NodeKind.Type, "App", "App", TypeKind.Class,
-                        Accessibility: AccessibilityKind.Public,
-                        Metadata: new Dictionary<string, string> { ["isEntryPointMain"] = "true", ["testReferencesScanned"] = "true" }),
-                    new CodeNode("App.TestHelper", "TestHelper", "App.TestHelper", NodeKind.Type, "App", "App", TypeKind.Class,
-                        Accessibility: AccessibilityKind.Internal,
-                        Metadata: new Dictionary<string, string> { ["referencedByTests"] = "true" }),
-                    new CodeNode("App.TrulyDead", "TrulyDead", "App.TrulyDead", NodeKind.Type, "App", "App", TypeKind.Class,
-                        Accessibility: AccessibilityKind.Internal)
+                    new CodeNode(
+                        "App.Program",
+                        "Program",
+                        "App.Program",
+                        NodeKind.Type,
+                        "App")
+                    {
+                        Namespace = "App",
+                        TypeKind = TypeKind.Class,
+                        Accessibility = AccessibilityKind.Public,
+                        Metadata = new Dictionary<string, string> { ["isEntryPointMain"] = "true", ["testReferencesScanned"] = "true" }
+                    },
+                    new CodeNode(
+                        "App.TestHelper",
+                        "TestHelper",
+                        "App.TestHelper",
+                        NodeKind.Type,
+                        "App")
+                    {
+                        Namespace = "App",
+                        TypeKind = TypeKind.Class,
+                        Metadata = new Dictionary<string, string> { ["referencedByTests"] = "true" }
+                    },
+                    new CodeNode(
+                        "App.TrulyDead",
+                        "TrulyDead",
+                        "App.TrulyDead",
+                        NodeKind.Type,
+                        "App")
+                    {
+                        Namespace = "App",
+                        TypeKind = TypeKind.Class
+                    }
                 ],
-                edges: [],
-                projects: [new ProjectInfo("App", "App.csproj", "net10.0", [], [], 3, 1)],
-                excludedTestProjectCount: 1);
+                [],
+                new CodeGraphOptions
+                {
+                    Projects = [new ProjectInfo("App", "App.csproj", "net10.0", [], [], 3, 1)],
+                    ExcludedTestProjectCount = 1
+                }
+            );
 
             var extractor = new CapturingStubExtractor(graph);
             using var sessions = new WorkspaceSessionManager([extractor]);
@@ -316,18 +399,53 @@ public sealed class V016McpTests
         {
             var graph = new CodeGraph(
                 tempDir,
-                nodes:
                 [
-                    new CodeNode("App.BigService", "BigService", "App.BigService", NodeKind.Type, "App", "App", TypeKind.Class,
-                        Lcom4: 2, LineCount: 120,
-                        Metadata: new Dictionary<string, string> { ["lcom4Clusters"] = "Alpha;Beta||Gamma" }),
-                    new CodeNode("App.BigService.Alpha()", "Alpha", "App.BigService.Alpha()", NodeKind.Method, "App", "App",
-                        ContainingTypeId: "App.BigService", CyclomaticComplexity: 4, CognitiveComplexity: 6, LineCount: 25),
-                    new CodeNode("App.BigService.Gamma()", "Gamma", "App.BigService.Gamma()", NodeKind.Method, "App", "App",
-                        ContainingTypeId: "App.BigService", CyclomaticComplexity: 2, CognitiveComplexity: 1, LineCount: 10)
+                    new CodeNode(
+                        "App.BigService",
+                        "BigService",
+                        "App.BigService",
+                        NodeKind.Type,
+                        "App")
+                    {
+                        Namespace = "App",
+                        TypeKind = TypeKind.Class,
+                        LineCount = 120,
+                        Metadata = new Dictionary<string, string> { ["lcom4Clusters"] = "Alpha;Beta||Gamma" },
+                        Lcom4 = 2
+                    },
+                    new CodeNode(
+                        "App.BigService.Alpha()",
+                        "Alpha",
+                        "App.BigService.Alpha()",
+                        NodeKind.Method,
+                        "App")
+                    {
+                        Namespace = "App",
+                        LineCount = 25,
+                        CyclomaticComplexity = 4,
+                        CognitiveComplexity = 6,
+                        ContainingTypeId = "App.BigService"
+                    },
+                    new CodeNode(
+                        "App.BigService.Gamma()",
+                        "Gamma",
+                        "App.BigService.Gamma()",
+                        NodeKind.Method,
+                        "App")
+                    {
+                        Namespace = "App",
+                        LineCount = 10,
+                        CyclomaticComplexity = 2,
+                        CognitiveComplexity = 1,
+                        ContainingTypeId = "App.BigService"
+                    }
                 ],
-                edges: [],
-                methodsIncluded: true);
+                [],
+                new CodeGraphOptions
+                {
+                    MethodsIncluded = true
+                }
+            );
 
             using var sessions = new WorkspaceSessionManager([new CapturingStubExtractor(graph)]);
             var tools = new ArchLensTools(sessions, new ArchitectureAnalyzerService(), new GraphSqlQueryEngine(), [new YamlRuleSetProvider()]);
@@ -371,35 +489,66 @@ public sealed class V016McpTests
         {
             var graph = new CodeGraph(
                 tempDir,
-                nodes:
                 [
-                    new CodeNode("ProjA::Shared.Worker", "Worker", "Shared.Worker", NodeKind.Type, "ProjA", "Shared", TypeKind.Class,
-                        CyclomaticComplexity: 15, CognitiveComplexity: 20, LineCount: 80,
-                        Metadata: new Dictionary<string, string>
+                    new CodeNode(
+                        "ProjA::Shared.Worker",
+                        "Worker",
+                        "Shared.Worker",
+                        NodeKind.Type,
+                        "ProjA")
+                    {
+                        Namespace = "Shared",
+                        TypeKind = TypeKind.Class,
+                        LineCount = 80,
+                        CyclomaticComplexity = 15,
+                        Metadata = new Dictionary<string, string>
                         {
                             ["maxMethodComplexity"] = "12",
                             ["maxMethodCognitiveComplexity"] = "18",
                             ["peakComplexityMethodName"] = "RunHeavy",
                             ["peakCognitiveMethodName"] = "RunHeavy"
-                        }),
-                    new CodeNode("ProjB::Shared.Worker", "Worker", "Shared.Worker", NodeKind.Type, "ProjB", "Shared", TypeKind.Class,
-                        CyclomaticComplexity: 9, CognitiveComplexity: 11, LineCount: 50,
-                        Metadata: new Dictionary<string, string>
+                        },
+                        CognitiveComplexity = 20
+                    },
+                    new CodeNode(
+                        "ProjB::Shared.Worker",
+                        "Worker",
+                        "Shared.Worker",
+                        NodeKind.Type,
+                        "ProjB")
+                    {
+                        Namespace = "Shared",
+                        TypeKind = TypeKind.Class,
+                        LineCount = 50,
+                        CyclomaticComplexity = 9,
+                        Metadata = new Dictionary<string, string>
                         {
                             ["maxMethodComplexity"] = "9",
                             ["maxMethodCognitiveComplexity"] = "11",
                             ["peakComplexityMethodName"] = "Process"
-                        }),
+                        },
+                        CognitiveComplexity = 11
+                    },
                     new CodeNode(
                         "ProjA::Shared.Worker.RunHeavy(System.Collections.Generic.List<System.String>, System.Threading.Tasks.Task<System.Threading.CancellationToken>)",
                         "RunHeavy",
                         "Shared.Worker.RunHeavy(System.Collections.Generic.List<System.String>, System.Threading.Tasks.Task<System.Threading.CancellationToken>)",
-                        NodeKind.Method, "ProjA", "Shared",
-                        ContainingTypeId: "ProjA::Shared.Worker",
-                        CyclomaticComplexity: 12, CognitiveComplexity: 18, LineCount: 40)
+                        NodeKind.Method,
+                        "ProjA")
+                    {
+                        Namespace = "Shared",
+                        LineCount = 40,
+                        CyclomaticComplexity = 12,
+                        CognitiveComplexity = 18,
+                        ContainingTypeId = "ProjA::Shared.Worker"
+                    }
                 ],
-                edges: [],
-                methodsIncluded: true);
+                [],
+                new CodeGraphOptions
+                {
+                    MethodsIncluded = true
+                }
+            );
 
             using var sessions = new WorkspaceSessionManager([new CapturingStubExtractor(graph)]);
             var tools = new ArchLensTools(sessions, new ArchitectureAnalyzerService(), new GraphSqlQueryEngine(), [new YamlRuleSetProvider()]);
@@ -460,13 +609,31 @@ public sealed class V016McpTests
         {
             var nodes = new List<CodeNode>
             {
-                new("Core.Hub", "Hub", "Core.Hub", NodeKind.Type, "Core", "Core", TypeKind.Interface)
+                new CodeNode(
+                    "Core.Hub",
+                    "Hub",
+                    "Core.Hub",
+                    NodeKind.Type,
+                    "Core")
+                {
+                    Namespace = "Core",
+                    TypeKind = TypeKind.Interface
+                }
             };
             var edges = new List<DependencyEdge>();
             for (var i = 1; i <= 25; i++)
             {
                 var id = $"App.Consumer{i:D2}";
-                nodes.Add(new CodeNode(id, $"Consumer{i:D2}", id, NodeKind.Type, "App", "App", TypeKind.Class));
+                nodes.Add(new CodeNode(
+                    id,
+                    $"Consumer{i:D2}",
+                    id,
+                    NodeKind.Type,
+                    "App")
+                {
+                    Namespace = "App",
+                    TypeKind = TypeKind.Class
+                });
                 edges.Add(new DependencyEdge(id, "Core.Hub", DependencyKind.MethodCall));
             }
 
@@ -498,14 +665,48 @@ public sealed class V016McpTests
         {
             var graph = new CodeGraph(
                 tempDir,
-                nodes:
                 [
-                    new CodeNode("Core.IPort", "IPort", "Core.IPort", NodeKind.Type, "Core", "Core", TypeKind.Interface),
-                    new CodeNode("Infra.PortImpl", "PortImpl", "Infra.PortImpl", NodeKind.Type, "Infra", "Infra", TypeKind.Class),
-                    new CodeNode("App.ILocal", "ILocal", "App.ILocal", NodeKind.Type, "App", "App", TypeKind.Interface),
-                    new CodeNode("App.LocalImpl", "LocalImpl", "App.LocalImpl", NodeKind.Type, "App", "App", TypeKind.Class)
+                    new CodeNode(
+                        "Core.IPort",
+                        "IPort",
+                        "Core.IPort",
+                        NodeKind.Type,
+                        "Core")
+                    {
+                        Namespace = "Core",
+                        TypeKind = TypeKind.Interface
+                    },
+                    new CodeNode(
+                        "Infra.PortImpl",
+                        "PortImpl",
+                        "Infra.PortImpl",
+                        NodeKind.Type,
+                        "Infra")
+                    {
+                        Namespace = "Infra",
+                        TypeKind = TypeKind.Class
+                    },
+                    new CodeNode(
+                        "App.ILocal",
+                        "ILocal",
+                        "App.ILocal",
+                        NodeKind.Type,
+                        "App")
+                    {
+                        Namespace = "App",
+                        TypeKind = TypeKind.Interface
+                    },
+                    new CodeNode(
+                        "App.LocalImpl",
+                        "LocalImpl",
+                        "App.LocalImpl",
+                        NodeKind.Type,
+                        "App")
+                    {
+                        Namespace = "App",
+                        TypeKind = TypeKind.Class
+                    }
                 ],
-                edges:
                 [
                     new DependencyEdge("Infra.PortImpl", "Core.IPort", DependencyKind.Implements),
                     new DependencyEdge("App.LocalImpl", "App.ILocal", DependencyKind.Implements)
@@ -564,12 +765,16 @@ public sealed class V016McpTests
 
             var graph = new CodeGraph(
                 tempDir,
-                nodes: [],
-                edges: [],
-                projects: [new ProjectInfo("App", "App.csproj", "net10.0", [], [], 0, 1)],
-                analyzerDiagnostics: diags,
-                analyzersLoadedCount: 5,
-                availableAnalyzerCategories: ["Design", "Maintainability", "Performance", "Reliability"]);
+                [],
+                [],
+                new CodeGraphOptions
+                {
+                    Projects = [new ProjectInfo("App", "App.csproj", "net10.0", [], [], 0, 1)],
+                    AnalyzerDiagnostics = diags,
+                    AnalyzersLoadedCount = 5,
+                    AvailableAnalyzerCategories = ["Design", "Maintainability", "Performance", "Reliability"]
+                }
+            );
 
             var extractor = new CapturingStubExtractor(graph, "Roslyn");
             using var sessions = new WorkspaceSessionManager([extractor]);
@@ -641,29 +846,65 @@ public sealed class V016McpTests
         {
             var graphV1 = new CodeGraph(
                 tempDir,
-                nodes:
                 [
-                    new CodeNode("App.Program", "Program", "App.Program", NodeKind.Type, "App", "App", TypeKind.Class,
-                        CyclomaticComplexity: 5, CognitiveComplexity: 4,
-                        Metadata: new Dictionary<string, string> { ["isEntryPointMain"] = "true" })
+                    new CodeNode(
+                        "App.Program",
+                        "Program",
+                        "App.Program",
+                        NodeKind.Type,
+                        "App")
+                    {
+                        Namespace = "App",
+                        TypeKind = TypeKind.Class,
+                        CyclomaticComplexity = 5,
+                        Metadata = new Dictionary<string, string> { ["isEntryPointMain"] = "true" },
+                        CognitiveComplexity = 4
+                    }
                 ],
-                edges: [],
-                projects: [new ProjectInfo("App", "App.csproj", "net10.0", [], [], 1, 1)],
-                loadStatus: new GraphLoadStatus("roslyn", 1, 1, 0, false, false));
+                [],
+                new CodeGraphOptions
+                {
+                    Projects = [new ProjectInfo("App", "App.csproj", "net10.0", [], [], 1, 1)],
+                    LoadStatus = new GraphLoadStatus("roslyn", 1, 1, 0, false, false)
+                }
+            );
 
             var graphV2 = new CodeGraph(
                 tempDir,
-                nodes:
                 [
-                    new CodeNode("App.Program", "Program", "App.Program", NodeKind.Type, "App", "App", TypeKind.Class,
-                        CyclomaticComplexity: 9, CognitiveComplexity: 10,
-                        Metadata: new Dictionary<string, string> { ["isEntryPointMain"] = "true" }),
-                    new CodeNode("App.Orphan", "Orphan", "App.Orphan", NodeKind.Type, "App", "App", TypeKind.Class,
-                        Accessibility: AccessibilityKind.Internal, CyclomaticComplexity: 3, CognitiveComplexity: 2)
+                    new CodeNode(
+                        "App.Program",
+                        "Program",
+                        "App.Program",
+                        NodeKind.Type,
+                        "App")
+                    {
+                        Namespace = "App",
+                        TypeKind = TypeKind.Class,
+                        CyclomaticComplexity = 9,
+                        Metadata = new Dictionary<string, string> { ["isEntryPointMain"] = "true" },
+                        CognitiveComplexity = 10
+                    },
+                    new CodeNode(
+                        "App.Orphan",
+                        "Orphan",
+                        "App.Orphan",
+                        NodeKind.Type,
+                        "App")
+                    {
+                        Namespace = "App",
+                        TypeKind = TypeKind.Class,
+                        CyclomaticComplexity = 3,
+                        CognitiveComplexity = 2
+                    }
                 ],
-                edges: [],
-                projects: [new ProjectInfo("App", "App.csproj", "net10.0", [], [], 2, 1)],
-                loadStatus: new GraphLoadStatus("roslyn", 1, 1, 0, false, false));
+                [],
+                new CodeGraphOptions
+                {
+                    Projects = [new ProjectInfo("App", "App.csproj", "net10.0", [], [], 2, 1)],
+                    LoadStatus = new GraphLoadStatus("roslyn", 1, 1, 0, false, false)
+                }
+            );
 
             using var persistentCache = new SqliteGraphCache(cacheDb);
 

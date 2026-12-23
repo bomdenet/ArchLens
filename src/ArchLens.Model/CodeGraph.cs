@@ -1,5 +1,19 @@
 namespace ArchLens.Model;
 
+public sealed record CodeGraphOptions
+{
+    public IEnumerable<ProjectInfo>? Projects { get; init; }
+    public IEnumerable<ExtractionDiagnostic>? Diagnostics { get; init; }
+    public IEnumerable<DiRegistration>? DiRegistrations { get; init; }
+    public IEnumerable<AnalyzerDiagnostic>? AnalyzerDiagnostics { get; init; }
+    public GraphLoadStatus? LoadStatus { get; init; }
+    public int ExcludedTestProjectCount { get; init; }
+    public bool MethodsIncluded { get; init; }
+    public int? AnalyzersLoadedCount { get; init; }
+    public IEnumerable<string>? AvailableAnalyzerCategories { get; init; }
+    public IEnumerable<ExternalDependency>? ExternalDependencies { get; init; }
+}
+
 /// <summary>
 /// Immutable canonical representation of a C# codebase's architectural structure.
 /// All analyzers, metric calculators, and rules operate on this model rather than raw Roslyn APIs.
@@ -14,31 +28,23 @@ public sealed class CodeGraph
         string rootPath,
         IEnumerable<CodeNode> nodes,
         IEnumerable<DependencyEdge> edges,
-        IEnumerable<ProjectInfo>? projects = null,
-        IEnumerable<ExtractionDiagnostic>? diagnostics = null,
-        IEnumerable<DiRegistration>? diRegistrations = null,
-        IEnumerable<AnalyzerDiagnostic>? analyzerDiagnostics = null,
-        GraphLoadStatus? loadStatus = null,
-        int excludedTestProjectCount = 0,
-        bool methodsIncluded = false,
-        int? analyzersLoadedCount = null,
-        IEnumerable<string>? availableAnalyzerCategories = null,
-        IEnumerable<ExternalDependency>? externalDependencies = null)
+        CodeGraphOptions? options = null)
     {
+        var opts = options ?? new CodeGraphOptions();
         RootPath = rootPath;
         _nodesById = BuildNodeMap(nodes);
         Nodes = _nodesById.Values.ToList();
         Edges = edges.ToList();
-        Projects = projects?.ToList() ?? [];
-        Diagnostics = diagnostics?.ToList() ?? [];
-        DiRegistrations = diRegistrations?.ToList() ?? [];
-        AnalyzerDiagnostics = analyzerDiagnostics?.ToList() ?? [];
-        LoadStatus = loadStatus;
-        ExcludedTestProjectCount = excludedTestProjectCount;
-        MethodsIncluded = methodsIncluded || Nodes.Any(n => n.Kind == NodeKind.Method);
-        AnalyzersLoadedCount = analyzersLoadedCount;
-        AvailableAnalyzerCategories = NormalizeAnalyzerCategories(availableAnalyzerCategories);
-        ExternalDependencies = BuildExternalDependencies(externalDependencies);
+        Projects = opts.Projects?.ToList() ?? [];
+        Diagnostics = opts.Diagnostics?.ToList() ?? [];
+        DiRegistrations = opts.DiRegistrations?.ToList() ?? [];
+        AnalyzerDiagnostics = opts.AnalyzerDiagnostics?.ToList() ?? [];
+        LoadStatus = opts.LoadStatus;
+        ExcludedTestProjectCount = opts.ExcludedTestProjectCount;
+        MethodsIncluded = opts.MethodsIncluded || Nodes.Any(n => n.Kind == NodeKind.Method);
+        AnalyzersLoadedCount = opts.AnalyzersLoadedCount;
+        AvailableAnalyzerCategories = NormalizeAnalyzerCategories(opts.AvailableAnalyzerCategories);
+        ExternalDependencies = BuildExternalDependencies(opts.ExternalDependencies);
 
         _outgoing = new Dictionary<string, List<DependencyEdge>>(StringComparer.Ordinal);
         _incoming = new Dictionary<string, List<DependencyEdge>>(StringComparer.Ordinal);

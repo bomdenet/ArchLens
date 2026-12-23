@@ -342,12 +342,11 @@ public sealed class BacklogDefectRegressionTests
         var tempDir = CreateTempDir();
         try
         {
-            var graph = new CodeGraph(
-                tempDir,
-                [new CodeNode("App.Domain.Order", "Order", "App.Domain.Order", NodeKind.Type, "App.Domain", "App.Domain", ModelTypeKind.Class)],
-                [],
-                projects: [new ProjectInfo("App.Domain", "App.Domain.csproj", "net10.0", [], [], 1, 1)],
-                externalDependencies: [new ExternalDependency("App.Domain.Order", "System.Net.Http.HttpClient", DependencyKind.FieldOrProperty, new SourceLocation("Order.cs", 4, 1))]);
+            var graph = new CodeGraph(tempDir, [new CodeNode("App.Domain.Order", "Order", "App.Domain.Order", NodeKind.Type, "App.Domain") { Namespace = "App.Domain", TypeKind = ModelTypeKind.Class }], [], new CodeGraphOptions
+            {
+                Projects = [new ProjectInfo("App.Domain", "App.Domain.csproj", "net10.0", [], [], 1, 1)],
+                ExternalDependencies = [new ExternalDependency("App.Domain.Order", "System.Net.Http.HttpClient", DependencyKind.FieldOrProperty, new SourceLocation("Order.cs", 4, 1))]
+            });
             var snapshot = new ArchitectureSnapshot("snap-ext", Path.Combine(tempDir, "App.Domain.csproj"), DateTimeOffset.UtcNow, graph);
             var baselinePath = Path.Combine(tempDir, ".archlens-baseline.json");
 
@@ -391,7 +390,7 @@ public sealed class BacklogDefectRegressionTests
             "/repo",
             [
                 new CodeNode("project:P", "P", "P", NodeKind.Project, "P"),
-                new CodeNode("P.Order", "Order", "P.Order", NodeKind.Type, "P", "P", ModelTypeKind.Class)
+                new CodeNode("P.Order", "Order", "P.Order", NodeKind.Type, "P") { Namespace = "P", TypeKind = ModelTypeKind.Class }
             ],
             []);
         var calculator = new CountingMetricCalculator("score");
@@ -409,12 +408,12 @@ public sealed class BacklogDefectRegressionTests
         Assert.Equal(callsAfterFirst, calculator.Calls);
         Assert.Equal(1, engine.CachedProjectionCount);
 
-        var graph2 = new CodeGraph("/repo", [new CodeNode("P.Invoice", "Invoice", "P.Invoice", NodeKind.Type, "P", "P", ModelTypeKind.Class)], []);
+        var graph2 = new CodeGraph("/repo", [new CodeNode("P.Invoice", "Invoice", "P.Invoice", NodeKind.Type, "P") { Namespace = "P", TypeKind = ModelTypeKind.Class }], []);
         var g2Res = engine.Execute(graph2, "SELECT COUNT(*) AS c FROM nodes", extraMetricCalculators: calculators);
         Assert.Equal(1L, Convert.ToInt64(g2Res.Rows[0]["c"]));
         Assert.Equal(2, engine.CachedProjectionCount);
 
-        var graph3 = new CodeGraph("/repo", [new CodeNode("P.Receipt", "Receipt", "P.Receipt", NodeKind.Type, "P", "P", ModelTypeKind.Class)], []);
+        var graph3 = new CodeGraph("/repo", [new CodeNode("P.Receipt", "Receipt", "P.Receipt", NodeKind.Type, "P") { Namespace = "P", TypeKind = ModelTypeKind.Class }], []);
         var g3Res = engine.Execute(graph3, "SELECT COUNT(*) AS c FROM nodes", extraMetricCalculators: calculators);
         Assert.Equal(1L, Convert.ToInt64(g3Res.Rows[0]["c"]));
         Assert.Equal(2, engine.CachedProjectionCount);
@@ -517,14 +516,12 @@ public sealed class BacklogDefectRegressionTests
     [Fact]
     public void AnalyzerReprojection_PreservesExternalDependencies()
     {
-        var graph = new CodeGraph(
-            "/repo",
-            [new CodeNode("P.T", "T", "P.T", NodeKind.Type, "P", "P", ModelTypeKind.Class)],
-            [],
-            externalDependencies:
-            [
+        var graph = new CodeGraph("/repo", [new CodeNode("P.T", "T", "P.T", NodeKind.Type, "P") { Namespace = "P", TypeKind = ModelTypeKind.Class }], [], new CodeGraphOptions
+        {
+            ExternalDependencies = [
                 new ExternalDependency("P.T", "System.Net.Http.HttpClient", DependencyKind.FieldOrProperty, new SourceLocation("T.cs", 3, 1))
-            ]);
+            ]
+        });
         RoslynAnalyzerRunner.AttachRawBundle(graph, new CachedRawAnalyzerBundle([], 0, ["Design"]));
         var snapshot = new ArchitectureSnapshot("snap", "/repo/P.csproj", DateTimeOffset.UtcNow, graph);
         var options = new ExtractionOptions { IncludeAnalyzerDiagnostics = true, AnalyzerCategories = ["Design"] };
@@ -551,14 +548,12 @@ public sealed class BacklogDefectRegressionTests
                 "snap-ext-cache",
                 "/repo/P.csproj",
                 captured,
-                new CodeGraph(
-                    "/repo",
-                    [new CodeNode("P.T", "T", "P.T", NodeKind.Type, "P", "P", ModelTypeKind.Class)],
-                    [],
-                    externalDependencies:
-                    [
+                new CodeGraph("/repo", [new CodeNode("P.T", "T", "P.T", NodeKind.Type, "P") { Namespace = "P", TypeKind = ModelTypeKind.Class }], [], new CodeGraphOptions
+                {
+                    ExternalDependencies = [
                         new ExternalDependency("P.T", "System.Net.Http.HttpClient", DependencyKind.FieldOrProperty, new SourceLocation("T.cs", 7, 2))
-                    ]));
+                    ]
+                }));
 
             var clock = new ManualTimeProvider();
             using (var cache = new SqliteGraphCache(dbPath, maxSnapshotRows: 2, timeProvider: clock))
@@ -599,19 +594,17 @@ public sealed class BacklogDefectRegressionTests
     [Fact]
     public void ForbidDependencyRule_FlagsExternalPackageAndBclNamespaceDependencies()
     {
-        var graph = new CodeGraph(
-            "/repo",
-            [
-                new CodeNode("App.Domain.Order", "Order", "App.Domain.Order", NodeKind.Type, "App.Domain", "App.Domain", ModelTypeKind.Class),
-                new CodeNode("App.Web.Api", "Api", "App.Web.Api", NodeKind.Type, "App.Web", "App.Web", ModelTypeKind.Class)
-            ],
-            [],
-            externalDependencies:
-            [
+        var graph = new CodeGraph("/repo", [
+                new CodeNode("App.Domain.Order", "Order", "App.Domain.Order", NodeKind.Type, "App.Domain") { Namespace = "App.Domain", TypeKind = ModelTypeKind.Class },
+                new CodeNode("App.Web.Api", "Api", "App.Web.Api", NodeKind.Type, "App.Web") { Namespace = "App.Web", TypeKind = ModelTypeKind.Class }
+            ], [], new CodeGraphOptions
+        {
+            ExternalDependencies = [
                 new ExternalDependency("App.Domain.Order", "System.Net.Http.HttpClient", DependencyKind.FieldOrProperty, new SourceLocation("Order.cs", 4, 1)),
                 new ExternalDependency("App.Domain.Order", "Microsoft.EntityFrameworkCore.DbContext", DependencyKind.Inherits, new SourceLocation("Order.cs", 2, 1)),
                 new ExternalDependency("App.Web.Api", "System.Net.Http.HttpClient", DependencyKind.TypeReference)
-            ]);
+            ]
+        });
 
         var yamlPath = Path.Combine(Path.GetTempPath(), $"archlens-ext-{Guid.NewGuid():N}.archlens.yaml");
         try
@@ -810,7 +803,7 @@ public sealed class BacklogDefectRegressionTests
     {
         var graph = new CodeGraph(
             "/repo",
-            [new CodeNode("P.T", "T", "P.T", NodeKind.Type, "P", "P", ModelTypeKind.Class)],
+            [new CodeNode("P.T", "T", "P.T", NodeKind.Type, "P") { Namespace = "P", TypeKind = ModelTypeKind.Class }],
             []);
 
         using var engine = new GraphSqlQueryEngine(maxCachedProjections: 8);
@@ -840,7 +833,7 @@ public sealed class BacklogDefectRegressionTests
     {
         var graph = new CodeGraph(
             "/repo",
-            [new CodeNode("P.T", "T", "P.T", NodeKind.Type, "P", "P", ModelTypeKind.Class)],
+            [new CodeNode("P.T", "T", "P.T", NodeKind.Type, "P") { Namespace = "P", TypeKind = ModelTypeKind.Class }],
             []);
         return new ArchitectureSnapshot(id, "/repo/P.csproj", capturedAt, graph);
     }

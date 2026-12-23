@@ -24,21 +24,48 @@ public sealed class EvaluationRegressionRoundsTests
     {
         var nodes = new List<CodeNode>
         {
-            new("App.Cli.Program", "Program", "App.Cli.Program", NodeKind.Type, "App.Cli", "App.Cli", TypeKind.Class,
-                Metadata: new Dictionary<string, string> { ["outputKind"] = "ConsoleApplication", ["isEntryPointMain"] = "true" }),
-            new("App.Mcp.Program", "Program", "App.Mcp.Program", NodeKind.Type, "App.Mcp", "App.Mcp", TypeKind.Class,
-                Metadata: new Dictionary<string, string> { ["outputKind"] = "ConsoleApplication", ["isEntryPointMain"] = "true" }),
-            new("App.Data.UserConfig", "UserConfig", "App.Data.UserConfig", NodeKind.Type, "App.Data", "App.Data", TypeKind.Class, AccessibilityKind.Internal,
-                Metadata: new Dictionary<string, string> { ["baseTypes"] = "Microsoft.EntityFrameworkCore.IEntityTypeConfiguration<User>" }),
-            new("App.Data.Factory", "Factory", "App.Data.Factory", NodeKind.Type, "App.Data", "App.Data", TypeKind.Class, AccessibilityKind.Public,
-                Metadata: new Dictionary<string, string> { ["baseTypes"] = "Microsoft.EntityFrameworkCore.Design.IDesignTimeDbContextFactory<AppDbContext>" }),
-            new("App.Web.AvatarViewComponent", "AvatarViewComponent", "App.Web.AvatarViewComponent", NodeKind.Type, "App.Web", "App.Web", TypeKind.Class, AccessibilityKind.Public,
-                Metadata: new Dictionary<string, string> { ["baseTypes"] = "Microsoft.AspNetCore.Mvc.ViewComponent" }),
-            new("App.Data.Migrations.Init", "Init", "App.Data.Migrations.Init", NodeKind.Type, "App.Data", "App.Data.Migrations", TypeKind.Class, AccessibilityKind.Public,
-                Metadata: new Dictionary<string, string> { ["isMigration"] = "true" }),
-            new("App.Data.DbCtx", "DbCtx", "App.Data.DbCtx", NodeKind.Type, "App.Data", "App.Data", TypeKind.Class),
-            new("App.Orders.OrderSvc", "OrderSvc", "App.Orders.OrderSvc", NodeKind.Type, "App", "App.Orders", TypeKind.Class),
-            new("App.Billing.InvoiceSvc", "InvoiceSvc", "App.Billing.InvoiceSvc", NodeKind.Type, "App", "App.Billing", TypeKind.Class)
+            new CodeNode("App.Cli.Program", "Program", "App.Cli.Program", NodeKind.Type, "App.Cli")
+            {
+                Namespace = "App.Cli",
+                TypeKind = TypeKind.Class,
+                Metadata = new Dictionary<string, string> { ["outputKind"] = "ConsoleApplication", ["isEntryPointMain"] = "true" }
+            },
+            new CodeNode("App.Mcp.Program", "Program", "App.Mcp.Program", NodeKind.Type, "App.Mcp")
+            {
+                Namespace = "App.Mcp",
+                TypeKind = TypeKind.Class,
+                Metadata = new Dictionary<string, string> { ["outputKind"] = "ConsoleApplication", ["isEntryPointMain"] = "true" }
+            },
+            new CodeNode("App.Data.UserConfig", "UserConfig", "App.Data.UserConfig", NodeKind.Type, "App.Data")
+            {
+                Namespace = "App.Data",
+                TypeKind = TypeKind.Class,
+                Metadata = new Dictionary<string, string> { ["baseTypes"] = "Microsoft.EntityFrameworkCore.IEntityTypeConfiguration<User>" }
+            },
+            new CodeNode("App.Data.Factory", "Factory", "App.Data.Factory", NodeKind.Type, "App.Data")
+            {
+                Namespace = "App.Data",
+                TypeKind = TypeKind.Class,
+                Accessibility = AccessibilityKind.Public,
+                Metadata = new Dictionary<string, string> { ["baseTypes"] = "Microsoft.EntityFrameworkCore.Design.IDesignTimeDbContextFactory<AppDbContext>" }
+            },
+            new CodeNode("App.Web.AvatarViewComponent", "AvatarViewComponent", "App.Web.AvatarViewComponent", NodeKind.Type, "App.Web")
+            {
+                Namespace = "App.Web",
+                TypeKind = TypeKind.Class,
+                Accessibility = AccessibilityKind.Public,
+                Metadata = new Dictionary<string, string> { ["baseTypes"] = "Microsoft.AspNetCore.Mvc.ViewComponent" }
+            },
+            new CodeNode("App.Data.Migrations.Init", "Init", "App.Data.Migrations.Init", NodeKind.Type, "App.Data")
+            {
+                Namespace = "App.Data.Migrations",
+                TypeKind = TypeKind.Class,
+                Accessibility = AccessibilityKind.Public,
+                Metadata = new Dictionary<string, string> { ["isMigration"] = "true" }
+            },
+            new CodeNode("App.Data.DbCtx", "DbCtx", "App.Data.DbCtx", NodeKind.Type, "App.Data") { Namespace = "App.Data", TypeKind = TypeKind.Class },
+            new CodeNode("App.Orders.OrderSvc", "OrderSvc", "App.Orders.OrderSvc", NodeKind.Type, "App") { Namespace = "App.Orders", TypeKind = TypeKind.Class },
+            new CodeNode("App.Billing.InvoiceSvc", "InvoiceSvc", "App.Billing.InvoiceSvc", NodeKind.Type, "App") { Namespace = "App.Billing", TypeKind = TypeKind.Class }
         };
         var edges = new List<DependencyEdge>
         {
@@ -136,7 +163,7 @@ public sealed class EvaluationRegressionRoundsTests
     public async Task Round2Fixes_DegradedSymbolHintCommaPresetsAndConcurrentExtractionSerialization()
     {
         var degradedStatus = new GraphLoadStatus("roslyn", 1, 0, 1, Degraded: true, Approximate: false, Note: "load failed");
-        var degradedGraph = new CodeGraph("C:/repo", [], [], loadStatus: degradedStatus);
+        var degradedGraph = new CodeGraph("C:/repo", [], [], new CodeGraphOptions { LoadStatus = degradedStatus });
         var tempDir = CreateTempDir();
         try
         {
@@ -286,11 +313,15 @@ public sealed class EvaluationRegressionRoundsTests
     {
         var nodes = new List<CodeNode>
         {
-            new("Contoso.Web.HomeController", "HomeController", "Contoso.Web.HomeController", NodeKind.Type, "Contoso.Web", "Contoso.Web", TypeKind.Class),
-            new("Contoso.Ai.AiClient", "AiClient", "Contoso.Ai.AiClient", NodeKind.Type, "Contoso.Ai", "Contoso.Ai", TypeKind.Class),
-            new("Contoso.Ai.Model.Prompt", "Prompt", "Contoso.Ai.Model.Prompt", NodeKind.Type, "Contoso.Ai", "Contoso.Ai.Model", TypeKind.Class),
-            new("Contoso.Ai.Dto.Response", "Response", "Contoso.Ai.Dto.Response", NodeKind.Type, "Contoso.Ai", "Contoso.Ai.Dto", TypeKind.Class),
-            new("Contoso.Data.Repo", "Repo", "Contoso.Data.Repo", NodeKind.Type, "Contoso.Data", "Contoso.Data", TypeKind.Class)
+            new CodeNode("Contoso.Web.HomeController", "HomeController", "Contoso.Web.HomeController", NodeKind.Type, "Contoso.Web")
+            {
+                Namespace = "Contoso.Web",
+                TypeKind = TypeKind.Class
+            },
+            new CodeNode("Contoso.Ai.AiClient", "AiClient", "Contoso.Ai.AiClient", NodeKind.Type, "Contoso.Ai") { Namespace = "Contoso.Ai", TypeKind = TypeKind.Class },
+            new CodeNode("Contoso.Ai.Model.Prompt", "Prompt", "Contoso.Ai.Model.Prompt", NodeKind.Type, "Contoso.Ai") { Namespace = "Contoso.Ai.Model", TypeKind = TypeKind.Class },
+            new CodeNode("Contoso.Ai.Dto.Response", "Response", "Contoso.Ai.Dto.Response", NodeKind.Type, "Contoso.Ai") { Namespace = "Contoso.Ai.Dto", TypeKind = TypeKind.Class },
+            new CodeNode("Contoso.Data.Repo", "Repo", "Contoso.Data.Repo", NodeKind.Type, "Contoso.Data") { Namespace = "Contoso.Data", TypeKind = TypeKind.Class }
         };
         var edges = new List<DependencyEdge>
         {
@@ -336,8 +367,12 @@ public sealed class EvaluationRegressionRoundsTests
     {
         var nodes = new List<CodeNode>
         {
-            new("RealApp.Domain.Order", "Order", "RealApp.Domain.Order", NodeKind.Type, "RealApp.Domain", "RealApp.Domain", TypeKind.Class),
-            new("RealApp.Web.OrdersController", "OrdersController", "RealApp.Web.OrdersController", NodeKind.Type, "RealApp.Web", "RealApp.Web", TypeKind.Class)
+            new CodeNode("RealApp.Domain.Order", "Order", "RealApp.Domain.Order", NodeKind.Type, "RealApp.Domain") { Namespace = "RealApp.Domain", TypeKind = TypeKind.Class },
+            new CodeNode("RealApp.Web.OrdersController", "OrdersController", "RealApp.Web.OrdersController", NodeKind.Type, "RealApp.Web")
+            {
+                Namespace = "RealApp.Web",
+                TypeKind = TypeKind.Class
+            }
         };
         var graph = new CodeGraph("C:/repo", nodes, []);
         var analyzer = new ArchitectureAnalyzerService();
@@ -435,9 +470,17 @@ public sealed class EvaluationRegressionRoundsTests
         //    but does NOT suppress SCCs containing a real sibling-to-sibling cycle
         var cycleNodes = new List<CodeNode>
         {
-            new("App.Shell.Host", "Host", "App.Shell.Host", NodeKind.Type, "App", "App.Shell", TypeKind.Class),
-            new("App.Shell.Screens.MainScreen", "MainScreen", "App.Shell.Screens.MainScreen", NodeKind.Type, "App", "App.Shell.Screens", TypeKind.Class),
-            new("App.Shell.ViewModels.MainVm", "MainVm", "App.Shell.ViewModels.MainVm", NodeKind.Type, "App", "App.Shell.ViewModels", TypeKind.Class)
+            new CodeNode("App.Shell.Host", "Host", "App.Shell.Host", NodeKind.Type, "App") { Namespace = "App.Shell", TypeKind = TypeKind.Class },
+            new CodeNode("App.Shell.Screens.MainScreen", "MainScreen", "App.Shell.Screens.MainScreen", NodeKind.Type, "App")
+            {
+                Namespace = "App.Shell.Screens",
+                TypeKind = TypeKind.Class
+            },
+            new CodeNode("App.Shell.ViewModels.MainVm", "MainVm", "App.Shell.ViewModels.MainVm", NodeKind.Type, "App")
+            {
+                Namespace = "App.Shell.ViewModels",
+                TypeKind = TypeKind.Class
+            }
         };
         var cycleEdges = new List<DependencyEdge>
         {
@@ -649,12 +692,11 @@ public sealed class EvaluationRegressionRoundsTests
     public void AnalyzerDiagnostics_RejectsUnknownCategory_AndYamlHidesClrTypes()
     {
         var analyzer = new ArchitectureAnalyzerService();
-        var graph = new CodeGraph(
-            rootPath: "/repo",
-            nodes: [],
-            edges: [],
-            analyzersLoadedCount: 120,
-            availableAnalyzerCategories: ["Design", "Maintainability", "Performance", "Security"]);
+        var graph = new CodeGraph("/repo", [], [], new CodeGraphOptions
+        {
+            AnalyzersLoadedCount = 120,
+            AvailableAnalyzerCategories = ["Design", "Maintainability", "Performance", "Security"]
+        });
 
         var ex = Assert.Throws<ArgumentException>(() =>
             analyzer.GetAnalyzerDiagnostics(graph, categories: ["badCategory"]));

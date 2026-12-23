@@ -212,24 +212,26 @@ internal static class RoslynGraphRazorEmitPhase
         }
 
         var compMeta = BuildMarkupRazorMetadata(comp, codeStats, state);
-        state.Nodes.Add(new CodeNode(
-            Id: comp.TypeId,
-            Name: comp.SimpleName,
-            FullName: comp.TypeId,
-            Kind: NodeKind.Type,
-            ProjectName: comp.ProjectName,
-            Namespace: comp.Namespace,
-            TypeKind: ModelTypeKind.Class,
-            Accessibility: AccessibilityKind.Public,
-            IsAbstract: false,
-            IsStatic: false,
-            Location: new SourceLocation(comp.RelativePath, 1, 1),
-            LineCount: comp.LineCount,
-            CyclomaticComplexity: codeStats.TotalCyclomatic,
-            MemberCount: codeStats.MemberCount,
-            Metadata: compMeta,
-            CognitiveComplexity: codeStats.TotalCognitive,
-            Lcom4: codeStats.Lcom4));
+        state.Nodes.Add(new CodeNode
+        {
+            Id = comp.TypeId,
+            Name = comp.SimpleName,
+            FullName = comp.TypeId,
+            Kind = NodeKind.Type,
+            ProjectName = comp.ProjectName,
+            Namespace = comp.Namespace,
+            TypeKind = ModelTypeKind.Class,
+            Accessibility = AccessibilityKind.Public,
+            IsAbstract = false,
+            IsStatic = false,
+            Location = new SourceLocation(comp.RelativePath, 1, 1),
+            LineCount = comp.LineCount,
+            CyclomaticComplexity = codeStats.TotalCyclomatic,
+            MemberCount = codeStats.MemberCount,
+            Metadata = compMeta,
+            CognitiveComplexity = codeStats.TotalCognitive,
+            Lcom4 = codeStats.Lcom4
+        });
     }
 
     private static Dictionary<string, string> BuildMarkupRazorMetadata(
@@ -293,22 +295,24 @@ internal static class RoslynGraphRazorEmitPhase
             AddMethodIdByName(razorMethodIdsByName, rm.Name, rm.MethodId);
 
             var mMeta = BuildRazorMethodMetadata(comp, rm, codeStats, state);
-            state.Nodes.Add(new CodeNode(
-                Id: rm.MethodId,
-                Name: rm.Name,
-                FullName: rm.MethodId,
-                Kind: NodeKind.Method,
-                ProjectName: comp.ProjectName,
-                Namespace: comp.Namespace,
-                Accessibility: rm.Accessibility,
-                IsAbstract: false,
-                IsStatic: rm.IsStatic,
-                Location: new SourceLocation(comp.RelativePath, rm.StartLine, 1),
-                LineCount: rm.LineCount,
-                CyclomaticComplexity: rm.CyclomaticComplexity,
-                Metadata: mMeta,
-                CognitiveComplexity: rm.CognitiveComplexity,
-                ContainingTypeId: comp.TypeId));
+            state.Nodes.Add(new CodeNode
+            {
+                Id = rm.MethodId,
+                Name = rm.Name,
+                FullName = rm.MethodId,
+                Kind = NodeKind.Method,
+                ProjectName = comp.ProjectName,
+                Namespace = comp.Namespace,
+                Accessibility = rm.Accessibility,
+                IsAbstract = false,
+                IsStatic = rm.IsStatic,
+                Location = new SourceLocation(comp.RelativePath, rm.StartLine, 1),
+                LineCount = rm.LineCount,
+                CyclomaticComplexity = rm.CyclomaticComplexity,
+                Metadata = mMeta,
+                CognitiveComplexity = rm.CognitiveComplexity,
+                ContainingTypeId = comp.TypeId
+            });
         }
 
         // Wire intra-@code calls (and @code -> .razor.cs calls) so helpers called by live @code methods stay reachable

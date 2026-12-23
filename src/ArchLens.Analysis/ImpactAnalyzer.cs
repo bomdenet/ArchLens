@@ -746,7 +746,11 @@ public static class ImpactAnalyzer
             ImplementationTypeId = OwnerOf(r.ImplementationTypeId),
             RegisteredByTypeId = r.RegisteredByTypeId is { } registrarId ? OwnerOf(registrarId) : null
         });
-        return new CodeGraph(graph.RootPath, types.Where(t => !owners.ContainsKey(t.Id)), edges, diRegistrations: registrations);
+        return new CodeGraph(
+            graph.RootPath,
+            types.Where(t => !owners.ContainsKey(t.Id)),
+            edges,
+            new CodeGraphOptions { DiRegistrations = registrations });
     }
 
     private static HashSet<(string RegistrarId, string TargetId)> BuildDiRegistrationPairs(CodeGraph graph)

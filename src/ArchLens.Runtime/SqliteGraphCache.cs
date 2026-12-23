@@ -623,19 +623,22 @@ public sealed class SqliteGraphCache : IPersistentGraphCache, IDisposable
         }
 
         var graph = new CodeGraph(
-            rootPath: dto.RootPath ?? string.Empty,
-            nodes: dto.Nodes ?? [],
-            edges: dto.Edges ?? [],
-            projects: dto.Projects ?? [],
-            diagnostics: dto.Diagnostics ?? [],
-            diRegistrations: dto.DiRegistrations ?? [],
-            analyzerDiagnostics: dto.AnalyzerDiagnostics ?? [],
-            loadStatus: dto.LoadStatus,
-            excludedTestProjectCount: dto.ExcludedTestProjectCount,
-            methodsIncluded: dto.MethodsIncluded,
-            analyzersLoadedCount: dto.AnalyzersLoadedCount,
-            availableAnalyzerCategories: dto.AvailableAnalyzerCategories,
-            externalDependencies: dto.ExternalDependencies);
+            dto.RootPath ?? string.Empty,
+            dto.Nodes ?? [],
+            dto.Edges ?? [],
+            new CodeGraphOptions
+            {
+                Projects = dto.Projects ?? [],
+                Diagnostics = dto.Diagnostics ?? [],
+                DiRegistrations = dto.DiRegistrations ?? [],
+                AnalyzerDiagnostics = dto.AnalyzerDiagnostics ?? [],
+                LoadStatus = dto.LoadStatus,
+                ExcludedTestProjectCount = dto.ExcludedTestProjectCount,
+                MethodsIncluded = dto.MethodsIncluded,
+                AnalyzersLoadedCount = dto.AnalyzersLoadedCount,
+                AvailableAnalyzerCategories = dto.AvailableAnalyzerCategories,
+                ExternalDependencies = dto.ExternalDependencies
+            });
 
         if (dto.RawAnalyzerDiagnostics is not null)
         {

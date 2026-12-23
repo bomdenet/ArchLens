@@ -30,31 +30,35 @@ public sealed class V0162AnalysisTests
         meta.TryAdd("maxMethodCognitiveComplexity", cog.ToString());
 
         return new CodeNode(
-            Id: id,
-            Name: name,
-            FullName: id,
-            Kind: NodeKind.Type,
-            ProjectName: project,
-            Namespace: ns,
-            TypeKind: typeKind,
-            Accessibility: AccessibilityKind.Public,
-            Location: new SourceLocation($"{project}/{name}.cs", 10, 1),
-            LineCount: lineCount,
-            CyclomaticComplexity: cc,
-            Metadata: meta,
-            CognitiveComplexity: cog,
-            Lcom4: lcom4);
+            id,
+            name,
+            id,
+            NodeKind.Type,
+            project)
+        {
+            Namespace = ns,
+            TypeKind = typeKind,
+            Accessibility = AccessibilityKind.Public,
+            Location = new SourceLocation($"{project}/{name}.cs", 10, 1),
+            LineCount = lineCount,
+            CyclomaticComplexity = cc,
+            Metadata = meta,
+            CognitiveComplexity = cog,
+            Lcom4 = lcom4
+        };
     }
 
     private static CodeNode MakeProjectNode(string name, string filePath, string outputKind = "DynamicallyLinkedLibrary") =>
-        new(
-            Id: $"proj:{name}",
-            Name: name,
-            FullName: name,
-            Kind: NodeKind.Project,
-            ProjectName: name,
-            Location: new SourceLocation(filePath, 1, 1),
-            Metadata: new Dictionary<string, string>(StringComparer.Ordinal) { ["outputKind"] = outputKind });
+        new CodeNode(
+            $"proj:{name}",
+            name,
+            name,
+            NodeKind.Project,
+            name)
+        {
+            Location = new SourceLocation(filePath, 1, 1),
+            Metadata = new Dictionary<string, string>(StringComparer.Ordinal) { ["outputKind"] = outputKind }
+        };
 
     [Fact]
     public void TopologyInferrer_MicrosoftProductRootAndEShopOnWeb_DetectsRootAndCleanArchitecture()
@@ -109,7 +113,15 @@ public sealed class V0162AnalysisTests
             new("BlazorShared", "src/BlazorShared/BlazorShared.csproj", "net10.0", [], [], 1, 1)
         };
 
-        var graph = new CodeGraph("/repo", nodes, edges, projects);
+        var graph = new CodeGraph(
+            "/repo",
+            nodes,
+            edges,
+            new CodeGraphOptions
+            {
+                Projects = projects
+            }
+        );
         var suggestion = ArchitectureTopologyInferrer.Infer(graph);
 
         Assert.Equal("Microsoft.eShopWeb", suggestion.RootNamespace);
@@ -137,7 +149,15 @@ public sealed class V0162AnalysisTests
             "Microsoft.eShopWeb.ApplicationCore.Services.BasketService",
             "Microsoft.eShopWeb.Infrastructure.Data.CatalogContext",
             DependencyKind.FieldOrProperty)).ToList();
-        var violatingGraph = new CodeGraph("/repo", nodes, violatingEdges, projects);
+        var violatingGraph = new CodeGraph(
+            "/repo",
+            nodes,
+            violatingEdges,
+            new CodeGraphOptions
+            {
+                Projects = projects
+            }
+        );
         var violatingReport = analyzer.CheckRules(violatingGraph, rules, rootNamespace: suggestion.RootNamespace);
         Assert.Contains(violatingReport.Violations, v => v.RuleId == "CLEAN-001");
 
@@ -151,7 +171,11 @@ public sealed class V0162AnalysisTests
                 MakeType("Microsoft.Extensions.DependencyInjection.Helper", "Microsoft.Extensions.DependencyInjection", "Contoso")
             ],
             [],
-            [new ProjectInfo("Contoso", "src/Contoso/Contoso.csproj", "net10.0", [], [], 3, 2)]);
+            new CodeGraphOptions
+            {
+                Projects = [new ProjectInfo("Contoso", "src/Contoso/Contoso.csproj", "net10.0", [], [], 3, 2)]
+            }
+        );
         Assert.Equal("Microsoft.Contoso", ArchitectureTopologyInferrer.Infer(compactMsGraph).RootNamespace);
 
         // Framework-only Microsoft.* namespaces are still ignored in favor of actual app namespace
@@ -165,7 +189,11 @@ public sealed class V0162AnalysisTests
                 MakeType("MyApp.Program", "MyApp", "MyApp")
             ],
             [],
-            [new ProjectInfo("MyApp", "src/MyApp/MyApp.csproj", "net10.0", [], [], 4, 2)]);
+            new CodeGraphOptions
+            {
+                Projects = [new ProjectInfo("MyApp", "src/MyApp/MyApp.csproj", "net10.0", [], [], 4, 2)]
+            }
+        );
         Assert.Equal("MyApp", ArchitectureTopologyInferrer.Infer(frameworkHeavyGraph).RootNamespace);
     }
 
@@ -190,12 +218,16 @@ public sealed class V0162AnalysisTests
                 new DependencyEdge("proj:Shop.Web", "proj:Shop.ApplicationCore", DependencyKind.ProjectReference),
                 new DependencyEdge("proj:Shop.Web", "proj:Shop.Infrastructure", DependencyKind.ProjectReference)
             ],
-            [
-                new ProjectInfo("Shop.Domain", "src/Shop.Domain/Shop.Domain.csproj", "net10.0", [], [], 1, 1),
-                new ProjectInfo("Shop.ApplicationCore", "src/Shop.ApplicationCore/Shop.ApplicationCore.csproj", "net10.0", ["Shop.Domain"], [], 1, 1),
-                new ProjectInfo("Shop.Infrastructure", "src/Shop.Infrastructure/Shop.Infrastructure.csproj", "net10.0", ["Shop.ApplicationCore"], ["Microsoft.EntityFrameworkCore"], 1, 1),
-                new ProjectInfo("Shop.Web", "src/Shop.Web/Shop.Web.csproj", "net10.0", ["Shop.ApplicationCore", "Shop.Infrastructure"], ["Microsoft.AspNetCore.App"], 1, 1)
-            ]);
+            new CodeGraphOptions
+            {
+                Projects = [
+                    new ProjectInfo("Shop.Domain", "src/Shop.Domain/Shop.Domain.csproj", "net10.0", [], [], 1, 1),
+                    new ProjectInfo("Shop.ApplicationCore", "src/Shop.ApplicationCore/Shop.ApplicationCore.csproj", "net10.0", ["Shop.Domain"], [], 1, 1),
+                    new ProjectInfo("Shop.Infrastructure", "src/Shop.Infrastructure/Shop.Infrastructure.csproj", "net10.0", ["Shop.ApplicationCore"], ["Microsoft.EntityFrameworkCore"], 1, 1),
+                    new ProjectInfo("Shop.Web", "src/Shop.Web/Shop.Web.csproj", "net10.0", ["Shop.ApplicationCore", "Shop.Infrastructure"], ["Microsoft.AspNetCore.App"], 1, 1)
+                ]
+            }
+        );
 
         var suggestion = ArchitectureTopologyInferrer.Infer(graph);
         Assert.Equal("clean-architecture", suggestion.RecommendedPreset);
@@ -236,7 +268,15 @@ public sealed class V0162AnalysisTests
             new("ContosoUniversity", "ContosoUniversity/ContosoUniversity.csproj", "net10.0", [], ["Microsoft.AspNetCore.App", "Microsoft.EntityFrameworkCore"], 6, 6)
         };
 
-        var graph = new CodeGraph("/repo", nodes, cleanEdges, projects);
+        var graph = new CodeGraph(
+            "/repo",
+            nodes,
+            cleanEdges,
+            new CodeGraphOptions
+            {
+                Projects = projects
+            }
+        );
         var suggestion = ArchitectureTopologyInferrer.Infer(graph);
 
         Assert.Equal("vertical-slice", suggestion.RecommendedPreset);
@@ -261,7 +301,11 @@ public sealed class V0162AnalysisTests
             "/repo",
             nodes,
             cleanEdges.Append(new DependencyEdge("ContosoUniversity.Pages.Courses.EditModel", "ContosoUniversity.Pages.Departments.DetailsModel", DependencyKind.MethodCall)).ToList(),
-            projects);
+            new CodeGraphOptions
+            {
+                Projects = projects
+            }
+        );
         var crossSliceReport = analyzer.CheckRules(crossSliceGraph, parsedRules, rootNamespace: suggestion.RootNamespace);
         Assert.Contains(crossSliceReport.Violations, v => v.RuleId == "VSA-001");
         Assert.Null(crossSliceReport.Note);
@@ -278,7 +322,11 @@ public sealed class V0162AnalysisTests
             [
                 new DependencyEdge("MyVsa.Shared.Clock", "MyVsa.Features.Orders.CreateOrder", DependencyKind.MethodCall)
             ],
-            [new ProjectInfo("MyVsa", "src/MyVsa/MyVsa.csproj", "net10.0", [], ["Microsoft.AspNetCore.App"], 3, 3)]);
+            new CodeGraphOptions
+            {
+                Projects = [new ProjectInfo("MyVsa", "src/MyVsa/MyVsa.csproj", "net10.0", [], ["Microsoft.AspNetCore.App"], 3, 3)]
+            }
+        );
 
         var sharedSuggestion = ArchitectureTopologyInferrer.Infer(vsaWithShared);
         Assert.Equal("vertical-slice", sharedSuggestion.RecommendedPreset);
@@ -338,12 +386,16 @@ public sealed class V0162AnalysisTests
                 new DependencyEdge("proj:PoliticalBot.Llm", "proj:PoliticalBot.SharedKernel", DependencyKind.ProjectReference),
                 new DependencyEdge("PoliticalBot.Data.BotDb", "PoliticalBot.SharedKernel.Entity", DependencyKind.TypeReference)
             ],
-            [
-                new ProjectInfo("PoliticalBot.App", "src/PoliticalBot.App/PoliticalBot.App.csproj", "net10.0", ["PoliticalBot.Data", "PoliticalBot.Llm", "PoliticalBot.SharedKernel"], [], 1, 1),
-                new ProjectInfo("PoliticalBot.Data", "src/PoliticalBot.Data/PoliticalBot.Data.csproj", "net10.0", ["PoliticalBot.SharedKernel"], ["Microsoft.EntityFrameworkCore"], 1, 1),
-                new ProjectInfo("PoliticalBot.Llm", "src/PoliticalBot.Llm/PoliticalBot.Llm.csproj", "net10.0", ["PoliticalBot.SharedKernel"], [], 1, 1),
-                new ProjectInfo("PoliticalBot.SharedKernel", "src/PoliticalBot.SharedKernel/PoliticalBot.SharedKernel.csproj", "net10.0", [], [], 1, 1)
-            ]);
+            new CodeGraphOptions
+            {
+                Projects = [
+                    new ProjectInfo("PoliticalBot.App", "src/PoliticalBot.App/PoliticalBot.App.csproj", "net10.0", ["PoliticalBot.Data", "PoliticalBot.Llm", "PoliticalBot.SharedKernel"], [], 1, 1),
+                    new ProjectInfo("PoliticalBot.Data", "src/PoliticalBot.Data/PoliticalBot.Data.csproj", "net10.0", ["PoliticalBot.SharedKernel"], ["Microsoft.EntityFrameworkCore"], 1, 1),
+                    new ProjectInfo("PoliticalBot.Llm", "src/PoliticalBot.Llm/PoliticalBot.Llm.csproj", "net10.0", ["PoliticalBot.SharedKernel"], [], 1, 1),
+                    new ProjectInfo("PoliticalBot.SharedKernel", "src/PoliticalBot.SharedKernel/PoliticalBot.SharedKernel.csproj", "net10.0", [], [], 1, 1)
+                ]
+            }
+        );
 
         var suggestion = ArchitectureTopologyInferrer.Infer(botGraph);
         Assert.Equal("clean-architecture", suggestion.RecommendedPreset);
@@ -371,8 +423,12 @@ public sealed class V0162AnalysisTests
             "/repo",
             [MakeType("App.Order", "App", "App")],
             [],
-            analyzerDiagnostics: diagnostics,
-            analyzersLoadedCount: 2);
+            new CodeGraphOptions
+            {
+                AnalyzerDiagnostics = diagnostics,
+                AnalyzersLoadedCount = 2
+            }
+        );
         var snapshot = new ArchitectureSnapshot("snap-1", "/repo/App.slnx", DateTimeOffset.UtcNow, graph);
         var analyzer = new ArchitectureAnalyzerService();
 

@@ -35,22 +35,24 @@ public sealed class V0161AnalysisTests
         meta.TryAdd("maxMethodCognitiveComplexity", cog.ToString());
 
         return new CodeNode(
-            Id: id,
-            Name: name,
-            FullName: effectiveFullName,
-            Kind: NodeKind.Type,
-            ProjectName: project,
-            Namespace: ns,
-            TypeKind: typeKind,
-            Accessibility: accessibility,
-            IsAbstract: isAbstract,
-            IsStatic: isStatic,
-            Location: location ?? new SourceLocation($"{project}/{name}.cs", 10, 1),
-            LineCount: lineCount,
-            CyclomaticComplexity: cc,
-            Metadata: meta,
-            CognitiveComplexity: cog,
-            Lcom4: lcom4);
+            id,
+            name,
+            effectiveFullName,
+            NodeKind.Type,
+            project)
+        {
+            Namespace = ns,
+            TypeKind = typeKind,
+            Accessibility = accessibility,
+            IsAbstract = isAbstract,
+            IsStatic = isStatic,
+            Location = location ?? new SourceLocation($"{project}/{name}.cs", 10, 1),
+            LineCount = lineCount,
+            CyclomaticComplexity = cc,
+            Metadata = meta,
+            CognitiveComplexity = cog,
+            Lcom4 = lcom4
+        };
     }
 
     private static CodeNode MakeMethod(
@@ -69,30 +71,34 @@ public sealed class V0161AnalysisTests
         var suffix = signatureSuffix ?? $"{name}()";
         var id = $"{containingTypeId}.{suffix}";
         return new CodeNode(
-            Id: id,
-            Name: name,
-            FullName: id,
-            Kind: NodeKind.Method,
-            ProjectName: project,
-            Namespace: ns,
-            Accessibility: accessibility,
-            IsStatic: isStatic,
-            LineCount: lines,
-            CyclomaticComplexity: cc,
-            CognitiveComplexity: cog,
-            ContainingTypeId: containingTypeId,
-            Metadata: metadata);
+            id,
+            name,
+            id,
+            NodeKind.Method,
+            project)
+        {
+            Namespace = ns,
+            Accessibility = accessibility,
+            IsStatic = isStatic,
+            LineCount = lines,
+            CyclomaticComplexity = cc,
+            Metadata = metadata,
+            CognitiveComplexity = cog,
+            ContainingTypeId = containingTypeId
+        };
     }
 
     private static CodeNode MakeProjectNode(string name, string filePath, string outputKind = "DynamicallyLinkedLibrary") =>
-        new(
-            Id: $"proj:{name}",
-            Name: name,
-            FullName: name,
-            Kind: NodeKind.Project,
-            ProjectName: name,
-            Location: new SourceLocation(filePath, 1, 1),
-            Metadata: new Dictionary<string, string>(StringComparer.Ordinal) { ["outputKind"] = outputKind });
+        new CodeNode(
+            $"proj:{name}",
+            name,
+            name,
+            NodeKind.Project,
+            name)
+        {
+            Location = new SourceLocation(filePath, 1, 1),
+            Metadata = new Dictionary<string, string>(StringComparer.Ordinal) { ["outputKind"] = outputKind }
+        };
 
     [Fact]
     public void DeadCode_LiveInterfaceDispatch_CoversAcknowledgedAndMethodReachableImplementations()
@@ -134,7 +140,15 @@ public sealed class V0161AnalysisTests
             new("App.Program.Main()", "App.MethodInstantiatedSink..ctor()", DependencyKind.ObjectCreation)
         };
 
-        var graph = new CodeGraph("C:/repo", nodes, edges, methodsIncluded: true);
+        var graph = new CodeGraph(
+            "C:/repo",
+            nodes,
+            edges,
+            new CodeGraphOptions
+            {
+                MethodsIncluded = true
+            }
+        );
         var acks = new List<DeadCodeAcknowledgement>
         {
             new("App.NullFeedbackSink", "Null-object default implementation")
@@ -153,11 +167,19 @@ public sealed class V0161AnalysisTests
     {
         var nodes = new List<CodeNode>
         {
-            new("proj:App", "App", "App", NodeKind.Project, "App", Metadata: new Dictionary<string, string>
+            new CodeNode(
+                "proj:App",
+                "App",
+                "App",
+                NodeKind.Project,
+                "App")
             {
-                ["outputKind"] = "ConsoleApplication",
-                ["testReferencesScanned"] = "true"
-            }),
+                Metadata = new Dictionary<string, string>
+                {
+                    ["outputKind"] = "ConsoleApplication",
+                    ["testReferencesScanned"] = "true"
+                }
+            },
             MakeType("App.Program", "App", "App", metadata: new Dictionary<string, string> { ["isEntryPointMain"] = "true" }),
             MakeMethod("App.Program", "Main", "App", "App", isStatic: true, metadata: new Dictionary<string, string> { ["isEntryPointMain"] = "true" }),
 
@@ -206,7 +228,16 @@ public sealed class V0161AnalysisTests
             new("App.PdfExportService.ExportAsync()", "App.PdfExportService.RenderPdf()", DependencyKind.MethodCall)
         };
 
-        var graph = new CodeGraph("C:/repo", nodes, edges, excludedTestProjectCount: 1, methodsIncluded: true);
+        var graph = new CodeGraph(
+            "C:/repo",
+            nodes,
+            edges,
+            new CodeGraphOptions
+            {
+                ExcludedTestProjectCount = 1,
+                MethodsIncluded = true
+            }
+        );
         var report = new DeadCodeAnalyzer().Analyze(graph, NodeKind.Method, profile: "app", includeTestOnly: false);
 
         var deadIds = report.Candidates.Select(c => c.NodeId).ToHashSet(StringComparer.Ordinal);
@@ -253,7 +284,7 @@ public sealed class V0161AnalysisTests
                 ["topMethods"] = JsonSerializer.Serialize(expectedTopMethods)
             });
 
-        var graph = new CodeGraph("C:/repo", [typeNode], [], methodsIncluded: false);
+        var graph = new CodeGraph("C:/repo", [typeNode], []);
 
         var metrics = new MetricsEngine().CalculateTypeMetrics(graph)["App.TeamSession"];
         Assert.Equal("AddMessage", metrics.PeakComplexityMethodName);
@@ -289,7 +320,11 @@ public sealed class V0161AnalysisTests
             [
                 new DependencyEdge("AgentHub.Core.BotState", "AgentHub.Services.TelegramRunner", DependencyKind.MethodCall)
             ],
-            [new ProjectInfo("AgentHub", "src/AgentHub/AgentHub.csproj", "net10.0", [], [], 3, 3)]);
+            new CodeGraphOptions
+            {
+                Projects = [new ProjectInfo("AgentHub", "src/AgentHub/AgentHub.csproj", "net10.0", [], [], 3, 3)]
+            }
+        );
 
         var singleViolatingResult = ArchitectureTopologyInferrer.Infer(singleProjViolatingGraph);
         Assert.Equal("minimal", singleViolatingResult.RecommendedPreset);
@@ -308,7 +343,11 @@ public sealed class V0161AnalysisTests
                 new DependencyEdge("SoloClean.Application.OrderHandler", "SoloClean.Domain.Order", DependencyKind.MethodCall),
                 new DependencyEdge("SoloClean.Infrastructure.SqlOrderRepo", "SoloClean.Domain.Order", DependencyKind.MethodCall)
             ],
-            [new ProjectInfo("SoloClean", "src/SoloClean/SoloClean.csproj", "net10.0", [], [], 3, 3)]);
+            new CodeGraphOptions
+            {
+                Projects = [new ProjectInfo("SoloClean", "src/SoloClean/SoloClean.csproj", "net10.0", [], [], 3, 3)]
+            }
+        );
 
         var singleCleanResult = ArchitectureTopologyInferrer.Infer(singleProjCleanGraph);
         Assert.Equal("clean-architecture", singleCleanResult.RecommendedPreset);
@@ -337,14 +376,18 @@ public sealed class V0161AnalysisTests
                 MakeType("CleanArch.AppHost.Program", "CleanArch.AppHost", "CleanArch.AppHost")
             ],
             [],
-            [
-                new ProjectInfo("CleanArch.Domain", "src/Domain/Domain.csproj", "net10.0", [], [], 1, 1),
-                new ProjectInfo("CleanArch.Application", "src/Application/Application.csproj", "net10.0", ["CleanArch.Domain"], [], 1, 1),
-                new ProjectInfo("CleanArch.Infrastructure", "src/Infrastructure/Infrastructure.csproj", "net10.0", ["CleanArch.Application"], ["Microsoft.EntityFrameworkCore"], 1, 1),
-                new ProjectInfo("CleanArch.Web", "src/Web/Web.csproj", "net10.0", ["CleanArch.Application", "CleanArch.Infrastructure", "CleanArch.ServiceDefaults"], ["Microsoft.AspNetCore.App"], 1, 1),
-                new ProjectInfo("CleanArch.ServiceDefaults", "src/ServiceDefaults/ServiceDefaults.csproj", "net10.0", [], [], 1, 1),
-                new ProjectInfo("CleanArch.AppHost", "src/AppHost/AppHost.csproj", "net10.0", ["CleanArch.Web"], [], 1, 1)
-            ]);
+            new CodeGraphOptions
+            {
+                Projects = [
+                    new ProjectInfo("CleanArch.Domain", "src/Domain/Domain.csproj", "net10.0", [], [], 1, 1),
+                    new ProjectInfo("CleanArch.Application", "src/Application/Application.csproj", "net10.0", ["CleanArch.Domain"], [], 1, 1),
+                    new ProjectInfo("CleanArch.Infrastructure", "src/Infrastructure/Infrastructure.csproj", "net10.0", ["CleanArch.Application"], ["Microsoft.EntityFrameworkCore"], 1, 1),
+                    new ProjectInfo("CleanArch.Web", "src/Web/Web.csproj", "net10.0", ["CleanArch.Application", "CleanArch.Infrastructure", "CleanArch.ServiceDefaults"], ["Microsoft.AspNetCore.App"], 1, 1),
+                    new ProjectInfo("CleanArch.ServiceDefaults", "src/ServiceDefaults/ServiceDefaults.csproj", "net10.0", [], [], 1, 1),
+                    new ProjectInfo("CleanArch.AppHost", "src/AppHost/AppHost.csproj", "net10.0", ["CleanArch.Web"], [], 1, 1)
+                ]
+            }
+        );
 
         var aspireResult = ArchitectureTopologyInferrer.Infer(aspireGraph);
         Assert.Equal("clean-architecture", aspireResult.RecommendedPreset);
@@ -376,7 +419,16 @@ public sealed class V0161AnalysisTests
             new("CA1001", "Types that own disposable fields", "Design", RuleSeverity.Warning, "Implement IDisposable", new SourceLocation("SqlMapper.cs", 60), "Dapper")
         };
 
-        var graph = new CodeGraph("/repo", [], [], analyzerDiagnostics: diagnostics, analyzersLoadedCount: 4);
+        var graph = new CodeGraph(
+            "/repo",
+            [],
+            [],
+            new CodeGraphOptions
+            {
+                AnalyzerDiagnostics = diagnostics,
+                AnalyzersLoadedCount = 4
+            }
+        );
         var service = new ArchitectureAnalyzerService();
 
         // 1. profile="project" preserved as "project" (never coerced to "all")
@@ -451,12 +503,15 @@ public sealed class V0161AnalysisTests
                 })
             ],
             [],
-            analyzerDiagnostics:
-            [
-                new AnalyzerDiagnostic("CA2000", "Dispose objects", "Reliability", RuleSeverity.Warning, "Dispose stream", new SourceLocation("Order.cs", 20), "App"),
-                new AnalyzerDiagnostic("CA2213", "Disposable fields", "Usage", RuleSeverity.Error, "Dispose field", new SourceLocation("Order.cs", 30), "App")
-            ],
-            analyzersLoadedCount: 2);
+            new CodeGraphOptions
+            {
+                AnalyzerDiagnostics = [
+                    new AnalyzerDiagnostic("CA2000", "Dispose objects", "Reliability", RuleSeverity.Warning, "Dispose stream", new SourceLocation("Order.cs", 20), "App"),
+                    new AnalyzerDiagnostic("CA2213", "Disposable fields", "Usage", RuleSeverity.Error, "Dispose field", new SourceLocation("Order.cs", 30), "App")
+                ],
+                AnalyzersLoadedCount = 2
+            }
+        );
 
         var snap = new ArchitectureSnapshot("snap-1", "/repo/App.slnx", DateTimeOffset.UtcNow, graph);
         var rules = new IArchitectureRule[]
@@ -484,7 +539,11 @@ public sealed class V0161AnalysisTests
                 MakeType("App.IlType", "App", "App", cc: 15, cog: 0, metadata: new Dictionary<string, string> { ["maxMethodComplexity"] = "15" })
             ],
             [],
-            loadStatus: new GraphLoadStatus("il", 1, 1, 0, false, Approximate: true));
+            new CodeGraphOptions
+            {
+                LoadStatus = new GraphLoadStatus("il", 1, 1, 0, false, Approximate: true)
+            }
+        );
         var ilSnap = new ArchitectureSnapshot("snap-il", "/repo/App.dll", DateTimeOffset.UtcNow, ilGraph);
         var ilHtml = HtmlReportGenerator.Generate(ilSnap);
 

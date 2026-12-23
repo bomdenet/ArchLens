@@ -49,14 +49,16 @@ internal static class RoslynGraphProjectPhase
             project.Documents.Count()));
 
         var projMetadata = BuildProjectNodeMetadata(outputKind, isTestProject, isTestSupportProject, isReusableLibrary, meta, state);
-        state.Nodes.Add(new CodeNode(
-            Id: $"project:{projectName}",
-            Name: projectName,
-            FullName: projectName,
-            Kind: NodeKind.Project,
-            ProjectName: projectName,
-            Location: new SourceLocation(relProjectPath, 1, 1),
-            Metadata: projMetadata));
+        state.Nodes.Add(new CodeNode
+        {
+            Id = $"project:{projectName}",
+            Name = projectName,
+            FullName = projectName,
+            Kind = NodeKind.Project,
+            ProjectName = projectName,
+            Location = new SourceLocation(relProjectPath, 1, 1),
+            Metadata = projMetadata
+        });
 
         AddProjectReferenceEdges(projectName, projectRefNames, state);
         AddAssemblyAttributeEdges(projectName, state);

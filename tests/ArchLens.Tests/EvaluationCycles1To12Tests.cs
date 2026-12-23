@@ -402,9 +402,9 @@ public sealed class EvaluationCycles1To12Tests
             // 2. DiffSnapshots matches cycle violations stably by cycleKey even when sample edge / edge count changes
             var cycNodes = new List<CodeNode>
             {
-                new("N.A.T1", "T1", "N.A.T1", NodeKind.Type, "P", "N.A", TypeKind.Class),
-                new("N.A.T2", "T2", "N.A.T2", NodeKind.Type, "P", "N.A", TypeKind.Class),
-                new("N.B.U1", "U1", "N.B.U1", NodeKind.Type, "P", "N.B", TypeKind.Class)
+                new CodeNode("N.A.T1", "T1", "N.A.T1", NodeKind.Type, "P") { Namespace = "N.A", TypeKind = TypeKind.Class },
+                new CodeNode("N.A.T2", "T2", "N.A.T2", NodeKind.Type, "P") { Namespace = "N.A", TypeKind = TypeKind.Class },
+                new CodeNode("N.B.U1", "U1", "N.B.U1", NodeKind.Type, "P") { Namespace = "N.B", TypeKind = TypeKind.Class }
             };
             var baseEdges = new List<DependencyEdge>
             {
@@ -482,14 +482,13 @@ public sealed class EvaluationCycles1To12Tests
 
             // 4. MCP tool guards: empty explicit rulesPath, non-YAML rulesPath hint, hotspots fields=name, diff mutual exclusion, query loadStatus
             var degradedStatus = new GraphLoadStatus("roslyn", 2, 1, 1, Degraded: true, Approximate: false, Note: "1 project failed");
-            var degradedGraph = new CodeGraph(
-                srcDir,
-                snap.Graph.Nodes,
-                snap.Graph.Edges,
-                snap.Graph.Projects,
-                loadStatus: degradedStatus,
-                analyzersLoadedCount: 10,
-                availableAnalyzerCategories: ["Design"]);
+            var degradedGraph = new CodeGraph(srcDir, snap.Graph.Nodes, snap.Graph.Edges, new CodeGraphOptions
+            {
+                Projects = snap.Graph.Projects,
+                LoadStatus = degradedStatus,
+                AnalyzersLoadedCount = 10,
+                AvailableAnalyzerCategories = ["Design"]
+            });
             var analyzer = new ArchitectureAnalyzerService();
             using var sessions = new WorkspaceSessionManager([new StubGraphExtractor(degradedGraph)]);
             var tools = new ArchLensTools(sessions, analyzer, new GraphSqlQueryEngine(), [new YamlRuleSetProvider()]);
@@ -576,10 +575,17 @@ public sealed class EvaluationCycles1To12Tests
             Assert.Equal(0, unusedSingle.ConsumerCount);
 
             // 3. BaselineStore.GetScopeMismatchWarning flags includeMethods and backend differences
-            var baseGraph = new CodeGraph(srcDir, snap.Graph.Nodes, snap.Graph.Edges, snap.Graph.Projects,
-                loadStatus: new GraphLoadStatus("roslyn", 2, 2, 0, false, false), methodsIncluded: false);
-            var currGraph = new CodeGraph(srcDir, snap.Graph.Nodes, snap.Graph.Edges, snap.Graph.Projects,
-                loadStatus: new GraphLoadStatus("roslyn", 2, 2, 0, false, false), methodsIncluded: true);
+            var baseGraph = new CodeGraph(srcDir, snap.Graph.Nodes, snap.Graph.Edges, new CodeGraphOptions
+            {
+                Projects = snap.Graph.Projects,
+                LoadStatus = new GraphLoadStatus("roslyn", 2, 2, 0, false, false)
+            });
+            var currGraph = new CodeGraph(srcDir, snap.Graph.Nodes, snap.Graph.Edges, new CodeGraphOptions
+            {
+                Projects = snap.Graph.Projects,
+                LoadStatus = new GraphLoadStatus("roslyn", 2, 2, 0, false, false),
+                MethodsIncluded = true
+            });
             var warn = BaselineStore.GetScopeMismatchWarning(
                 new ArchitectureSnapshot("b", srcDir, DateTimeOffset.UtcNow, baseGraph),
                 new ArchitectureSnapshot("c", srcDir, DateTimeOffset.UtcNow, currGraph));
@@ -596,8 +602,8 @@ public sealed class EvaluationCycles1To12Tests
             var sliceRule = Assert.IsType<SliceIsolationRule>(Assert.Single(overriddenRules));
             var sliceNodes = new List<CodeNode>
             {
-                new("RealRoot.Features.A.Foo", "Foo", "RealRoot.Features.A.Foo", NodeKind.Type, "P", "RealRoot.Features.A", TypeKind.Class),
-                new("RealRoot.Features.B.Bar", "Bar", "RealRoot.Features.B.Bar", NodeKind.Type, "P", "RealRoot.Features.B", TypeKind.Class)
+                new CodeNode("RealRoot.Features.A.Foo", "Foo", "RealRoot.Features.A.Foo", NodeKind.Type, "P") { Namespace = "RealRoot.Features.A", TypeKind = TypeKind.Class },
+                new CodeNode("RealRoot.Features.B.Bar", "Bar", "RealRoot.Features.B.Bar", NodeKind.Type, "P") { Namespace = "RealRoot.Features.B", TypeKind = TypeKind.Class }
             };
             var sliceCheck = analyzer.CheckRules(new CodeGraph("C:/repo", sliceNodes, [new("RealRoot.Features.A.Foo", "RealRoot.Features.B.Bar", DependencyKind.MethodCall)]), [sliceRule]);
             Assert.Single(sliceCheck.Violations);
@@ -606,8 +612,8 @@ public sealed class EvaluationCycles1To12Tests
             var pcBase = new ArchitectureSnapshot("b", "C:/repo", DateTimeOffset.UtcNow, new CodeGraph("C:/repo", [], []));
             var pcNodes = new List<CodeNode>
             {
-                new("Acme.Parent.P", "P", "Acme.Parent.P", NodeKind.Type, "P", "Acme.Parent", TypeKind.Class),
-                new("Acme.Parent.Child.C", "C", "Acme.Parent.Child.C", NodeKind.Type, "P", "Acme.Parent.Child", TypeKind.Class)
+                new CodeNode("Acme.Parent.P", "P", "Acme.Parent.P", NodeKind.Type, "P") { Namespace = "Acme.Parent", TypeKind = TypeKind.Class },
+                new CodeNode("Acme.Parent.Child.C", "C", "Acme.Parent.Child.C", NodeKind.Type, "P") { Namespace = "Acme.Parent.Child", TypeKind = TypeKind.Class }
             };
             var pcEdges = new List<DependencyEdge>
             {
@@ -645,11 +651,11 @@ public sealed class EvaluationCycles1To12Tests
             //    while non-parent Probe.Feature <-> Probe.Migrations MUST be reported as a real cycle!
             var cycNodes = new List<CodeNode>
             {
-                new("Probe.Root.R", "R", "Probe.Root.R", NodeKind.Type, "P", "Probe.Root", TypeKind.Class),
-                new("Probe.Root.Sub.S", "S", "Probe.Root.Sub.S", NodeKind.Type, "P", "Probe.Root.Sub", TypeKind.Class),
-                new("Probe.Root.Sub.Deeper.D", "D", "Probe.Root.Sub.Deeper.D", NodeKind.Type, "P", "Probe.Root.Sub.Deeper", TypeKind.Class),
-                new("Probe.Feature.F", "F", "Probe.Feature.F", NodeKind.Type, "P", "Probe.Feature", TypeKind.Class),
-                new("Probe.Migrations.M", "M", "Probe.Migrations.M", NodeKind.Type, "P", "Probe.Migrations", TypeKind.Class)
+                new CodeNode("Probe.Root.R", "R", "Probe.Root.R", NodeKind.Type, "P") { Namespace = "Probe.Root", TypeKind = TypeKind.Class },
+                new CodeNode("Probe.Root.Sub.S", "S", "Probe.Root.Sub.S", NodeKind.Type, "P") { Namespace = "Probe.Root.Sub", TypeKind = TypeKind.Class },
+                new CodeNode("Probe.Root.Sub.Deeper.D", "D", "Probe.Root.Sub.Deeper.D", NodeKind.Type, "P") { Namespace = "Probe.Root.Sub.Deeper", TypeKind = TypeKind.Class },
+                new CodeNode("Probe.Feature.F", "F", "Probe.Feature.F", NodeKind.Type, "P") { Namespace = "Probe.Feature", TypeKind = TypeKind.Class },
+                new CodeNode("Probe.Migrations.M", "M", "Probe.Migrations.M", NodeKind.Type, "P") { Namespace = "Probe.Migrations", TypeKind = TypeKind.Class }
             };
             var cycEdges = new List<DependencyEdge>
             {
@@ -786,9 +792,17 @@ public sealed class EvaluationCycles1To12Tests
             // 1. Migration sibling cycle (OrdinaryFeature.App -> Migrations.First -> Migrations.Second -> OrdinaryFeature.App) must NOT be suppressed
             var migNodes = new List<CodeNode>
             {
-                new("OrdinaryFeature.App.Entry", "Entry", "OrdinaryFeature.App.Entry", NodeKind.Type, "App", "OrdinaryFeature.App", TypeKind.Class),
-                new("OrdinaryFeature.Migrations.First.A", "A", "OrdinaryFeature.Migrations.First.A", NodeKind.Type, "App", "OrdinaryFeature.Migrations.First", TypeKind.Class),
-                new("OrdinaryFeature.Migrations.Second.B", "B", "OrdinaryFeature.Migrations.Second.B", NodeKind.Type, "App", "OrdinaryFeature.Migrations.Second", TypeKind.Class)
+                new CodeNode("OrdinaryFeature.App.Entry", "Entry", "OrdinaryFeature.App.Entry", NodeKind.Type, "App") { Namespace = "OrdinaryFeature.App", TypeKind = TypeKind.Class },
+                new CodeNode("OrdinaryFeature.Migrations.First.A", "A", "OrdinaryFeature.Migrations.First.A", NodeKind.Type, "App")
+                {
+                    Namespace = "OrdinaryFeature.Migrations.First",
+                    TypeKind = TypeKind.Class
+                },
+                new CodeNode("OrdinaryFeature.Migrations.Second.B", "B", "OrdinaryFeature.Migrations.Second.B", NodeKind.Type, "App")
+                {
+                    Namespace = "OrdinaryFeature.Migrations.Second",
+                    TypeKind = TypeKind.Class
+                }
             };
             var migEdges = new List<DependencyEdge>
             {
@@ -807,11 +821,12 @@ public sealed class EvaluationCycles1To12Tests
             Assert.Contains("backend 'auto' or 'il'", dllEx.Message, StringComparison.OrdinalIgnoreCase);
 
             // 3. GetAnalyzerDiagnostics keeps categories when all diagnostics are hidden by minSeverity
-            var diagGraph = new CodeGraph(
-                tempDir, [], [],
-                analyzerDiagnostics: [new AnalyzerDiagnostic("CA1822", "Mark static", "Performance", RuleSeverity.Info, "msg", null, "App")],
-                analyzersLoadedCount: 10,
-                availableAnalyzerCategories: ["Design", "Maintainability", "Performance"]);
+            var diagGraph = new CodeGraph(tempDir, [], [], new CodeGraphOptions
+            {
+                AnalyzerDiagnostics = [new AnalyzerDiagnostic("CA1822", "Mark static", "Performance", RuleSeverity.Info, "msg", null, "App")],
+                AnalyzersLoadedCount = 10,
+                AvailableAnalyzerCategories = ["Design", "Maintainability", "Performance"]
+            });
             var diagRep = analyzer.GetAnalyzerDiagnostics(diagGraph, categories: ["Performance"], minSeverity: RuleSeverity.Warning);
             Assert.Equal(0, diagRep.TotalDiagnostics);
             Assert.Equal(1, diagRep.HiddenBySeverityCount);
@@ -946,9 +961,21 @@ public sealed class EvaluationCycles1To12Tests
             //    must STILL flag Cart -> Orders while excluding Cart -> Cart!
             var forbidNodes = new List<CodeNode>
             {
-                new("App.Features.Cart.CartService", "CartService", "App.Features.Cart.CartService", NodeKind.Type, "App", "App.Features.Cart", TypeKind.Class),
-                new("App.Features.Cart.CartHelper", "CartHelper", "App.Features.Cart.CartHelper", NodeKind.Type, "App", "App.Features.Cart", TypeKind.Class),
-                new("App.Features.Orders.OrderInternals", "OrderInternals", "App.Features.Orders.OrderInternals", NodeKind.Type, "App", "App.Features.Orders", TypeKind.Class)
+                new CodeNode("App.Features.Cart.CartService", "CartService", "App.Features.Cart.CartService", NodeKind.Type, "App")
+                {
+                    Namespace = "App.Features.Cart",
+                    TypeKind = TypeKind.Class
+                },
+                new CodeNode("App.Features.Cart.CartHelper", "CartHelper", "App.Features.Cart.CartHelper", NodeKind.Type, "App")
+                {
+                    Namespace = "App.Features.Cart",
+                    TypeKind = TypeKind.Class
+                },
+                new CodeNode("App.Features.Orders.OrderInternals", "OrderInternals", "App.Features.Orders.OrderInternals", NodeKind.Type, "App")
+                {
+                    Namespace = "App.Features.Orders",
+                    TypeKind = TypeKind.Class
+                }
             };
             var forbidEdges = new List<DependencyEdge>
             {
@@ -964,19 +991,27 @@ public sealed class EvaluationCycles1To12Tests
             // 2. Method-level impact bridges implementing method -> interface method callers
             var impactNodes = new List<CodeNode>
             {
-                new("App.IGameEngine", "IGameEngine", "App.IGameEngine", NodeKind.Type, "App", "App", TypeKind.Interface),
-                new("App.GameEngine", "GameEngine", "App.GameEngine", NodeKind.Type, "App", "App", TypeKind.Class),
-                new("App.Caller", "Caller", "App.Caller", NodeKind.Type, "App", "App", TypeKind.Class),
-                new("App.IGameEngine.ApplyMove(int)", "ApplyMove", "App.IGameEngine.ApplyMove(int)", NodeKind.Method, "App", "App", ContainingTypeId: "App.IGameEngine"),
-                new("App.GameEngine.ApplyMove(int)", "ApplyMove", "App.GameEngine.ApplyMove(int)", NodeKind.Method, "App", "App", ContainingTypeId: "App.GameEngine"),
-                new("App.Caller.Run()", "Run", "App.Caller.Run()", NodeKind.Method, "App", "App", ContainingTypeId: "App.Caller")
+                new CodeNode("App.IGameEngine", "IGameEngine", "App.IGameEngine", NodeKind.Type, "App") { Namespace = "App", TypeKind = TypeKind.Interface },
+                new CodeNode("App.GameEngine", "GameEngine", "App.GameEngine", NodeKind.Type, "App") { Namespace = "App", TypeKind = TypeKind.Class },
+                new CodeNode("App.Caller", "Caller", "App.Caller", NodeKind.Type, "App") { Namespace = "App", TypeKind = TypeKind.Class },
+                new CodeNode("App.IGameEngine.ApplyMove(int)", "ApplyMove", "App.IGameEngine.ApplyMove(int)", NodeKind.Method, "App")
+                {
+                    Namespace = "App",
+                    ContainingTypeId = "App.IGameEngine"
+                },
+                new CodeNode("App.GameEngine.ApplyMove(int)", "ApplyMove", "App.GameEngine.ApplyMove(int)", NodeKind.Method, "App")
+                {
+                    Namespace = "App",
+                    ContainingTypeId = "App.GameEngine"
+                },
+                new CodeNode("App.Caller.Run()", "Run", "App.Caller.Run()", NodeKind.Method, "App") { Namespace = "App", ContainingTypeId = "App.Caller" }
             };
             var impactEdges = new List<DependencyEdge>
             {
                 new("App.GameEngine", "App.IGameEngine", DependencyKind.Implements),
                 new("App.Caller.Run()", "App.IGameEngine.ApplyMove(int)", DependencyKind.MethodCall)
             };
-            var impactGraph = new CodeGraph(tempDir, impactNodes, impactEdges, methodsIncluded: true);
+            var impactGraph = new CodeGraph(tempDir, impactNodes, impactEdges, new CodeGraphOptions { MethodsIncluded = true });
             var impact = analyzer.AnalyzeImpact(impactGraph, "App.GameEngine.ApplyMove(int)")!;
             Assert.Equal(1, impact.DirectDependentsCount);
             Assert.Contains(impact.ImpactedNodes, n => n.NodeId == "App.Caller.Run()");
@@ -984,14 +1019,18 @@ public sealed class EvaluationCycles1To12Tests
             // 3. analyzers --filter matches type/namespace via file path AND gives honest non-match note
             var anNodes = new List<CodeNode>
             {
-                new("App.Infrastructure.Repo", "Repo", "App.Infrastructure.Repo", NodeKind.Type, "App.Infra", "App.Infrastructure", TypeKind.Class,
-                    Location: new SourceLocation("src/App.Infra/Repo.cs", 1, 1))
+                new CodeNode("App.Infrastructure.Repo", "Repo", "App.Infrastructure.Repo", NodeKind.Type, "App.Infra")
+                {
+                    Namespace = "App.Infrastructure",
+                    TypeKind = TypeKind.Class,
+                    Location = new SourceLocation("src/App.Infra/Repo.cs", 1, 1)
+                }
             };
             var anDiags = new List<AnalyzerDiagnostic>
             {
                 new("CA1822", "Mark static", "Performance", RuleSeverity.Warning, "Make static", new SourceLocation("src/App.Infra/Repo.cs", 10, 5), "App.Infra")
             };
-            var anGraph = new CodeGraph(tempDir, anNodes, [], analyzerDiagnostics: anDiags, analyzersLoadedCount: 5, availableAnalyzerCategories: ["Performance"]);
+            var anGraph = new CodeGraph(tempDir, anNodes, [], new CodeGraphOptions { AnalyzerDiagnostics = anDiags, AnalyzersLoadedCount = 5, AvailableAnalyzerCategories = ["Performance"] });
             var matchedAn = analyzer.GetAnalyzerDiagnostics(anGraph, categories: ["Performance"], minSeverity: RuleSeverity.Warning, filterPattern: "App.Infrastructure.*");
             Assert.Equal(1, matchedAn.TotalDiagnostics);
             var unmatchedAn = analyzer.GetAnalyzerDiagnostics(anGraph, categories: ["Performance"], minSeverity: RuleSeverity.Warning, filterPattern: "App.DoesNotExist.*");
@@ -1045,10 +1084,17 @@ public sealed class EvaluationCycles1To12Tests
             Assert.Throws<InvalidOperationException>(() => yamlProvider.ParseYaml("version: 1\nacknowledge:\n  - symbol: \"[\"\n    reason: bad\nrules: []\n"));
 
             // 2. DeadCodeAnalyzer explicit treatPublicApiOverride overrides explicit profile
-            var libProj = new CodeNode("project:Lib", "Lib", "Lib", NodeKind.Project, "Lib",
-                Metadata: new Dictionary<string, string> { ["outputKind"] = "DynamicallyLinkedLibrary" });
-            var pubType = new CodeNode("Lib.PublicDead", "PublicDead", "Lib.PublicDead", NodeKind.Type, "Lib", "Lib", TypeKind.Class, AccessibilityKind.Public,
-                Metadata: new Dictionary<string, string> { ["outputKind"] = "DynamicallyLinkedLibrary" });
+            var libProj = new CodeNode("project:Lib", "Lib", "Lib", NodeKind.Project, "Lib")
+            {
+                Metadata = new Dictionary<string, string> { ["outputKind"] = "DynamicallyLinkedLibrary" }
+            };
+            var pubType = new CodeNode("Lib.PublicDead", "PublicDead", "Lib.PublicDead", NodeKind.Type, "Lib")
+            {
+                Namespace = "Lib",
+                TypeKind = TypeKind.Class,
+                Accessibility = AccessibilityKind.Public,
+                Metadata = new Dictionary<string, string> { ["outputKind"] = "DynamicallyLinkedLibrary" }
+            };
             var libGraph = new CodeGraph(tempDir, [libProj, pubType], []);
 
             var libWithFalse = analyzer.AnalyzeDeadCode(libGraph, NodeKind.Type, profile: "lib", treatPublicApiOverride: false);
@@ -1265,8 +1311,8 @@ public sealed class EvaluationCycles1To12Tests
             // 2. Case-sensitive namespace cycle suppression (Audit.Upper vs Audit.upper.Child are distinct C# namespaces)
             var caseNodes = new List<CodeNode>
             {
-                new("Audit.Upper.A", "A", "Audit.Upper.A", NodeKind.Type, "P", "Audit.Upper", TypeKind.Class),
-                new("Audit.upper.Child.B", "B", "Audit.upper.Child.B", NodeKind.Type, "P", "Audit.upper.Child", TypeKind.Class)
+                new CodeNode("Audit.Upper.A", "A", "Audit.Upper.A", NodeKind.Type, "P") { Namespace = "Audit.Upper", TypeKind = TypeKind.Class },
+                new CodeNode("Audit.upper.Child.B", "B", "Audit.upper.Child.B", NodeKind.Type, "P") { Namespace = "Audit.upper.Child", TypeKind = TypeKind.Class }
             };
             var caseEdges = new List<DependencyEdge>
             {
@@ -1279,14 +1325,14 @@ public sealed class EvaluationCycles1To12Tests
 
             // 3. BaselineStore warns when comparing against a degraded baseline
             var degradedStatus = new GraphLoadStatus("roslyn", 2, 1, 1, true, DegradedProjects: ["Broken"]);
-            var degSnap = new ArchitectureSnapshot("deg-1", "C:/repo", DateTimeOffset.UtcNow, new CodeGraph("C:/repo", [], [], loadStatus: degradedStatus));
-            var cleanSnap = new ArchitectureSnapshot("clean-2", "C:/repo", DateTimeOffset.UtcNow, new CodeGraph("C:/repo", [], [], loadStatus: new GraphLoadStatus("roslyn", 2, 2, 0, false)));
+            var degSnap = new ArchitectureSnapshot("deg-1", "C:/repo", DateTimeOffset.UtcNow, new CodeGraph("C:/repo", [], [], new CodeGraphOptions { LoadStatus = degradedStatus }));
+            var cleanSnap = new ArchitectureSnapshot("clean-2", "C:/repo", DateTimeOffset.UtcNow, new CodeGraph("C:/repo", [], [], new CodeGraphOptions { LoadStatus = new GraphLoadStatus("roslyn", 2, 2, 0, false) }));
             var scopeWarn = BaselineStore.GetScopeMismatchWarning(degSnap, cleanSnap);
             Assert.NotNull(scopeWarn);
             Assert.Contains("degraded workspace", scopeWarn);
 
             // 4. GraphVisualizer emits loadStatus comment for approximate/degraded graphs
-            var ilGraph = new CodeGraph("C:/repo", caseNodes, caseEdges, loadStatus: new GraphLoadStatus("il", 1, 1, 0, false, Approximate: true, Note: "IL approximate"));
+            var ilGraph = new CodeGraph("C:/repo", caseNodes, caseEdges, new CodeGraphOptions { LoadStatus = new GraphLoadStatus("il", 1, 1, 0, false, Approximate: true, Note: "IL approximate") });
             Assert.Contains("%% LoadStatus: backend=il", GraphVisualizer.Export(ilGraph, "mermaid"));
             Assert.Contains("// LoadStatus: backend=il", GraphVisualizer.Export(ilGraph, "dot"));
             Assert.Contains("// LoadStatus: backend=il", GraphVisualizer.Export(ilGraph, "structurizr"));
@@ -1327,9 +1373,9 @@ public sealed class EvaluationCycles1To12Tests
             // 1. Impact keeps real consumer that ALSO registers target in DI (ObjectCreation + MethodCall)
             var impNodes = new List<CodeNode>
             {
-                new("App.Entry", "Entry", "App.Entry", NodeKind.Type, "App", "App", TypeKind.Class),
-                new("App.Stable", "Stable", "App.Stable", NodeKind.Type, "App", "App", TypeKind.Class),
-                new("App.RegOnly", "RegOnly", "App.RegOnly", NodeKind.Type, "App", "App", TypeKind.Class)
+                new CodeNode("App.Entry", "Entry", "App.Entry", NodeKind.Type, "App") { Namespace = "App", TypeKind = TypeKind.Class },
+                new CodeNode("App.Stable", "Stable", "App.Stable", NodeKind.Type, "App") { Namespace = "App", TypeKind = TypeKind.Class },
+                new CodeNode("App.RegOnly", "RegOnly", "App.RegOnly", NodeKind.Type, "App") { Namespace = "App", TypeKind = TypeKind.Class }
             };
             var impEdges = new List<DependencyEdge>
             {
@@ -1343,7 +1389,7 @@ public sealed class EvaluationCycles1To12Tests
                 new("App.Stable", "App.Stable", ServiceLifetimeKind.Singleton, "App.Entry"),
                 new("App.RegOnly", "App.RegOnly", ServiceLifetimeKind.Transient, "App.Entry")
             };
-            var impGraph = new CodeGraph("C:/repo", impNodes, impEdges, diRegistrations: impRegs);
+            var impGraph = new CodeGraph("C:/repo", impNodes, impEdges, new CodeGraphOptions { DiRegistrations = impRegs });
             var stableImpact = analyzer.AnalyzeImpact(impGraph, "App.Stable", excludeRegistrations: true)!;
             Assert.Equal(1, stableImpact.DirectDependentsCount);
             Assert.Contains(stableImpact.ImpactedNodes, n => n.NodeId == "App.Entry" && n.Category == "consumer");
@@ -1354,11 +1400,11 @@ public sealed class EvaluationCycles1To12Tests
             // 2. check_rules(excludeDegradedProjects: true) excludes namespace cycles wholly inside a degraded project
             var degNodes = new List<CodeNode>
             {
-                new("ns:Bad.A", "A", "Bad.A", NodeKind.Namespace, "Bad", "Bad.A"),
-                new("ns:Bad.B", "B", "Bad.B", NodeKind.Namespace, "Bad", "Bad.B"),
-                new("Bad.A.T1", "T1", "Bad.A.T1", NodeKind.Type, "Bad", "Bad.A", TypeKind.Class),
-                new("Bad.B.T2", "T2", "Bad.B.T2", NodeKind.Type, "Bad", "Bad.B", TypeKind.Class),
-                new("Good.A.G1", "G1", "Good.A.G1", NodeKind.Type, "Good", "Good.A", TypeKind.Class)
+                new CodeNode("ns:Bad.A", "A", "Bad.A", NodeKind.Namespace, "Bad") { Namespace = "Bad.A" },
+                new CodeNode("ns:Bad.B", "B", "Bad.B", NodeKind.Namespace, "Bad") { Namespace = "Bad.B" },
+                new CodeNode("Bad.A.T1", "T1", "Bad.A.T1", NodeKind.Type, "Bad") { Namespace = "Bad.A", TypeKind = TypeKind.Class },
+                new CodeNode("Bad.B.T2", "T2", "Bad.B.T2", NodeKind.Type, "Bad") { Namespace = "Bad.B", TypeKind = TypeKind.Class },
+                new CodeNode("Good.A.G1", "G1", "Good.A.G1", NodeKind.Type, "Good") { Namespace = "Good.A", TypeKind = TypeKind.Class }
             };
             var degEdges = new List<DependencyEdge>
             {
@@ -1366,7 +1412,7 @@ public sealed class EvaluationCycles1To12Tests
                 new("Bad.B.T2", "Bad.A.T1", DependencyKind.FieldOrProperty)
             };
             var degStatus = new GraphLoadStatus("roslyn", 2, 1, 1, true, DegradedProjects: ["Bad"]);
-            var degGraph = new CodeGraph("C:/repo", degNodes, degEdges, loadStatus: degStatus);
+            var degGraph = new CodeGraph("C:/repo", degNodes, degEdges, new CodeGraphOptions { LoadStatus = degStatus });
             var degCheck = analyzer.CheckRules(degGraph, [new NoCyclesRule("CYC", "No cycles", "", RuleSeverity.Error, NodeKind.Namespace)], excludeDegradedProjects: true);
             Assert.Empty(degCheck.Violations);
             Assert.Contains("Bad", degCheck.SkippedDegradedProjects ?? []);
@@ -1374,22 +1420,39 @@ public sealed class EvaluationCycles1To12Tests
             // 3. analyzers type filter respects line ranges within multi-type files
             var spanNodes = new List<CodeNode>
             {
-                new("App.Stable", "Stable", "App.Stable", NodeKind.Type, "App", "App", TypeKind.Class, Location: new SourceLocation("App/Stable.cs", 2, 1), LineCount: 10),
-                new("App.Other", "Other", "App.Other", NodeKind.Type, "App", "App", TypeKind.Class, Location: new SourceLocation("App/Stable.cs", 15, 1), LineCount: 3)
+                new CodeNode("App.Stable", "Stable", "App.Stable", NodeKind.Type, "App")
+                {
+                    Namespace = "App",
+                    TypeKind = TypeKind.Class,
+                    Location = new SourceLocation("App/Stable.cs", 2, 1),
+                    LineCount = 10
+                },
+                new CodeNode("App.Other", "Other", "App.Other", NodeKind.Type, "App")
+                {
+                    Namespace = "App",
+                    TypeKind = TypeKind.Class,
+                    Location = new SourceLocation("App/Stable.cs", 15, 1),
+                    LineCount = 3
+                }
             };
             var spanDiags = new List<AnalyzerDiagnostic>
             {
                 new("CA1051", "Fields", "Design", RuleSeverity.Error, "Field", new SourceLocation("App/Stable.cs", 5, 1), "App")
             };
-            var spanGraph = new CodeGraph("C:/repo", spanNodes, [], projects: [new ArchLens.Model.ProjectInfo("App", "App.csproj", "net10.0", [], [], 2, 1)], analyzerDiagnostics: spanDiags, analyzersLoadedCount: 10);
+            var spanGraph = new CodeGraph("C:/repo", spanNodes, [], new CodeGraphOptions
+            {
+                Projects = [new ArchLens.Model.ProjectInfo("App", "App.csproj", "net10.0", [], [], 2, 1)],
+                AnalyzerDiagnostics = spanDiags,
+                AnalyzersLoadedCount = 10
+            });
             Assert.Empty(analyzer.GetAnalyzerDiagnostics(spanGraph, categories: ["all"], filterPattern: "App.Other").Diagnostics);
             Assert.Single(analyzer.GetAnalyzerDiagnostics(spanGraph, categories: ["all"], filterPattern: "App.Stable").Diagnostics);
 
             // 4. Case-exact EF Migrations suppression (lowercase .migrations is NOT suppressed)
             var migNodes = new List<CodeNode>
             {
-                new("CaseProbe.Root", "Root", "CaseProbe.Root", NodeKind.Type, "P", "CaseProbe", TypeKind.Class),
-                new("CaseProbe.migrations.Node", "Node", "CaseProbe.migrations.Node", NodeKind.Type, "P", "CaseProbe.migrations", TypeKind.Class)
+                new CodeNode("CaseProbe.Root", "Root", "CaseProbe.Root", NodeKind.Type, "P") { Namespace = "CaseProbe", TypeKind = TypeKind.Class },
+                new CodeNode("CaseProbe.migrations.Node", "Node", "CaseProbe.migrations.Node", NodeKind.Type, "P") { Namespace = "CaseProbe.migrations", TypeKind = TypeKind.Class }
             };
             var migEdges = new List<DependencyEdge>
             {
@@ -1420,8 +1483,20 @@ public sealed class EvaluationCycles1To12Tests
                 """);
             var pubLibGraph = new CodeGraph("C:/repo",
                 [
-                    new CodeNode("App.Program", "Program", "App.Program", NodeKind.Type, "App", "App", TypeKind.Class, AccessibilityKind.Public, Metadata: new Dictionary<string, string> { ["outputKind"] = "ConsoleApplication", ["isEntryPointMain"] = "true" }),
-                    new CodeNode("Lib.PublicApi", "PublicApi", "Lib.PublicApi", NodeKind.Type, "Lib", "Lib", TypeKind.Class, AccessibilityKind.Public, Metadata: new Dictionary<string, string> { ["outputKind"] = "DynamicallyLinkedLibrary" })
+                    new CodeNode("App.Program", "Program", "App.Program", NodeKind.Type, "App")
+                    {
+                        Namespace = "App",
+                        TypeKind = TypeKind.Class,
+                        Accessibility = AccessibilityKind.Public,
+                        Metadata = new Dictionary<string, string> { ["outputKind"] = "ConsoleApplication", ["isEntryPointMain"] = "true" }
+                    },
+                    new CodeNode("Lib.PublicApi", "PublicApi", "Lib.PublicApi", NodeKind.Type, "Lib")
+                    {
+                        Namespace = "Lib",
+                        TypeKind = TypeKind.Class,
+                        Accessibility = AccessibilityKind.Public,
+                        Metadata = new Dictionary<string, string> { ["outputKind"] = "DynamicallyLinkedLibrary" }
+                    }
                 ], []);
             Assert.Empty(analyzer.CheckRules(pubLibGraph, deadRuleOverride).Violations);
 

@@ -144,12 +144,26 @@ public sealed class Milestone1Tests
     {
         var nodes = new List<CodeNode>
         {
-            new("App.Clean", "Clean", "App.Clean", NodeKind.Type, "App", "App", ModelTypeKind.Class,
-                LineCount: 40, CyclomaticComplexity: 4, CognitiveComplexity: 2, Lcom4: 1,
-                Metadata: new Dictionary<string, string> { ["maxMethodComplexity"] = "2", ["maxMethodCognitiveComplexity"] = "1" }),
-            new("App.GodClass", "GodClass", "App.GodClass", NodeKind.Type, "App", "App", ModelTypeKind.Class,
-                LineCount: 400, CyclomaticComplexity: 30, CognitiveComplexity: 45, Lcom4: 4,
-                Metadata: new Dictionary<string, string> { ["maxMethodComplexity"] = "12", ["maxMethodCognitiveComplexity"] = "22" })
+            new CodeNode("App.Clean", "Clean", "App.Clean", NodeKind.Type, "App")
+            {
+                Namespace = "App",
+                TypeKind = ModelTypeKind.Class,
+                LineCount = 40,
+                CyclomaticComplexity = 4,
+                Metadata = new Dictionary<string, string> { ["maxMethodComplexity"] = "2", ["maxMethodCognitiveComplexity"] = "1" },
+                CognitiveComplexity = 2,
+                Lcom4 = 1
+            },
+            new CodeNode("App.GodClass", "GodClass", "App.GodClass", NodeKind.Type, "App")
+            {
+                Namespace = "App",
+                TypeKind = ModelTypeKind.Class,
+                LineCount = 400,
+                CyclomaticComplexity = 30,
+                Metadata = new Dictionary<string, string> { ["maxMethodComplexity"] = "12", ["maxMethodCognitiveComplexity"] = "22" },
+                CognitiveComplexity = 45,
+                Lcom4 = 4
+            }
         };
 
         var graph = new CodeGraph("C:/repo", nodes, []);

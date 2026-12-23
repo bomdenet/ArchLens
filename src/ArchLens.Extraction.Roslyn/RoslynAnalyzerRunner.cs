@@ -113,19 +113,22 @@ internal static class RoslynAnalyzerRunner
 
         var src = baseSnapshot.Graph;
         var projectedGraph = new CodeGraph(
-            rootPath: src.RootPath,
-            nodes: src.Nodes,
-            edges: src.Edges,
-            projects: src.Projects,
-            diagnostics: src.Diagnostics,
-            diRegistrations: src.DiRegistrations,
-            analyzerDiagnostics: filtered,
-            loadStatus: src.LoadStatus,
-            excludedTestProjectCount: src.ExcludedTestProjectCount,
-            methodsIncluded: src.MethodsIncluded,
-            analyzersLoadedCount: src.AnalyzersLoadedCount ?? bundle.LoadedAnalyzerCount,
-            availableAnalyzerCategories: src.AvailableAnalyzerCategories ?? bundle.AvailableCategories,
-            externalDependencies: src.ExternalDependencies);
+            src.RootPath,
+            src.Nodes,
+            src.Edges,
+            new CodeGraphOptions
+            {
+                Projects = src.Projects,
+                Diagnostics = src.Diagnostics,
+                DiRegistrations = src.DiRegistrations,
+                AnalyzerDiagnostics = filtered,
+                LoadStatus = src.LoadStatus,
+                ExcludedTestProjectCount = src.ExcludedTestProjectCount,
+                MethodsIncluded = src.MethodsIncluded,
+                AnalyzersLoadedCount = src.AnalyzersLoadedCount ?? bundle.LoadedAnalyzerCount,
+                AvailableAnalyzerCategories = src.AvailableAnalyzerCategories ?? bundle.AvailableCategories,
+                ExternalDependencies = src.ExternalDependencies
+            });
         RawAnalyzerBundleStore.Attach(projectedGraph, bundle);
         return baseSnapshot with { Graph = projectedGraph };
     }

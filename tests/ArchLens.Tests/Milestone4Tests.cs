@@ -316,20 +316,21 @@ public class Milestone4Tests
         var analyzer = new ArchitectureAnalyzerService();
 
         // 1. Clean Architecture WITHOUT root_namespace on top-level Domain.* -> Infrastructure.*
-        var rootlessClean = new CodeGraph("/repo",
+        var rootlessClean = new CodeGraph(
+            "/repo",
             [
                 MakeType("Domain.Order", "Domain", "Domain"),
                 MakeType("Infrastructure.OrderRepo", "Infrastructure", "Infrastructure")
             ],
             [
                 new DependencyEdge("Domain.Order", "Infrastructure.OrderRepo", DependencyKind.FieldOrProperty)
-            ],
-            []);
+            ]);
         var rootlessReport = analyzer.CheckRules(rootlessClean, ArchitecturePresets.CreateRules("clean-architecture", rootNamespace: null));
         Assert.Contains(rootlessReport.Violations, v => v.RuleId == "CLEAN-001" && v.NodeId == "Domain.Order");
 
         // 2. Modular Monolith: cross-module internals forbidden; .Contracts & peer Modules.Contracts allowed; rootNamespace scoped!
-        var modularGraph = new CodeGraph("/repo",
+        var modularGraph = new CodeGraph(
+            "/repo",
             [
                 MakeType("MyApp.Modules.Orders.OrderService", "MyApp.Modules.Orders", "Orders"),
                 MakeType("MyApp.Modules.Billing.InternalLedger", "MyApp.Modules.Billing", "Billing"),
@@ -344,8 +345,7 @@ public class Milestone4Tests
                 new DependencyEdge("MyApp.Modules.Orders.OrderService", "MyApp.Modules.Billing.InternalLedger", DependencyKind.MethodCall),
                 // Out of rootNamespace scope ("MyApp") -> must be ignored when rootNamespace == "MyApp"
                 new DependencyEdge("Legacy.Modules.A.Foo", "Legacy.Modules.B.Bar", DependencyKind.MethodCall)
-            ],
-            []);
+            ]);
         var modReport = analyzer.CheckRules(modularGraph, ArchitecturePresets.CreateRules("modular-monolith", "MyApp"));
         Assert.Contains(modReport.Violations, v => v.RuleId == "MOD-001" && v.TargetNodeId == "MyApp.Modules.Billing.InternalLedger");
         Assert.DoesNotContain(modReport.Violations, v => v.TargetNodeId == "MyApp.Modules.Billing.Contracts.IBillingGateway");
@@ -353,7 +353,8 @@ public class Milestone4Tests
         Assert.DoesNotContain(modReport.Violations, v => v.NodeId == "Legacy.Modules.A.Foo");
 
         // 3. Vertical Slice: nested slices with same leaf name ("Create") under different parents must NOT collapse!
-        var vsaGraph = new CodeGraph("/repo",
+        var vsaGraph = new CodeGraph(
+            "/repo",
             [
                 MakeType("MyApp.Modules.Orders.Features.Create.Handler", "MyApp.Modules.Orders.Features.Create", "App"),
                 MakeType("MyApp.Modules.Billing.Features.Create.InternalDto", "MyApp.Modules.Billing.Features.Create", "App"),
@@ -362,8 +363,7 @@ public class Milestone4Tests
             [
                 new DependencyEdge("MyApp.Modules.Orders.Features.Create.Handler", "MyApp.Modules.Billing.Features.Create.InternalDto", DependencyKind.MethodCall),
                 new DependencyEdge("MyApp.Shared.SystemClock", "MyApp.Modules.Orders.Features.Create.Handler", DependencyKind.TypeReference)
-            ],
-            []);
+            ]);
         var vsaReport = analyzer.CheckRules(vsaGraph, ArchitecturePresets.CreateRules("vertical-slice", "MyApp"));
         Assert.Contains(vsaReport.Violations, v => v.RuleId == "VSA-001");
 
@@ -391,9 +391,10 @@ public class Milestone4Tests
         Assert.Contains("stroke:#dc2626", mermaid);
 
         // Generic angle brackets in Mermaid type labels must be HTML-escaped (not stripped as tags)
-        var genericGraph = new CodeGraph("/repo",
+        var genericGraph = new CodeGraph(
+            "/repo",
             [MakeType("Ns.IRepository<Order>", "Ns", "Proj", ModelTypeKind.Interface)],
-            [], []);
+            []);
         var genericMermaid = GraphVisualizer.Export(genericGraph, "mermaid", NodeKind.Type);
         Assert.Contains("&lt;Order&gt;", genericMermaid);
 
@@ -425,12 +426,15 @@ public class Milestone4Tests
             "/repo",
             nodes,
             baselineGraph.Edges,
-            baselineGraph.Projects,
-            diRegistrations:
-            [
-                new DiRegistration("Ns.A.IScoped", "Ns.A.ScopedImpl", ServiceLifetimeKind.Scoped, "Ns.A.Startup", ProjectName: "ProjA"),
-                new DiRegistration("Ns.A.ISingleton", "Ns.A.SingletonImpl", ServiceLifetimeKind.Singleton, "Ns.A.Startup", ProjectName: "ProjA")
-            ]);
+            new CodeGraphOptions
+            {
+                Projects = baselineGraph.Projects,
+                DiRegistrations = [
+                    new DiRegistration("Ns.A.IScoped", "Ns.A.ScopedImpl", ServiceLifetimeKind.Scoped, "Ns.A.Startup", ProjectName: "ProjA"),
+                    new DiRegistration("Ns.A.ISingleton", "Ns.A.SingletonImpl", ServiceLifetimeKind.Singleton, "Ns.A.Startup", ProjectName: "ProjA")
+                ]
+            }
+        );
 
         var currentSnap = new ArchitectureSnapshot("snap-curr", "/repo/App.slnx/", DateTimeOffset.UtcNow, currentGraph);
         var rules = new IArchitectureRule[]
@@ -569,22 +573,28 @@ public class Milestone4Tests
             rootPath,
             [
                 new CodeNode("proj:MyApp", "MyApp", "MyApp", NodeKind.Project, "MyApp"),
-                new CodeNode("ns:MyApp", "MyApp", "MyApp", NodeKind.Namespace, "MyApp", Namespace: "MyApp"),
+                new CodeNode("ns:MyApp", "MyApp", "MyApp", NodeKind.Namespace, "MyApp") { Namespace = "MyApp" },
                 MakeType("MyApp.ForbiddenWidget", "MyApp", "MyApp", memberCount: 2),
                 MakeType("MyApp.HeavyScheduledJob", "MyApp", "MyApp", memberCount: 6),
                 MakeType("MyApp.HostEntryType", "MyApp", "MyApp", memberCount: 1),
                 MakeType("MyApp.UnusedHelper", "MyApp", "MyApp", memberCount: 1),
                 new CodeNode(
-                    Id: "MyApp.HeavyScheduledJob.Run()",
-                    Name: "Run",
-                    FullName: "MyApp.HeavyScheduledJob.Run()",
-                    Kind: NodeKind.Method,
-                    ProjectName: "MyApp",
-                    Namespace: "MyApp",
-                    ContainingTypeId: "MyApp.HeavyScheduledJob")
+                    "MyApp.HeavyScheduledJob.Run()",
+                    "Run",
+                    "MyApp.HeavyScheduledJob.Run()",
+                    NodeKind.Method,
+                    "MyApp")
+                {
+                    Namespace = "MyApp",
+                    ContainingTypeId = "MyApp.HeavyScheduledJob"
+                }
             ],
             [],
-            [new ModelProjectInfo("MyApp", Path.Combine(rootPath, "MyApp.csproj"), "net10.0", [], [], 4, 1)]);
+            new CodeGraphOptions
+            {
+                Projects = [new ModelProjectInfo("MyApp", Path.Combine(rootPath, "MyApp.csproj"), "net10.0", [], [], 4, 1)]
+            }
+        );
     }
 
     private static CodeGraph BuildRichGraph()
@@ -594,8 +604,8 @@ public class Milestone4Tests
             [
                 new CodeNode("proj:App", "App", "App", NodeKind.Project, "App"),
                 new CodeNode("proj:Core", "Core", "Core", NodeKind.Project, "Core"),
-                new CodeNode("ns:App", "App", "App", NodeKind.Namespace, "App", Namespace: "App"),
-                new CodeNode("ns:Core", "Core", "Core", NodeKind.Namespace, "Core", Namespace: "Core"),
+                new CodeNode("ns:App", "App", "App", NodeKind.Namespace, "App") { Namespace = "App" },
+                new CodeNode("ns:Core", "Core", "Core", NodeKind.Namespace, "Core") { Namespace = "Core" },
                 MakeType("App.DeleteOrderHandler", "App", "App", lineCount: 40, cognitive: 8, lcom4: 1),
                 MakeType("Core.OrderService", "Core", "Core", lineCount: 90, cognitive: 14, lcom4: 2),
                 MakeType("Core.IOrderRepository", "Core", "Core", ModelTypeKind.Interface, lineCount: 10)
@@ -605,19 +615,20 @@ public class Milestone4Tests
                 new DependencyEdge("App.DeleteOrderHandler", "Core.OrderService", DependencyKind.MethodCall),
                 new DependencyEdge("Core.OrderService", "Core.IOrderRepository", DependencyKind.FieldOrProperty)
             ],
-            projects:
-            [
-                new ModelProjectInfo("App", "/repo/App.csproj", "net10.0", ["Core"], [], 1, 1),
-                new ModelProjectInfo("Core", "/repo/Core.csproj", "net10.0", [], [], 2, 2)
-            ],
-            diRegistrations:
-            [
-                new DiRegistration("Core.IOrderRepository", "Core.OrderService", ServiceLifetimeKind.Scoped, "App.DeleteOrderHandler", ProjectName: "App")
-            ],
-            analyzerDiagnostics:
-            [
-                new AnalyzerDiagnostic("CA1001", "Types that own disposable fields should be disposable", "Design", RuleSeverity.Warning, "Disposable field", ProjectName: "Core")
-            ]);
+            new CodeGraphOptions
+            {
+                Projects = [
+                    new ModelProjectInfo("App", "/repo/App.csproj", "net10.0", ["Core"], [], 1, 1),
+                    new ModelProjectInfo("Core", "/repo/Core.csproj", "net10.0", [], [], 2, 2)
+                ],
+                DiRegistrations = [
+                    new DiRegistration("Core.IOrderRepository", "Core.OrderService", ServiceLifetimeKind.Scoped, "App.DeleteOrderHandler", ProjectName: "App")
+                ],
+                AnalyzerDiagnostics = [
+                    new AnalyzerDiagnostic("CA1001", "Types that own disposable fields should be disposable", "Design", RuleSeverity.Warning, "Disposable field", ProjectName: "Core")
+                ]
+            }
+        );
     }
 
     private static CodeGraph BuildCyclicGraph()
@@ -628,9 +639,9 @@ public class Milestone4Tests
                 new CodeNode("proj:ProjA", "ProjA", "ProjA", NodeKind.Project, "ProjA"),
                 new CodeNode("proj:ProjB", "ProjB", "ProjB", NodeKind.Project, "ProjB"),
                 new CodeNode("proj:ProjC", "ProjC", "ProjC", NodeKind.Project, "ProjC"),
-                new CodeNode("ns:Ns.A", "Ns.A", "Ns.A", NodeKind.Namespace, "ProjA", Namespace: "Ns.A"),
-                new CodeNode("ns:Ns.B", "Ns.B", "Ns.B", NodeKind.Namespace, "ProjB", Namespace: "Ns.B"),
-                new CodeNode("ns:Ns.C", "Ns.C", "Ns.C", NodeKind.Namespace, "ProjC", Namespace: "Ns.C"),
+                new CodeNode("ns:Ns.A", "Ns.A", "Ns.A", NodeKind.Namespace, "ProjA") { Namespace = "Ns.A" },
+                new CodeNode("ns:Ns.B", "Ns.B", "Ns.B", NodeKind.Namespace, "ProjB") { Namespace = "Ns.B" },
+                new CodeNode("ns:Ns.C", "Ns.C", "Ns.C", NodeKind.Namespace, "ProjC") { Namespace = "Ns.C" },
                 MakeType("Ns.A.TypeA", "Ns.A", "ProjA"),
                 MakeType("Ns.B.TypeB", "Ns.B", "ProjB"),
                 MakeType("Ns.C.TypeC", "Ns.C", "ProjC")
@@ -640,12 +651,15 @@ public class Milestone4Tests
                 new DependencyEdge("Ns.B.TypeB", "Ns.A.TypeA", DependencyKind.MethodCall),
                 new DependencyEdge("Ns.C.TypeC", "Ns.A.TypeA", DependencyKind.FieldOrProperty)
             ],
-            projects:
-            [
-                new ModelProjectInfo("ProjA", "/repo/ProjA.csproj", "net10.0", ["ProjB"], [], 1, 1),
-                new ModelProjectInfo("ProjB", "/repo/ProjB.csproj", "net10.0", ["ProjA"], [], 1, 1),
-                new ModelProjectInfo("ProjC", "/repo/ProjC.csproj", "net10.0", ["ProjA"], [], 1, 1)
-            ]);
+            new CodeGraphOptions
+            {
+                Projects = [
+                    new ModelProjectInfo("ProjA", "/repo/ProjA.csproj", "net10.0", ["ProjB"], [], 1, 1),
+                    new ModelProjectInfo("ProjB", "/repo/ProjB.csproj", "net10.0", ["ProjA"], [], 1, 1),
+                    new ModelProjectInfo("ProjC", "/repo/ProjC.csproj", "net10.0", ["ProjA"], [], 1, 1)
+                ]
+            }
+        );
     }
 
     private static CodeNode MakeType(
@@ -660,19 +674,21 @@ public class Milestone4Tests
     {
         var shortName = fullName.Split('.').Last();
         return new CodeNode(
-            Id: fullName,
-            Name: shortName,
-            FullName: fullName,
-            Kind: NodeKind.Type,
-            ProjectName: project,
-            Namespace: ns,
-            TypeKind: typeKind,
-            Accessibility: AccessibilityKind.Public,
-            IsAbstract: typeKind == ModelTypeKind.Interface,
-            LineCount: lineCount,
-            CyclomaticComplexity: cognitive,
-            CognitiveComplexity: cognitive,
-            Lcom4: lcom4,
-            MemberCount: memberCount);
+            fullName,
+            shortName,
+            fullName,
+            NodeKind.Type,
+            project)
+        {
+            Namespace = ns,
+            TypeKind = typeKind,
+            Accessibility = AccessibilityKind.Public,
+            IsAbstract = typeKind == ModelTypeKind.Interface,
+            LineCount = lineCount,
+            CyclomaticComplexity = cognitive,
+            MemberCount = memberCount,
+            CognitiveComplexity = cognitive,
+            Lcom4 = lcom4
+        };
     }
 }

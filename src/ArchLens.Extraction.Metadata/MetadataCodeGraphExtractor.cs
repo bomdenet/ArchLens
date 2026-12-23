@@ -531,11 +531,18 @@ internal static class MetadataGraphSnapshotBuilder
             .Select(kvp => new ExternalDependency(kvp.Key.From, kvp.Key.Target, kvp.Key.Kind, kvp.Value))
             .ToList();
         var graph = new CodeGraph(
-            rootDir, context.Nodes, edges, context.ProjectInfos, diagnostics,
-            loadStatus: loadStatus,
-            excludedTestProjectCount: discovery.ExcludedTestProjects,
-            methodsIncluded: options.IncludeMethods,
-            externalDependencies: externalDependencies);
+            rootDir,
+            context.Nodes,
+            edges,
+            new CodeGraphOptions
+            {
+                Projects = context.ProjectInfos,
+                Diagnostics = diagnostics,
+                LoadStatus = loadStatus,
+                ExcludedTestProjectCount = discovery.ExcludedTestProjects,
+                MethodsIncluded = options.IncludeMethods,
+                ExternalDependencies = externalDependencies
+            });
         return new ArchitectureSnapshot(
             SnapshotId: $"il-{DateTimeOffset.UtcNow:yyyyMMdd-HHmmss}-{Guid.NewGuid().ToString("N")[..6]}",
             TargetPath: fullTarget,
@@ -780,14 +787,16 @@ internal static class MetadataAssemblyExtractor
             if (isPackAsTool) projMetadata[MetadataKeys.IsPackAsTool] = "true";
         }
 
-        ctx.Nodes.Add(new CodeNode(
-            Id: $"project:{projectName}",
-            Name: projectName,
-            FullName: projectName,
-            Kind: NodeKind.Project,
-            ProjectName: projectName,
-            Location: new SourceLocation(relProjectPath, 1, 1),
-            Metadata: projMetadata));
+        ctx.Nodes.Add(new CodeNode
+        {
+            Id = $"project:{projectName}",
+            Name = projectName,
+            FullName = projectName,
+            Kind = NodeKind.Project,
+            ProjectName = projectName,
+            Location = new SourceLocation(relProjectPath, 1, 1),
+            Metadata = projMetadata
+        });
 
         foreach (var refName in internalRefs)
         {
@@ -963,25 +972,27 @@ internal static class MetadataTypeEmitter
             typeAttrNames, baseTypesList, methodAttrNames, identity.IsSyntheticTopLevel, isDataType);
         var containingTypeId = ResolveContainingTypeId(asm, td, identity.TypeId, projectName, ctx);
 
-        ctx.Nodes.Add(new CodeNode(
-            Id: identity.TypeId,
-            Name: identity.SimpleName,
-            FullName: identity.FullName,
-            Kind: NodeKind.Type,
-            ProjectName: projectName,
-            Namespace: identity.Namespace,
-            TypeKind: typeKind,
-            Accessibility: accessibility,
-            IsAbstract: isAbstract,
-            IsStatic: isStatic,
-            Location: stats.PrimaryLocation,
-            LineCount: lineCount,
-            CyclomaticComplexity: stats.TotalCc,
-            ConstructorParameterCount: stats.MaxCtorParams,
-            MemberCount: stats.MemberCount,
-            Metadata: typeMetadata,
-            Lcom4: lcom4,
-            ContainingTypeId: containingTypeId));
+        ctx.Nodes.Add(new CodeNode
+        {
+            Id = identity.TypeId,
+            Name = identity.SimpleName,
+            FullName = identity.FullName,
+            Kind = NodeKind.Type,
+            ProjectName = projectName,
+            Namespace = identity.Namespace,
+            TypeKind = typeKind,
+            Accessibility = accessibility,
+            IsAbstract = isAbstract,
+            IsStatic = isStatic,
+            Location = stats.PrimaryLocation,
+            LineCount = lineCount,
+            CyclomaticComplexity = stats.TotalCc,
+            ConstructorParameterCount = stats.MaxCtorParams,
+            MemberCount = stats.MemberCount,
+            Metadata = typeMetadata,
+            Lcom4 = lcom4,
+            ContainingTypeId = containingTypeId
+        });
     }
 
     private static (bool IsSyntheticTopLevel, string FullName, string TypeId, string SimpleName, string Namespace) ResolveTypeIdentity(
@@ -1009,13 +1020,15 @@ internal static class MetadataTypeEmitter
     private static void EnsureNamespaceNode(ExtractionContext ctx, string ns, string projectName)
     {
         if (!ctx.NamespacesSeen.Add(ns)) return;
-        ctx.Nodes.Add(new CodeNode(
-            Id: $"ns:{ns}",
-            Name: ns.Contains('.') ? ns[(ns.LastIndexOf('.') + 1)..] : ns,
-            FullName: ns,
-            Kind: NodeKind.Namespace,
-            ProjectName: projectName,
-            Namespace: ns));
+        ctx.Nodes.Add(new CodeNode
+        {
+            Id = $"ns:{ns}",
+            Name = ns.Contains('.') ? ns[(ns.LastIndexOf('.') + 1)..] : ns,
+            FullName = ns,
+            Kind = NodeKind.Namespace,
+            ProjectName = projectName,
+            Namespace = ns
+        });
     }
 
     private static (bool IsStatic, bool IsAbstract) ResolveTypeFlags(TypeDefinition td, ModelTypeKind typeKind)

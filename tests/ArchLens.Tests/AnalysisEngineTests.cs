@@ -10,11 +10,49 @@ public sealed class AnalysisEngineTests
     {
         var nodes = new List<CodeNode>
         {
-            new("MyApp.Domain.Order", "Order", "MyApp.Domain.Order", NodeKind.Type, "MyApp.Domain", "MyApp.Domain", TypeKind.Class, LineCount: 120, CyclomaticComplexity: 18, ConstructorParameterCount: 2, Metadata: new Dictionary<string, string> { ["maxMethodComplexity"] = "8" }),
-            new("MyApp.Domain.IOrderRepo", "IOrderRepo", "MyApp.Domain.IOrderRepo", NodeKind.Type, "MyApp.Domain", "MyApp.Domain", TypeKind.Interface, IsAbstract: true, LineCount: 15, CyclomaticComplexity: 0),
-            new("MyApp.App.OrderService", "OrderService", "MyApp.App.OrderService", NodeKind.Type, "MyApp.App", "MyApp.App", TypeKind.Class, LineCount: 240, CyclomaticComplexity: 35, ConstructorParameterCount: 6, Metadata: new Dictionary<string, string> { ["maxMethodComplexity"] = "18" }),
-            new("MyApp.Infra.SqlOrderRepo", "SqlOrderRepo", "MyApp.Infra.SqlOrderRepo", NodeKind.Type, "MyApp.Infra", "MyApp.Infra", TypeKind.Class, LineCount: 180, CyclomaticComplexity: 14, ConstructorParameterCount: 3, Metadata: new Dictionary<string, string> { ["maxMethodComplexity"] = "6" }),
-            new("MyApp.Api.OrdersController", "OrdersController", "MyApp.Api.OrdersController", NodeKind.Type, "MyApp.Api", "MyApp.Api", TypeKind.Class, LineCount: 90, CyclomaticComplexity: 9, ConstructorParameterCount: 2, Metadata: new Dictionary<string, string> { ["maxMethodComplexity"] = "4" })
+            new CodeNode("MyApp.Domain.Order", "Order", "MyApp.Domain.Order", NodeKind.Type, "MyApp.Domain")
+            {
+                Namespace = "MyApp.Domain",
+                TypeKind = TypeKind.Class,
+                LineCount = 120,
+                CyclomaticComplexity = 18,
+                ConstructorParameterCount = 2,
+                Metadata = new Dictionary<string, string> { ["maxMethodComplexity"] = "8" }
+            },
+            new CodeNode("MyApp.Domain.IOrderRepo", "IOrderRepo", "MyApp.Domain.IOrderRepo", NodeKind.Type, "MyApp.Domain")
+            {
+                Namespace = "MyApp.Domain",
+                TypeKind = TypeKind.Interface,
+                IsAbstract = true,
+                LineCount = 15
+            },
+            new CodeNode("MyApp.App.OrderService", "OrderService", "MyApp.App.OrderService", NodeKind.Type, "MyApp.App")
+            {
+                Namespace = "MyApp.App",
+                TypeKind = TypeKind.Class,
+                LineCount = 240,
+                CyclomaticComplexity = 35,
+                ConstructorParameterCount = 6,
+                Metadata = new Dictionary<string, string> { ["maxMethodComplexity"] = "18" }
+            },
+            new CodeNode("MyApp.Infra.SqlOrderRepo", "SqlOrderRepo", "MyApp.Infra.SqlOrderRepo", NodeKind.Type, "MyApp.Infra")
+            {
+                Namespace = "MyApp.Infra",
+                TypeKind = TypeKind.Class,
+                LineCount = 180,
+                CyclomaticComplexity = 14,
+                ConstructorParameterCount = 3,
+                Metadata = new Dictionary<string, string> { ["maxMethodComplexity"] = "6" }
+            },
+            new CodeNode("MyApp.Api.OrdersController", "OrdersController", "MyApp.Api.OrdersController", NodeKind.Type, "MyApp.Api")
+            {
+                Namespace = "MyApp.Api",
+                TypeKind = TypeKind.Class,
+                LineCount = 90,
+                CyclomaticComplexity = 9,
+                ConstructorParameterCount = 2,
+                Metadata = new Dictionary<string, string> { ["maxMethodComplexity"] = "4" }
+            }
         };
 
         var edges = new List<DependencyEdge>
