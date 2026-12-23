@@ -104,6 +104,52 @@ public static partial class GitWorktreeBaselineExtractor
         var workDir = ResolveWorkingDirectory(fullTarget)
             ?? throw new DirectoryNotFoundException($"Target path does not exist: '{fullTarget}'.");
 
+        var (repoRoot, resolvedSha, relTarget) = await ResolveGitTargetAsync(
+            targetPath, gitRef, trimmedRef, fullTarget, workDir, cancellationToken).ConfigureAwait(false);
+
+        var opt = options ?? new ExtractionOptions();
+        var cacheKey = BuildGitRefBaselineKey(repoRoot, relTarget, resolvedSha, opt);
+        if (persistentCache is not null &&
+            persistentCache.TryGetBaseline(cacheKey, out var cachedSnapshot, out _, out _) &&
+            cachedSnapshot is not null)
+        {
+            return (cachedSnapshot, resolvedSha);
+        }
+
+        var tempWorktreeDir = Path.Combine(Path.GetTempPath(), $"archlens-wt-{Guid.NewGuid():N}");
+        var worktreeCreated = false;
+        try
+        {
+            await AddWorktreeAsync(resolvedSha, trimmedRef, repoRoot, tempWorktreeDir, cancellationToken).ConfigureAwait(false);
+            worktreeCreated = true;
+
+            var worktreeTarget = ResolveWorktreeTarget(relTarget, tempWorktreeDir, trimmedRef, resolvedSha);
+            if (restorePackages)
+            {
+                await TryRestoreWorktreePackagesAsync(worktreeTarget, tempWorktreeDir, cancellationToken).ConfigureAwait(false);
+            }
+
+            // Use keepWorkspacesWarm: false so MSBuildWorkspace is disposed before removing the temp worktree on Windows.
+            using var extractor = new RoslynCodeGraphExtractor(keepWorkspacesWarm: false);
+            var snapshot = await extractor.ExtractAsync(worktreeTarget, opt, cancellationToken);
+            snapshot = ApplyWorktreeRuleFingerprint(snapshot, worktreeTarget, tempWorktreeDir, fullTarget, repoRoot);
+            SaveBaselineIfStable(persistentCache, cacheKey, snapshot, resolvedSha);
+            return (snapshot, resolvedSha);
+        }
+        finally
+        {
+            await CleanupWorktreeAsync(tempWorktreeDir, repoRoot, worktreeCreated).ConfigureAwait(false);
+        }
+    }
+
+    private static async Task<(string RepoRoot, string ResolvedSha, string RelTarget)> ResolveGitTargetAsync(
+        string targetPath,
+        string gitRef,
+        string trimmedRef,
+        string fullTarget,
+        string workDir,
+        CancellationToken cancellationToken)
+    {
         var (rootExit, rootOut, rootErr) = await RunProcessAsync(
             "git", ["rev-parse", "--show-toplevel"], workDir, FastProcessTimeout, cancellationToken).ConfigureAwait(false);
         if (rootExit != 0 || string.IsNullOrWhiteSpace(rootOut))
@@ -134,112 +180,130 @@ public static partial class GitWorktreeBaselineExtractor
             throw new InvalidOperationException($"Target path '{fullTarget}' is outside git repository root '{repoRoot}'.");
         }
 
-        var opt = options ?? new ExtractionOptions();
-        var cacheKey = BuildGitRefBaselineKey(repoRoot, relTarget, resolvedSha, opt);
-        if (persistentCache is not null &&
-            persistentCache.TryGetBaseline(cacheKey, out var cachedSnapshot, out _, out _) &&
-            cachedSnapshot is not null)
-        {
-            return (cachedSnapshot, resolvedSha);
-        }
+        return (repoRoot, resolvedSha, relTarget);
+    }
 
-        var tempWorktreeDir = Path.Combine(Path.GetTempPath(), $"archlens-wt-{Guid.NewGuid():N}");
-        var worktreeCreated = false;
+    private static async Task AddWorktreeAsync(
+        string resolvedSha,
+        string trimmedRef,
+        string repoRoot,
+        string tempWorktreeDir,
+        CancellationToken cancellationToken)
+    {
+        var (addExit, _, addErr) = await RunProcessAsync(
+            "git", ["worktree", "add", "--detach", "--", tempWorktreeDir, resolvedSha], repoRoot, WorktreeAddTimeout, cancellationToken).ConfigureAwait(false);
+        if (addExit != 0)
+        {
+            throw new InvalidOperationException(
+                $"Failed to create temporary git worktree for '{trimmedRef}' ({resolvedSha[..8]}): {addErr.Trim()}");
+        }
+    }
+
+    private static string ResolveWorktreeTarget(
+        string relTarget,
+        string tempWorktreeDir,
+        string trimmedRef,
+        string resolvedSha)
+    {
+        var worktreeTarget = relTarget == "."
+            ? tempWorktreeDir
+            : Path.Combine(tempWorktreeDir, relTarget);
+        if (!File.Exists(worktreeTarget) && !Directory.Exists(worktreeTarget))
+        {
+            throw new FileNotFoundException(
+                $"Target path '{relTarget}' does not exist at git ref '{trimmedRef}' ({resolvedSha[..8]}).",
+                worktreeTarget);
+        }
+        return worktreeTarget;
+    }
+
+    private static async Task TryRestoreWorktreePackagesAsync(
+        string worktreeTarget,
+        string tempWorktreeDir,
+        CancellationToken cancellationToken)
+    {
         try
         {
-            var (addExit, _, addErr) = await RunProcessAsync(
-                "git", ["worktree", "add", "--detach", "--", tempWorktreeDir, resolvedSha], repoRoot, WorktreeAddTimeout, cancellationToken).ConfigureAwait(false);
-            if (addExit != 0)
+            var restoreTarget = Directory.Exists(worktreeTarget)
+                ? RoslynCodeGraphExtractor.ResolveTargetFile(worktreeTarget)
+                : worktreeTarget;
+            if (File.Exists(restoreTarget))
             {
-                throw new InvalidOperationException(
-                    $"Failed to create temporary git worktree for '{trimmedRef}' ({resolvedSha[..8]}): {addErr.Trim()}");
+                await RunProcessAsync(
+                    "dotnet",
+                    ["restore", restoreTarget, "--nologo", "-v", "quiet"],
+                    Path.GetDirectoryName(restoreTarget) ?? tempWorktreeDir,
+                    RestoreProcessTimeout,
+                    cancellationToken).ConfigureAwait(false);
             }
-            worktreeCreated = true;
-
-            var worktreeTarget = relTarget == "."
-                ? tempWorktreeDir
-                : Path.Combine(tempWorktreeDir, relTarget);
-            if (!File.Exists(worktreeTarget) && !Directory.Exists(worktreeTarget))
-            {
-                throw new FileNotFoundException(
-                    $"Target path '{relTarget}' does not exist at git ref '{trimmedRef}' ({resolvedSha[..8]}).",
-                    worktreeTarget);
-            }
-
-            if (restorePackages)
-            {
-                try
-                {
-                    var restoreTarget = Directory.Exists(worktreeTarget)
-                        ? RoslynCodeGraphExtractor.ResolveTargetFile(worktreeTarget)
-                        : worktreeTarget;
-                    if (File.Exists(restoreTarget))
-                    {
-                        await RunProcessAsync(
-                            "dotnet",
-                            ["restore", restoreTarget, "--nologo", "-v", "quiet"],
-                            Path.GetDirectoryName(restoreTarget) ?? tempWorktreeDir,
-                            RestoreProcessTimeout,
-                            cancellationToken).ConfigureAwait(false);
-                    }
-                }
-                catch
-                {
-                    // Best-effort restore: let RoslynCodeGraphExtractor report exact load status if restore failed
-                }
-            }
-
-            // Use keepWorkspacesWarm: false so MSBuildWorkspace is disposed before removing the temp worktree on Windows.
-            using var extractor = new RoslynCodeGraphExtractor(keepWorkspacesWarm: false);
-            var snapshot = await extractor.ExtractAsync(worktreeTarget, opt, cancellationToken);
-            var ruleFingerprint = ComputeWorktreeRuleFingerprint(worktreeTarget, tempWorktreeDir, fullTarget, repoRoot);
-            if (ruleFingerprint is not null)
-            {
-                snapshot = snapshot with { RuleConfigurationFingerprint = ruleFingerprint };
-            }
-            if (persistentCache is not null && snapshot.Graph.LoadStatus is not { Degraded: true })
-            {
-                persistentCache.SetBaseline(cacheKey, snapshot, resolvedSha);
-            }
-            return (snapshot, resolvedSha);
         }
-        finally
+        catch
         {
-            if (worktreeCreated)
-            {
-                try
-                {
-                    await RunProcessAsync(
-                        "git", ["worktree", "remove", "--force", "--", tempWorktreeDir], repoRoot, WorktreeCleanupTimeout, CancellationToken.None).ConfigureAwait(false);
-                }
-                catch
-                {
-                    // Fall through to prune + manual delete
-                }
-            }
+            // Best-effort restore: let RoslynCodeGraphExtractor report exact load status if restore failed
+        }
+    }
 
+    private static ArchitectureSnapshot ApplyWorktreeRuleFingerprint(
+        ArchitectureSnapshot snapshot,
+        string worktreeTarget,
+        string tempWorktreeDir,
+        string fullTarget,
+        string repoRoot)
+    {
+        var ruleFingerprint = ComputeWorktreeRuleFingerprint(worktreeTarget, tempWorktreeDir, fullTarget, repoRoot);
+        return ruleFingerprint is not null
+            ? snapshot with { RuleConfigurationFingerprint = ruleFingerprint }
+            : snapshot;
+    }
+
+    private static void SaveBaselineIfStable(
+        IPersistentGraphCache? persistentCache,
+        string cacheKey,
+        ArchitectureSnapshot snapshot,
+        string resolvedSha)
+    {
+        if (persistentCache is not null && snapshot.Graph.LoadStatus is not { Degraded: true })
+        {
+            persistentCache.SetBaseline(cacheKey, snapshot, resolvedSha);
+        }
+    }
+
+    private static async Task CleanupWorktreeAsync(string tempWorktreeDir, string repoRoot, bool worktreeCreated)
+    {
+        if (worktreeCreated)
+        {
             try
             {
-                if (Directory.Exists(tempWorktreeDir))
-                {
-                    Directory.Delete(tempWorktreeDir, recursive: true);
-                }
+                await RunProcessAsync(
+                    "git", ["worktree", "remove", "--force", "--", tempWorktreeDir], repoRoot, WorktreeCleanupTimeout, CancellationToken.None).ConfigureAwait(false);
             }
             catch
             {
-                // Ignore best-effort temp cleanup failure
+                // Fall through to prune + manual delete
             }
+        }
 
-            if (worktreeCreated)
+        try
+        {
+            if (Directory.Exists(tempWorktreeDir))
             {
-                try
-                {
-                    await RunProcessAsync("git", ["worktree", "prune"], repoRoot, FastProcessTimeout, CancellationToken.None).ConfigureAwait(false);
-                }
-                catch
-                {
-                    // Ignore
-                }
+                Directory.Delete(tempWorktreeDir, recursive: true);
+            }
+        }
+        catch
+        {
+            // Ignore best-effort temp cleanup failure
+        }
+
+        if (worktreeCreated)
+        {
+            try
+            {
+                await RunProcessAsync("git", ["worktree", "prune"], repoRoot, FastProcessTimeout, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Ignore
             }
         }
     }
@@ -331,88 +395,123 @@ public static partial class GitWorktreeBaselineExtractor
 
     private static void ParseTopLevelRuleMetadata(string yamlContent, out string? rootNamespace, out List<string> presets)
     {
-        rootNamespace = null;
-        presets = [];
+        string? parsedRootNamespace = null;
+        var parsedPresets = new List<string>();
         var inPresetsBlock = false;
 
         foreach (var rawLine in yamlContent.Split('\n'))
         {
-            var line = rawLine.TrimEnd('\r');
-            var trimmed = line.Trim();
-            if (trimmed.Length == 0 || trimmed[0] == '#')
-            {
-                continue;
-            }
+            ProcessRuleMetadataLine(rawLine, ref inPresetsBlock, ref parsedRootNamespace, parsedPresets);
+        }
 
-            var isIndented = char.IsWhiteSpace(line[0]);
-            if (inPresetsBlock)
+        rootNamespace = parsedRootNamespace;
+        presets = parsedPresets;
+    }
+
+    private static void ProcessRuleMetadataLine(
+        string rawLine,
+        ref bool inPresetsBlock,
+        ref string? rootNamespace,
+        List<string> presets)
+    {
+        var line = rawLine.TrimEnd('\r');
+        var trimmed = line.Trim();
+        if (trimmed.Length == 0 || trimmed[0] == '#')
+        {
+            return;
+        }
+
+        var isIndented = char.IsWhiteSpace(line[0]);
+        if (TryProcessPresetsBlockLine(isIndented, trimmed, ref inPresetsBlock, presets))
+        {
+            return;
+        }
+
+        if (isIndented)
+        {
+            return;
+        }
+
+        var colon = line.IndexOf(':');
+        if (colon <= 0)
+        {
+            return;
+        }
+
+        var key = line[..colon].Trim();
+        var valuePart = StripInlineYamlComment(line[(colon + 1)..]).Trim();
+        ProcessRuleMetadataKey(key, valuePart, ref inPresetsBlock, ref rootNamespace, presets);
+    }
+
+    private static bool TryProcessPresetsBlockLine(
+        bool isIndented,
+        string trimmed,
+        ref bool inPresetsBlock,
+        List<string> presets)
+    {
+        if (!inPresetsBlock)
+        {
+            return false;
+        }
+        if (isIndented && trimmed.StartsWith('-'))
+        {
+            var item = UnquoteYamlScalar(StripInlineYamlComment(trimmed[1..]));
+            if (!string.IsNullOrWhiteSpace(item))
             {
-                if (isIndented && trimmed.StartsWith('-'))
+                presets.Add(item);
+            }
+            return true;
+        }
+        if (!isIndented)
+        {
+            inPresetsBlock = false;
+        }
+        return false;
+    }
+
+    private static void ProcessRuleMetadataKey(
+        string key,
+        string valuePart,
+        ref bool inPresetsBlock,
+        ref string? rootNamespace,
+        List<string> presets)
+    {
+        if (key.Equals("root_namespace", StringComparison.OrdinalIgnoreCase))
+        {
+            var scalar = UnquoteYamlScalar(valuePart);
+            rootNamespace = string.IsNullOrWhiteSpace(scalar) ? null : scalar;
+        }
+        else if (key.Equals("preset", StringComparison.OrdinalIgnoreCase))
+        {
+            var scalar = UnquoteYamlScalar(valuePart);
+            if (!string.IsNullOrWhiteSpace(scalar))
+            {
+                presets.Add(scalar);
+            }
+        }
+        else if (key.Equals("presets", StringComparison.OrdinalIgnoreCase))
+        {
+            if (valuePart.Length == 0)
+            {
+                inPresetsBlock = true;
+            }
+            else if (valuePart.StartsWith('[') && valuePart.EndsWith(']'))
+            {
+                foreach (var elem in valuePart[1..^1].Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
                 {
-                    var item = UnquoteYamlScalar(StripInlineYamlComment(trimmed[1..]));
-                    if (!string.IsNullOrWhiteSpace(item))
+                    var scalar = UnquoteYamlScalar(elem);
+                    if (!string.IsNullOrWhiteSpace(scalar))
                     {
-                        presets.Add(item);
+                        presets.Add(scalar);
                     }
-                    continue;
-                }
-                if (!isIndented)
-                {
-                    inPresetsBlock = false;
                 }
             }
-
-            if (isIndented)
-            {
-                continue;
-            }
-
-            var colon = line.IndexOf(':');
-            if (colon <= 0)
-            {
-                continue;
-            }
-
-            var key = line[..colon].Trim();
-            var valuePart = StripInlineYamlComment(line[(colon + 1)..]).Trim();
-
-            if (key.Equals("root_namespace", StringComparison.OrdinalIgnoreCase))
-            {
-                var scalar = UnquoteYamlScalar(valuePart);
-                rootNamespace = string.IsNullOrWhiteSpace(scalar) ? null : scalar;
-            }
-            else if (key.Equals("preset", StringComparison.OrdinalIgnoreCase))
+            else
             {
                 var scalar = UnquoteYamlScalar(valuePart);
                 if (!string.IsNullOrWhiteSpace(scalar))
                 {
                     presets.Add(scalar);
-                }
-            }
-            else if (key.Equals("presets", StringComparison.OrdinalIgnoreCase))
-            {
-                if (valuePart.Length == 0)
-                {
-                    inPresetsBlock = true;
-                }
-                else if (valuePart.StartsWith('[') && valuePart.EndsWith(']'))
-                {
-                    foreach (var elem in valuePart[1..^1].Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-                    {
-                        var scalar = UnquoteYamlScalar(elem);
-                        if (!string.IsNullOrWhiteSpace(scalar))
-                        {
-                            presets.Add(scalar);
-                        }
-                    }
-                }
-                else
-                {
-                    var scalar = UnquoteYamlScalar(valuePart);
-                    if (!string.IsNullOrWhiteSpace(scalar))
-                    {
-                        presets.Add(scalar);
-                    }
                 }
             }
         }
@@ -445,15 +544,26 @@ public static partial class GitWorktreeBaselineExtractor
         return s.Trim();
     }
 
-    private static string CanonicalizePresetId(string raw) => raw.Trim().ToLowerInvariant() switch
+    private static string CanonicalizePresetId(string raw)
+    {
+        var normalized = raw.Trim().ToLowerInvariant();
+        return MatchPrimaryPresetAlias(normalized) ?? MatchSecondaryPresetAlias(normalized) ?? normalized;
+    }
+
+    private static string? MatchPrimaryPresetAlias(string normalized) => normalized switch
     {
         "clean-architecture" or "clean" or "onion" => "clean-architecture",
         "vertical-slice" or "vsa" or "slices" => "vertical-slice",
         "modular-monolith" or "modular" or "modules" => "modular-monolith",
         "ddd" or "domain-driven-design" => "ddd",
+        _ => null
+    };
+
+    private static string? MatchSecondaryPresetAlias(string normalized) => normalized switch
+    {
         "library" or "lib" or "sdk" or "nuget" => "library",
         "minimal" or "min" or "basic" => "minimal",
-        var other => other
+        _ => null
     };
 
     private static string ComputeConfigurationFingerprintHash(string? fileFingerprint, IEnumerable<string> presets, string? rootNamespace)

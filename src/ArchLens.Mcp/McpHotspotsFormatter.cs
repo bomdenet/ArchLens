@@ -30,25 +30,7 @@ internal static class McpHotspotsFormatter
         var truncated = !summaryOnly && (safeOffset + paged.Count < allItems.Count);
         var parsedFields = McpFormattingHelpers.ParseFields(fields);
         var includeAll = parsedFields is { Count: > 0 } && parsedFields.Contains("all");
-
-        HashSet<string>? duplicateTypeNames = null;
-        if (!summaryOnly && report.Scope == NodeKind.Type)
-        {
-            var projByFullName = new Dictionary<string, string>(StringComparer.Ordinal);
-            foreach (var t in graph.GetNodes(NodeKind.Type))
-            {
-                if (string.IsNullOrWhiteSpace(t.ProjectName)) continue;
-                if (!projByFullName.TryGetValue(t.FullName, out var firstProj))
-                {
-                    projByFullName[t.FullName] = t.ProjectName;
-                }
-                else if (!string.Equals(firstProj, t.ProjectName, StringComparison.Ordinal))
-                {
-                    duplicateTypeNames ??= new HashSet<string>(StringComparer.Ordinal);
-                    duplicateTypeNames.Add(t.FullName);
-                }
-            }
-        }
+        var duplicateTypeNames = BuildDuplicateTypeNames(graph, report, summaryOnly);
 
         var isApproximate = graph.LoadStatus?.Approximate == true;
         var itemsPayload = summaryOnly
@@ -92,6 +74,31 @@ internal static class McpHotspotsFormatter
             throw new ArgumentException(
                 $"Unknown hotspots fields: {string.Join(", ", invalid)}. Supported fields: all, name, nodeId, afferentCoupling (ca), efferentCoupling (ce), instability, abstractness, distanceFromMainSequence (distance), cyclomaticComplexity (cc), maxMethodComplexity (maxCc), cognitiveComplexity (cognitive), maxMethodCognitiveComplexity (maxMethodCognitive), lcom4, lineCount (lines), constructorParameterCount (ctor), godClassScore, location, customMetrics{customSuffix}.");
         }
+    }
+
+    private static HashSet<string>? BuildDuplicateTypeNames(
+        CodeGraph graph,
+        HotspotsReport report,
+        bool summaryOnly)
+    {
+        if (summaryOnly) return null;
+        if (report.Scope != NodeKind.Type) return null;
+        var projByFullName = new Dictionary<string, string>(StringComparer.Ordinal);
+        var duplicates = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var t in graph.GetNodes(NodeKind.Type))
+        {
+            if (string.IsNullOrWhiteSpace(t.ProjectName)) continue;
+            if (!projByFullName.TryGetValue(t.FullName, out var firstProj))
+            {
+                projByFullName[t.FullName] = t.ProjectName;
+                continue;
+            }
+            if (!string.Equals(firstProj, t.ProjectName, StringComparison.Ordinal))
+            {
+                duplicates.Add(t.FullName);
+            }
+        }
+        return duplicates.Count > 0 ? duplicates : null;
     }
 
     private static Dictionary<string, object?> ProjectHotspotItem(
@@ -150,117 +157,182 @@ internal static class McpHotspotsFormatter
 
     private static void AddDefaultSortMetrics(Dictionary<string, object?> d, NodeMetrics m, string sortBy, bool isApproximate)
     {
-        var isMethod = m.Kind == NodeKind.Method;
-        switch (sortBy.ToLowerInvariant())
+        var key = sortBy.ToLowerInvariant();
+        if (TryAddComplexitySortMetrics(d, m, key, isApproximate)) return;
+        if (TryAddCouplingSortMetrics(d, m, key)) return;
+        AddFallbackSortMetrics(d, m, sortBy);
+    }
+
+    private static bool TryAddComplexitySortMetrics(
+        Dictionary<string, object?> d,
+        NodeMetrics m,
+        string key,
+        bool isApproximate)
+    {
+        switch (key)
         {
             case "god_class" or "godclass":
-                d["godClassScore"] = ArchitectureAnalyzerService.ComputeGodClassScore(m);
-                d["cyclomaticComplexity"] = m.CyclomaticComplexity;
-                d[MetadataKeys.MaxMethodComplexity] = m.MaxMethodComplexity;
-                if (!string.IsNullOrWhiteSpace(m.PeakComplexityMethodName)) d[MetadataKeys.PeakComplexityMethod] = m.PeakComplexityMethodName;
-                d["efferentCoupling"] = m.EfferentCoupling;
-                break;
+                AddGodClassSortMetrics(d, m);
+                return true;
             case "cognitive" or "cognitive_complexity":
-                if (!isApproximate)
-                {
-                    if (isMethod)
-                    {
-                        d["cognitive"] = m.CognitiveComplexity;
-                    }
-                    else
-                    {
-                        d["maxMethodCognitive"] = m.MaxMethodCognitiveComplexity;
-                        d["cognitive"] = m.CognitiveComplexity;
-                        if (!string.IsNullOrWhiteSpace(m.PeakCognitiveMethodName)) d[MetadataKeys.PeakCognitiveMethod] = m.PeakCognitiveMethodName;
-                    }
-                }
-                break;
+                AddCognitiveSortMetrics(d, m, isApproximate);
+                return true;
             case "total_cognitive":
-                if (!isApproximate)
-                {
-                    d["cognitive"] = m.CognitiveComplexity;
-                    if (!isMethod)
-                    {
-                        d["maxMethodCognitive"] = m.MaxMethodCognitiveComplexity;
-                        if (!string.IsNullOrWhiteSpace(m.PeakCognitiveMethodName)) d[MetadataKeys.PeakCognitiveMethod] = m.PeakCognitiveMethodName;
-                    }
-                }
-                break;
-            case "lcom4" or "cohesion":
-                d["lcom4"] = m.Lcom4;
-                d["efferentCoupling"] = m.EfferentCoupling;
-                break;
-            case "coupling" or "ce" or "efferent":
-                d["efferentCoupling"] = m.EfferentCoupling;
-                d["afferentCoupling"] = m.AfferentCoupling;
-                d["instability"] = m.Instability;
-                break;
-            case "afferent" or "ca":
-                d["afferentCoupling"] = m.AfferentCoupling;
-                d["efferentCoupling"] = m.EfferentCoupling;
-                break;
-            case "instability":
-                d["instability"] = m.Instability;
-                d["efferentCoupling"] = m.EfferentCoupling;
-                d["afferentCoupling"] = m.AfferentCoupling;
-                break;
-            case "distance":
-                d["distanceFromMainSequence"] = m.DistanceFromMainSequence;
-                d["abstractness"] = m.Abstractness;
-                d["instability"] = m.Instability;
-                break;
+                AddTotalCognitiveSortMetrics(d, m, isApproximate);
+                return true;
             case "lines" or "loc" or "size":
-                if (isMethod)
-                {
-                    d["cyclomaticComplexity"] = m.CyclomaticComplexity;
-                }
-                else
-                {
-                    d[MetadataKeys.MaxMethodComplexity] = m.MaxMethodComplexity;
-                    if (!string.IsNullOrWhiteSpace(m.PeakComplexityMethodName)) d[MetadataKeys.PeakComplexityMethod] = m.PeakComplexityMethodName;
-                }
-                break;
-            case "ctor" or "constructor_params":
-                d["constructorParameterCount"] = m.ConstructorParameterCount;
-                d["efferentCoupling"] = m.EfferentCoupling;
-                break;
+                AddSizeSortMetrics(d, m);
+                return true;
             case "total_complexity" or "total_cyclomatic":
-                d["cyclomaticComplexity"] = m.CyclomaticComplexity;
-                if (!isMethod)
-                {
-                    d[MetadataKeys.MaxMethodComplexity] = m.MaxMethodComplexity;
-                    if (!string.IsNullOrWhiteSpace(m.PeakComplexityMethodName)) d[MetadataKeys.PeakComplexityMethod] = m.PeakComplexityMethodName;
-                }
-                break;
+                AddTotalComplexitySortMetrics(d, m);
+                return true;
             case "complexity" or "cyclomatic" or "cyclomatic_complexity":
-                if (isMethod)
-                {
-                    d["cyclomaticComplexity"] = m.CyclomaticComplexity;
-                }
-                else
-                {
-                    d[MetadataKeys.MaxMethodComplexity] = m.MaxMethodComplexity;
-                    d["cyclomaticComplexity"] = m.CyclomaticComplexity;
-                    if (!string.IsNullOrWhiteSpace(m.PeakComplexityMethodName)) d[MetadataKeys.PeakComplexityMethod] = m.PeakComplexityMethodName;
-                }
-                break;
+                AddDefaultComplexityMetrics(d, m);
+                return true;
             default:
-                if (m.CustomMetrics is not null && m.CustomMetrics.TryGetValue(sortBy, out var customVal))
-                {
-                    d[sortBy] = customVal;
-                }
-                else if (isMethod)
-                {
-                    d["cyclomaticComplexity"] = m.CyclomaticComplexity;
-                }
-                else
-                {
-                    d[MetadataKeys.MaxMethodComplexity] = m.MaxMethodComplexity;
-                    d["cyclomaticComplexity"] = m.CyclomaticComplexity;
-                    if (!string.IsNullOrWhiteSpace(m.PeakComplexityMethodName)) d[MetadataKeys.PeakComplexityMethod] = m.PeakComplexityMethodName;
-                }
-                break;
+                return false;
         }
+    }
+
+    private static bool TryAddCouplingSortMetrics(
+        Dictionary<string, object?> d,
+        NodeMetrics m,
+        string key)
+    {
+        switch (key)
+        {
+            case "lcom4" or "cohesion":
+                AddLcom4SortMetrics(d, m);
+                return true;
+            case "coupling" or "ce" or "efferent":
+                AddCouplingSortMetrics(d, m);
+                return true;
+            case "afferent" or "ca":
+                AddAfferentSortMetrics(d, m);
+                return true;
+            case "instability":
+                AddInstabilitySortMetrics(d, m);
+                return true;
+            case "distance":
+                AddDistanceSortMetrics(d, m);
+                return true;
+            case "ctor" or "constructor_params":
+                AddConstructorSortMetrics(d, m);
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private static void AddGodClassSortMetrics(Dictionary<string, object?> d, NodeMetrics m)
+    {
+        d["godClassScore"] = ArchitectureAnalyzerService.ComputeGodClassScore(m);
+        d["cyclomaticComplexity"] = m.CyclomaticComplexity;
+        d[MetadataKeys.MaxMethodComplexity] = m.MaxMethodComplexity;
+        if (!string.IsNullOrWhiteSpace(m.PeakComplexityMethodName)) d[MetadataKeys.PeakComplexityMethod] = m.PeakComplexityMethodName;
+        d["efferentCoupling"] = m.EfferentCoupling;
+    }
+
+    private static void AddCognitiveSortMetrics(Dictionary<string, object?> d, NodeMetrics m, bool isApproximate)
+    {
+        if (isApproximate) return;
+        if (m.Kind == NodeKind.Method)
+        {
+            d["cognitive"] = m.CognitiveComplexity;
+            return;
+        }
+        d["maxMethodCognitive"] = m.MaxMethodCognitiveComplexity;
+        d["cognitive"] = m.CognitiveComplexity;
+        if (!string.IsNullOrWhiteSpace(m.PeakCognitiveMethodName)) d[MetadataKeys.PeakCognitiveMethod] = m.PeakCognitiveMethodName;
+    }
+
+    private static void AddTotalCognitiveSortMetrics(Dictionary<string, object?> d, NodeMetrics m, bool isApproximate)
+    {
+        if (isApproximate) return;
+        d["cognitive"] = m.CognitiveComplexity;
+        if (m.Kind == NodeKind.Method) return;
+        d["maxMethodCognitive"] = m.MaxMethodCognitiveComplexity;
+        if (!string.IsNullOrWhiteSpace(m.PeakCognitiveMethodName)) d[MetadataKeys.PeakCognitiveMethod] = m.PeakCognitiveMethodName;
+    }
+
+    private static void AddLcom4SortMetrics(Dictionary<string, object?> d, NodeMetrics m)
+    {
+        d["lcom4"] = m.Lcom4;
+        d["efferentCoupling"] = m.EfferentCoupling;
+    }
+
+    private static void AddCouplingSortMetrics(Dictionary<string, object?> d, NodeMetrics m)
+    {
+        d["efferentCoupling"] = m.EfferentCoupling;
+        d["afferentCoupling"] = m.AfferentCoupling;
+        d["instability"] = m.Instability;
+    }
+
+    private static void AddAfferentSortMetrics(Dictionary<string, object?> d, NodeMetrics m)
+    {
+        d["afferentCoupling"] = m.AfferentCoupling;
+        d["efferentCoupling"] = m.EfferentCoupling;
+    }
+
+    private static void AddInstabilitySortMetrics(Dictionary<string, object?> d, NodeMetrics m)
+    {
+        d["instability"] = m.Instability;
+        d["efferentCoupling"] = m.EfferentCoupling;
+        d["afferentCoupling"] = m.AfferentCoupling;
+    }
+
+    private static void AddDistanceSortMetrics(Dictionary<string, object?> d, NodeMetrics m)
+    {
+        d["distanceFromMainSequence"] = m.DistanceFromMainSequence;
+        d["abstractness"] = m.Abstractness;
+        d["instability"] = m.Instability;
+    }
+
+    private static void AddSizeSortMetrics(Dictionary<string, object?> d, NodeMetrics m)
+    {
+        if (m.Kind == NodeKind.Method)
+        {
+            d["cyclomaticComplexity"] = m.CyclomaticComplexity;
+            return;
+        }
+        d[MetadataKeys.MaxMethodComplexity] = m.MaxMethodComplexity;
+        if (!string.IsNullOrWhiteSpace(m.PeakComplexityMethodName)) d[MetadataKeys.PeakComplexityMethod] = m.PeakComplexityMethodName;
+    }
+
+    private static void AddConstructorSortMetrics(Dictionary<string, object?> d, NodeMetrics m)
+    {
+        d["constructorParameterCount"] = m.ConstructorParameterCount;
+        d["efferentCoupling"] = m.EfferentCoupling;
+    }
+
+    private static void AddTotalComplexitySortMetrics(Dictionary<string, object?> d, NodeMetrics m)
+    {
+        d["cyclomaticComplexity"] = m.CyclomaticComplexity;
+        if (m.Kind == NodeKind.Method) return;
+        d[MetadataKeys.MaxMethodComplexity] = m.MaxMethodComplexity;
+        if (!string.IsNullOrWhiteSpace(m.PeakComplexityMethodName)) d[MetadataKeys.PeakComplexityMethod] = m.PeakComplexityMethodName;
+    }
+
+    private static void AddDefaultComplexityMetrics(Dictionary<string, object?> d, NodeMetrics m)
+    {
+        if (m.Kind == NodeKind.Method)
+        {
+            d["cyclomaticComplexity"] = m.CyclomaticComplexity;
+            return;
+        }
+        d[MetadataKeys.MaxMethodComplexity] = m.MaxMethodComplexity;
+        d["cyclomaticComplexity"] = m.CyclomaticComplexity;
+        if (!string.IsNullOrWhiteSpace(m.PeakComplexityMethodName)) d[MetadataKeys.PeakComplexityMethod] = m.PeakComplexityMethodName;
+    }
+
+    private static void AddFallbackSortMetrics(Dictionary<string, object?> d, NodeMetrics m, string sortBy)
+    {
+        if (m.CustomMetrics is not null && m.CustomMetrics.TryGetValue(sortBy, out var customVal))
+        {
+            d[sortBy] = customVal;
+            return;
+        }
+        AddDefaultComplexityMetrics(d, m);
     }
 
     private static void AddAllHotspotFields(Dictionary<string, object?> d, NodeMetrics m, bool isApproximate)
@@ -306,39 +378,126 @@ internal static class McpHotspotsFormatter
     {
         foreach (var field in fields)
         {
-            switch (field.ToLowerInvariant())
+            AddRequestedHotspotField(d, m, field, isApproximate);
+        }
+    }
+
+    private static void AddRequestedHotspotField(
+        Dictionary<string, object?> d,
+        NodeMetrics m,
+        string field,
+        bool isApproximate)
+    {
+        var normalized = field.ToLowerInvariant();
+        if (TryAddCouplingOrStructureField(d, m, normalized)) return;
+        if (TryAddComplexityField(d, m, normalized, isApproximate)) return;
+        AddMiscRequestedField(d, m, field, normalized);
+    }
+
+    private static bool TryAddCouplingOrStructureField(
+        Dictionary<string, object?> d,
+        NodeMetrics m,
+        string normalized)
+    {
+        switch (normalized)
+        {
+            case "nodeid": d["nodeId"] = m.NodeId; return true;
+            case "ca" or "afferent" or "afferentcoupling": d["afferentCoupling"] = m.AfferentCoupling; return true;
+            case "ce" or "efferent" or "efferentcoupling": d["efferentCoupling"] = m.EfferentCoupling; return true;
+            case "instability": d["instability"] = m.Instability; return true;
+            case "abstractness": SetOptionalAbstractness(d, m); return true;
+            case "distance" or "distancefrommainsequence": SetOptionalDistance(d, m); return true;
+            case "lcom4": d["lcom4"] = m.Lcom4; return true;
+            case "location": SetLocation(d, m); return true;
+            default: return false;
+        }
+    }
+
+    private static bool TryAddComplexityField(
+        Dictionary<string, object?> d,
+        NodeMetrics m,
+        string normalized,
+        bool isApproximate)
+    {
+        switch (normalized)
+        {
+            case "cc" or "complexity" or "cyclomaticcomplexity": d["cyclomaticComplexity"] = m.CyclomaticComplexity; return true;
+            case "maxcc" or "maxmethodcomplexity": d[MetadataKeys.MaxMethodComplexity] = m.MaxMethodComplexity; return true;
+            case "cognitive" or "cognitivecomplexity": SetOptionalCognitive(d, m, isApproximate); return true;
+            case "maxcognitive" or "maxmethodcognitive" or "maxmethodcognitivecomplexity": SetOptionalMaxCognitive(d, m, isApproximate); return true;
+            case "peakcomplexitymethod": SetOptionalPeakComplexityMethod(d, m); return true;
+            case "peakcognitivemethod": SetOptionalPeakCognitiveMethod(d, m, isApproximate); return true;
+            default: return false;
+        }
+    }
+
+    private static void AddMiscRequestedField(
+        Dictionary<string, object?> d,
+        NodeMetrics m,
+        string field,
+        string normalized)
+    {
+        switch (normalized)
+        {
+            case "lines" or "loc" or "linecount": d["lineCount"] = m.LineCount; return;
+            case "ctor" or "constructorparams" or "constructorparametercount": d["constructorParameterCount"] = m.ConstructorParameterCount; return;
+            case "godclassscore": d["godClassScore"] = ArchitectureAnalyzerService.ComputeGodClassScore(m); return;
+            case "custommetrics": SetCustomMetrics(d, m); return;
+            default: SetMatchingCustomMetric(d, m, field); return;
+        }
+    }
+
+    private static void SetOptionalAbstractness(Dictionary<string, object?> d, NodeMetrics m)
+    {
+        if (m.Abstractness.HasValue) d["abstractness"] = m.Abstractness.Value;
+    }
+
+    private static void SetOptionalDistance(Dictionary<string, object?> d, NodeMetrics m)
+    {
+        if (m.DistanceFromMainSequence.HasValue) d["distanceFromMainSequence"] = m.DistanceFromMainSequence.Value;
+    }
+
+    private static void SetLocation(Dictionary<string, object?> d, NodeMetrics m)
+    {
+        if (m.Location is not null) d["location"] = m.Location.ToShortString();
+    }
+
+    private static void SetOptionalCognitive(Dictionary<string, object?> d, NodeMetrics m, bool isApproximate)
+    {
+        if (!isApproximate) d["cognitiveComplexity"] = m.CognitiveComplexity;
+    }
+
+    private static void SetOptionalMaxCognitive(Dictionary<string, object?> d, NodeMetrics m, bool isApproximate)
+    {
+        if (!isApproximate) d[MetadataKeys.MaxMethodCognitiveComplexity] = m.MaxMethodCognitiveComplexity;
+    }
+
+    private static void SetOptionalPeakComplexityMethod(Dictionary<string, object?> d, NodeMetrics m)
+    {
+        if (!string.IsNullOrWhiteSpace(m.PeakComplexityMethodName)) d[MetadataKeys.PeakComplexityMethod] = m.PeakComplexityMethodName;
+    }
+
+    private static void SetOptionalPeakCognitiveMethod(Dictionary<string, object?> d, NodeMetrics m, bool isApproximate)
+    {
+        if (isApproximate) return;
+        if (string.IsNullOrWhiteSpace(m.PeakCognitiveMethodName)) return;
+        d[MetadataKeys.PeakCognitiveMethod] = m.PeakCognitiveMethodName;
+    }
+
+    private static void SetCustomMetrics(Dictionary<string, object?> d, NodeMetrics m)
+    {
+        if (m.CustomMetrics is { Count: > 0 }) d["customMetrics"] = m.CustomMetrics;
+    }
+
+    private static void SetMatchingCustomMetric(Dictionary<string, object?> d, NodeMetrics m, string field)
+    {
+        if (m.CustomMetrics is null) return;
+        foreach (var kvp in m.CustomMetrics)
+        {
+            if (string.Equals(kvp.Key, field, StringComparison.OrdinalIgnoreCase))
             {
-                case "nodeid": d["nodeId"] = m.NodeId; break;
-                case "ca" or "afferent" or "afferentcoupling": d["afferentCoupling"] = m.AfferentCoupling; break;
-                case "ce" or "efferent" or "efferentcoupling": d["efferentCoupling"] = m.EfferentCoupling; break;
-                case "instability": d["instability"] = m.Instability; break;
-                case "abstractness": if (m.Abstractness.HasValue) d["abstractness"] = m.Abstractness.Value; break;
-                case "distance" or "distancefrommainsequence": if (m.DistanceFromMainSequence.HasValue) d["distanceFromMainSequence"] = m.DistanceFromMainSequence.Value; break;
-                case "cc" or "complexity" or "cyclomaticcomplexity": d["cyclomaticComplexity"] = m.CyclomaticComplexity; break;
-                case "maxcc" or "maxmethodcomplexity": d[MetadataKeys.MaxMethodComplexity] = m.MaxMethodComplexity; break;
-                case "cognitive" or "cognitivecomplexity": if (!isApproximate) d["cognitiveComplexity"] = m.CognitiveComplexity; break;
-                case "maxcognitive" or "maxmethodcognitive" or "maxmethodcognitivecomplexity": if (!isApproximate) d[MetadataKeys.MaxMethodCognitiveComplexity] = m.MaxMethodCognitiveComplexity; break;
-                case "peakcomplexitymethod": if (!string.IsNullOrWhiteSpace(m.PeakComplexityMethodName)) d[MetadataKeys.PeakComplexityMethod] = m.PeakComplexityMethodName; break;
-                case "peakcognitivemethod": if (!isApproximate && !string.IsNullOrWhiteSpace(m.PeakCognitiveMethodName)) d[MetadataKeys.PeakCognitiveMethod] = m.PeakCognitiveMethodName; break;
-                case "lcom4": d["lcom4"] = m.Lcom4; break;
-                case "lines" or "loc" or "linecount": d["lineCount"] = m.LineCount; break;
-                case "ctor" or "constructorparams" or "constructorparametercount": d["constructorParameterCount"] = m.ConstructorParameterCount; break;
-                case "godclassscore": d["godClassScore"] = ArchitectureAnalyzerService.ComputeGodClassScore(m); break;
-                case "location": if (m.Location is not null) d["location"] = m.Location.ToShortString(); break;
-                case "custommetrics": if (m.CustomMetrics is { Count: > 0 }) d["customMetrics"] = m.CustomMetrics; break;
-                default:
-                    if (m.CustomMetrics is not null)
-                    {
-                        foreach (var kvp in m.CustomMetrics)
-                        {
-                            if (string.Equals(kvp.Key, field, StringComparison.OrdinalIgnoreCase))
-                            {
-                                d[kvp.Key] = kvp.Value;
-                                break;
-                            }
-                        }
-                    }
-                    break;
+                d[kvp.Key] = kvp.Value;
+                break;
             }
         }
     }

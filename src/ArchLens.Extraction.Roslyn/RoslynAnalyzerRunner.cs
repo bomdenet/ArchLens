@@ -220,41 +220,17 @@ internal static class RoslynAnalyzerRunner
         var isArchitectural = string.Equals(analyzerProfile, "architectural", StringComparison.OrdinalIgnoreCase);
         var isAllProfile = string.Equals(analyzerProfile, "all", StringComparison.OrdinalIgnoreCase);
         var isProjectProfile = string.Equals(analyzerProfile, "project", StringComparison.OrdinalIgnoreCase);
-        var categoryFilter = requestedCategories is { Count: > 0 }
-            ? BuildCategoryFilter(requestedCategories)
-            : (isArchitectural || isAllProfile || isProjectProfile ? null : BuildCategoryFilter(null));
+        var categoryFilter = ResolveCategoryFilter(requestedCategories, isArchitectural, isAllProfile, isProjectProfile);
 
         var results = new List<AnalyzerDiagnostic>();
         foreach (var raw in rawDiagnostics)
         {
-            if (isArchitectural && IsPublicApiAnalyzerRule(raw.Id, raw.Category))
+            if (ShouldSkipRawDiagnostic(raw, isArchitectural, categoryFilter))
             {
                 continue;
             }
 
-            if (categoryFilter is not null && !categoryFilter.Contains(raw.Category))
-            {
-                continue;
-            }
-
-            RuleSeverity? effectiveSeverity;
-            if ((isArchitectural || isAllProfile) && elevateSeverity)
-            {
-                effectiveSeverity = raw.ElevatedSeverity ?? raw.ArchitecturalSeverity;
-            }
-            else if (isArchitectural)
-            {
-                effectiveSeverity = raw.ArchitecturalSeverity;
-            }
-            else if (elevateSeverity)
-            {
-                effectiveSeverity = raw.ElevatedSeverity;
-            }
-            else
-            {
-                effectiveSeverity = raw.NaturalSeverity;
-            }
-
+            var effectiveSeverity = ResolveEffectiveSeverity(raw, isArchitectural, isAllProfile, elevateSeverity);
             if (effectiveSeverity is null)
             {
                 continue;
@@ -271,6 +247,52 @@ internal static class RoslynAnalyzerRunner
         }
 
         return results;
+    }
+
+    private static HashSet<string>? ResolveCategoryFilter(
+        IReadOnlyList<string>? requestedCategories,
+        bool isArchitectural,
+        bool isAllProfile,
+        bool isProjectProfile)
+    {
+        if (requestedCategories is { Count: > 0 })
+        {
+            return BuildCategoryFilter(requestedCategories);
+        }
+        return isArchitectural || isAllProfile || isProjectProfile ? null : BuildCategoryFilter(null);
+    }
+
+    private static bool ShouldSkipRawDiagnostic(
+        RawAnalyzerDiagnostic raw,
+        bool isArchitectural,
+        HashSet<string>? categoryFilter)
+    {
+        if (isArchitectural && IsPublicApiAnalyzerRule(raw.Id, raw.Category))
+        {
+            return true;
+        }
+        return categoryFilter is not null && !categoryFilter.Contains(raw.Category);
+    }
+
+    private static RuleSeverity? ResolveEffectiveSeverity(
+        RawAnalyzerDiagnostic raw,
+        bool isArchitectural,
+        bool isAllProfile,
+        bool elevateSeverity)
+    {
+        if ((isArchitectural || isAllProfile) && elevateSeverity)
+        {
+            return raw.ElevatedSeverity ?? raw.ArchitecturalSeverity;
+        }
+        if (isArchitectural)
+        {
+            return raw.ArchitecturalSeverity;
+        }
+        if (elevateSeverity)
+        {
+            return raw.ElevatedSeverity;
+        }
+        return raw.NaturalSeverity;
     }
 
     /// <summary>
@@ -296,159 +318,11 @@ internal static class RoslynAnalyzerRunner
 
         try
         {
-            var treeOptionsProvider = compilation.Options.SyntaxTreeOptionsProvider;
-            var configProvider = project.AnalyzerOptions.AnalyzerConfigOptionsProvider;
-            var origSpecificOptions = compilation.Options.SpecificDiagnosticOptions;
-            var updatedOptions = new Dictionary<string, ReportDiagnostic>(origSpecificOptions, StringComparer.OrdinalIgnoreCase);
-            var standardElevatedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var archElevatedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var unionElevatedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-            foreach (var analyzer in analyzers)
-            {
-                foreach (var descriptor in analyzer.SupportedDiagnostics)
-                {
-                    if (descriptor.DefaultSeverity == DiagnosticSeverity.Error)
-                    {
-                        continue;
-                    }
-
-                    var cat = descriptor.Category ?? string.Empty;
-                    if (IsGloballyConfiguredAsError(treeOptionsProvider, configProvider, descriptor.Id, cat, cancellationToken))
-                    {
-                        continue;
-                    }
-
-                    var isGloballySuppressed = IsConfiguredAsSuppressed(
-                        treeOptionsProvider, configProvider, compilation.SyntaxTrees, descriptor.Id, cat, cancellationToken);
-                    var hasInfoOrHidden = IsConfiguredAsInfoOrHidden(
-                        treeOptionsProvider, configProvider, compilation.SyntaxTrees, descriptor.Id, cat, cancellationToken);
-                    var existingNotAlreadyElevated = !updatedOptions.TryGetValue(descriptor.Id, out var existing) ||
-                                                     existing is ReportDiagnostic.Hidden or ReportDiagnostic.Info or ReportDiagnostic.Default or ReportDiagnostic.Suppress;
-
-                    if (descriptor.IsEnabledByDefault)
-                    {
-                        if ((!isGloballySuppressed || hasInfoOrHidden) && existingNotAlreadyElevated && existing != ReportDiagnostic.Suppress)
-                        {
-                            standardElevatedIds.Add(descriptor.Id);
-                            updatedOptions[descriptor.Id] = ReportDiagnostic.Warn;
-                            unionElevatedIds.Add(descriptor.Id);
-                        }
-                    }
-                    else if (hasInfoOrHidden)
-                    {
-                        standardElevatedIds.Add(descriptor.Id);
-                        updatedOptions[descriptor.Id] = ReportDiagnostic.Warn;
-                        unionElevatedIds.Add(descriptor.Id);
-                    }
-
-                    if (ArchitecturalProfileRules.Contains(descriptor.Id) &&
-                        (!isGloballySuppressed || hasInfoOrHidden) &&
-                        existingNotAlreadyElevated)
-                    {
-                        archElevatedIds.Add(descriptor.Id);
-                        updatedOptions[descriptor.Id] = ReportDiagnostic.Warn;
-                        unionElevatedIds.Add(descriptor.Id);
-                    }
-                }
-            }
-
-            var newCompOptions = compilation.Options.WithSpecificDiagnosticOptions(updatedOptions);
-            if (treeOptionsProvider is not null && unionElevatedIds.Count > 0)
-            {
-                newCompOptions = newCompOptions.WithSyntaxTreeOptionsProvider(
-                    new ElevatingSyntaxTreeOptionsProvider(treeOptionsProvider, unionElevatedIds));
-            }
-            var effectiveCompilation = compilation.WithOptions(newCompOptions);
-
+            var elevation = BuildElevationContext(project, compilation, analyzers, cancellationToken);
             var analyzerOptions = DeduplicateAdditionalFiles(project.AnalyzerOptions);
-            var compilationWithAnalyzers = effectiveCompilation.WithAnalyzers(analyzers, analyzerOptions);
+            var compilationWithAnalyzers = elevation.EffectiveCompilation.WithAnalyzers(analyzers, analyzerOptions);
             var rawDiagnostics = await compilationWithAnalyzers.GetAnalyzerDiagnosticsAsync(cancellationToken);
-
-            var results = new List<RawAnalyzerDiagnostic>(rawDiagnostics.Length);
-            foreach (var diag in rawDiagnostics)
-            {
-                if (diag.IsSuppressed)
-                {
-                    continue;
-                }
-
-                var category = diag.Descriptor.Category ?? string.Empty;
-                var diagTree = diag.Location.SourceTree;
-
-                if (!includeGenerated && diag.Location.IsInSource)
-                {
-                    var filePath = diagTree?.FilePath;
-                    if (GeneratedCodeClassifier.IsGeneratedSyntaxTree(diagTree) ||
-                        GeneratedCodeClassifier.IsMigrationFilePath(filePath))
-                    {
-                        continue;
-                    }
-                }
-
-                // Compute natural severity from the original (un-elevated) compilation/editorconfig settings
-                var (naturalReport, explicitlySuppressed) = ResolveNaturalReportDiagnostic(
-                    diag.Descriptor,
-                    diag.Severity,
-                    origSpecificOptions,
-                    treeOptionsProvider,
-                    configProvider,
-                    diagTree,
-                    category,
-                    cancellationToken);
-
-                if (explicitlySuppressed)
-                {
-                    continue;
-                }
-
-                RuleSeverity? naturalSeverity = naturalReport switch
-                {
-                    ReportDiagnostic.Error => RuleSeverity.Error,
-                    ReportDiagnostic.Warn => RuleSeverity.Warning,
-                    ReportDiagnostic.Info => RuleSeverity.Info,
-                    _ => null
-                };
-
-                RuleSeverity? elevatedSeverity = naturalSeverity;
-                if (standardElevatedIds.Contains(diag.Id) || archElevatedIds.Contains(diag.Id))
-                {
-                    if (naturalReport == ReportDiagnostic.Error)
-                    {
-                        elevatedSeverity = RuleSeverity.Error;
-                    }
-                    else if (naturalReport is ReportDiagnostic.Warn or ReportDiagnostic.Info or ReportDiagnostic.Hidden ||
-                             archElevatedIds.Contains(diag.Id))
-                    {
-                        elevatedSeverity = RuleSeverity.Warning;
-                    }
-                }
-
-                RuleSeverity? architecturalSeverity = IsPublicApiAnalyzerRule(diag.Id, category) ? null : naturalSeverity;
-                if (archElevatedIds.Contains(diag.Id))
-                {
-                    architecturalSeverity = naturalReport == ReportDiagnostic.Error
-                        ? RuleSeverity.Error
-                        : RuleSeverity.Warning;
-                }
-
-                if (naturalSeverity is null && elevatedSeverity is null && architecturalSeverity is null)
-                {
-                    continue;
-                }
-
-                results.Add(new RawAnalyzerDiagnostic(
-                    Id: diag.Id,
-                    Title: diag.Descriptor.Title.ToString(CultureInfo.InvariantCulture),
-                    Category: category,
-                    NaturalSeverity: naturalSeverity,
-                    ElevatedSeverity: elevatedSeverity,
-                    ArchitecturalSeverity: architecturalSeverity,
-                    Message: diag.GetMessage(CultureInfo.InvariantCulture),
-                    Location: SymbolDependencyExtractor.ToSourceLocation(diag.Location, rootDir),
-                    ProjectName: projectName));
-            }
-
+            var results = ConvertRawDiagnostics(rawDiagnostics, projectName, rootDir, includeGenerated, elevation, cancellationToken);
             return (results, allLoadedTypes, availableCategories);
         }
         catch (OperationCanceledException)
@@ -463,6 +337,308 @@ internal static class RoslynAnalyzerRunner
                 "RoslynAnalyzerRunner"));
             return ([], allLoadedTypes, availableCategories);
         }
+    }
+
+    private sealed record AnalyzerElevationContext(
+        Compilation EffectiveCompilation,
+        ImmutableDictionary<string, ReportDiagnostic> OriginalSpecificOptions,
+        SyntaxTreeOptionsProvider? TreeOptionsProvider,
+        AnalyzerConfigOptionsProvider? ConfigProvider,
+        HashSet<string> StandardElevatedIds,
+        HashSet<string> ArchElevatedIds);
+
+    private static AnalyzerElevationContext BuildElevationContext(
+        Project project,
+        Compilation compilation,
+        ImmutableArray<DiagnosticAnalyzer> analyzers,
+        CancellationToken cancellationToken)
+    {
+        var treeOptionsProvider = compilation.Options.SyntaxTreeOptionsProvider;
+        var configProvider = project.AnalyzerOptions.AnalyzerConfigOptionsProvider;
+        var origSpecificOptions = compilation.Options.SpecificDiagnosticOptions;
+        var updatedOptions = new Dictionary<string, ReportDiagnostic>(origSpecificOptions, StringComparer.OrdinalIgnoreCase);
+        var standardElevatedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var archElevatedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var unionElevatedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var analyzer in analyzers)
+        {
+            foreach (var descriptor in analyzer.SupportedDiagnostics)
+            {
+                EvaluateDescriptorElevation(
+                    descriptor,
+                    treeOptionsProvider,
+                    configProvider,
+                    compilation.SyntaxTrees,
+                    updatedOptions,
+                    standardElevatedIds,
+                    archElevatedIds,
+                    unionElevatedIds,
+                    cancellationToken);
+            }
+        }
+
+        var newCompOptions = compilation.Options.WithSpecificDiagnosticOptions(updatedOptions);
+        if (treeOptionsProvider is not null && unionElevatedIds.Count > 0)
+        {
+            newCompOptions = newCompOptions.WithSyntaxTreeOptionsProvider(
+                new ElevatingSyntaxTreeOptionsProvider(treeOptionsProvider, unionElevatedIds));
+        }
+        var effectiveCompilation = compilation.WithOptions(newCompOptions);
+        return new AnalyzerElevationContext(
+            effectiveCompilation,
+            origSpecificOptions,
+            treeOptionsProvider,
+            configProvider,
+            standardElevatedIds,
+            archElevatedIds);
+    }
+
+    private static void EvaluateDescriptorElevation(
+        DiagnosticDescriptor descriptor,
+        SyntaxTreeOptionsProvider? treeOptionsProvider,
+        AnalyzerConfigOptionsProvider configProvider,
+        IEnumerable<SyntaxTree> syntaxTrees,
+        Dictionary<string, ReportDiagnostic> updatedOptions,
+        HashSet<string> standardElevatedIds,
+        HashSet<string> archElevatedIds,
+        HashSet<string> unionElevatedIds,
+        CancellationToken cancellationToken)
+    {
+        if (descriptor.DefaultSeverity == DiagnosticSeverity.Error)
+        {
+            return;
+        }
+
+        var cat = descriptor.Category ?? string.Empty;
+        if (IsGloballyConfiguredAsError(treeOptionsProvider, configProvider, descriptor.Id, cat, cancellationToken))
+        {
+            return;
+        }
+
+        var isGloballySuppressed = IsConfiguredAsSuppressed(
+            treeOptionsProvider, configProvider, syntaxTrees, descriptor.Id, cat, cancellationToken);
+        var hasInfoOrHidden = IsConfiguredAsInfoOrHidden(
+            treeOptionsProvider, configProvider, syntaxTrees, descriptor.Id, cat, cancellationToken);
+        var existingNotAlreadyElevated = IsExistingOptionElevatable(updatedOptions, descriptor.Id, out var existing);
+
+        TryApplyStandardElevation(
+            descriptor, isGloballySuppressed, hasInfoOrHidden, existingNotAlreadyElevated, existing,
+            updatedOptions, standardElevatedIds, unionElevatedIds);
+        TryApplyArchitecturalElevation(
+            descriptor, isGloballySuppressed, hasInfoOrHidden, existingNotAlreadyElevated,
+            updatedOptions, archElevatedIds, unionElevatedIds);
+    }
+
+    private static bool IsExistingOptionElevatable(
+        Dictionary<string, ReportDiagnostic> updatedOptions,
+        string diagnosticId,
+        out ReportDiagnostic existing)
+    {
+        if (!updatedOptions.TryGetValue(diagnosticId, out existing))
+        {
+            return true;
+        }
+        return existing is ReportDiagnostic.Hidden
+            or ReportDiagnostic.Info
+            or ReportDiagnostic.Default
+            or ReportDiagnostic.Suppress;
+    }
+
+    private static void TryApplyStandardElevation(
+        DiagnosticDescriptor descriptor,
+        bool isGloballySuppressed,
+        bool hasInfoOrHidden,
+        bool existingNotAlreadyElevated,
+        ReportDiagnostic existing,
+        Dictionary<string, ReportDiagnostic> updatedOptions,
+        HashSet<string> standardElevatedIds,
+        HashSet<string> unionElevatedIds)
+    {
+        if (descriptor.IsEnabledByDefault)
+        {
+            if (!existingNotAlreadyElevated)
+            {
+                return;
+            }
+            if ((!isGloballySuppressed || hasInfoOrHidden) && existing != ReportDiagnostic.Suppress)
+            {
+                ElevateToWarn(descriptor.Id, updatedOptions, standardElevatedIds, unionElevatedIds);
+            }
+            return;
+        }
+        if (hasInfoOrHidden)
+        {
+            ElevateToWarn(descriptor.Id, updatedOptions, standardElevatedIds, unionElevatedIds);
+        }
+    }
+
+    private static void TryApplyArchitecturalElevation(
+        DiagnosticDescriptor descriptor,
+        bool isGloballySuppressed,
+        bool hasInfoOrHidden,
+        bool existingNotAlreadyElevated,
+        Dictionary<string, ReportDiagnostic> updatedOptions,
+        HashSet<string> archElevatedIds,
+        HashSet<string> unionElevatedIds)
+    {
+        if (!ArchitecturalProfileRules.Contains(descriptor.Id))
+        {
+            return;
+        }
+        if (isGloballySuppressed && !hasInfoOrHidden)
+        {
+            return;
+        }
+        if (!existingNotAlreadyElevated)
+        {
+            return;
+        }
+        ElevateToWarn(descriptor.Id, updatedOptions, archElevatedIds, unionElevatedIds);
+    }
+
+    private static void ElevateToWarn(
+        string diagnosticId,
+        Dictionary<string, ReportDiagnostic> updatedOptions,
+        HashSet<string> elevatedIds,
+        HashSet<string> unionElevatedIds)
+    {
+        elevatedIds.Add(diagnosticId);
+        updatedOptions[diagnosticId] = ReportDiagnostic.Warn;
+        unionElevatedIds.Add(diagnosticId);
+    }
+
+    private static List<RawAnalyzerDiagnostic> ConvertRawDiagnostics(
+        ImmutableArray<Diagnostic> rawDiagnostics,
+        string projectName,
+        string rootDir,
+        bool includeGenerated,
+        AnalyzerElevationContext elevation,
+        CancellationToken cancellationToken)
+    {
+        var results = new List<RawAnalyzerDiagnostic>(rawDiagnostics.Length);
+        foreach (var diag in rawDiagnostics)
+        {
+            var converted = TryConvertDiagnostic(diag, projectName, rootDir, includeGenerated, elevation, cancellationToken);
+            if (converted is not null)
+            {
+                results.Add(converted);
+            }
+        }
+        return results;
+    }
+
+    private static RawAnalyzerDiagnostic? TryConvertDiagnostic(
+        Diagnostic diag,
+        string projectName,
+        string rootDir,
+        bool includeGenerated,
+        AnalyzerElevationContext elevation,
+        CancellationToken cancellationToken)
+    {
+        if (diag.IsSuppressed)
+        {
+            return null;
+        }
+
+        var category = diag.Descriptor.Category ?? string.Empty;
+        var diagTree = diag.Location.SourceTree;
+        if (IsGeneratedDiagnostic(diag, diagTree, includeGenerated))
+        {
+            return null;
+        }
+
+        // Compute natural severity from the original (un-elevated) compilation/editorconfig settings
+        var (naturalReport, explicitlySuppressed) = ResolveNaturalReportDiagnostic(
+            diag.Descriptor,
+            diag.Severity,
+            elevation.OriginalSpecificOptions,
+            elevation.TreeOptionsProvider,
+            elevation.ConfigProvider,
+            diagTree,
+            category,
+            cancellationToken);
+        if (explicitlySuppressed)
+        {
+            return null;
+        }
+
+        var naturalSeverity = MapNaturalSeverity(naturalReport);
+        var elevatedSeverity = ResolveElevatedSeverity(diag.Id, naturalReport, naturalSeverity, elevation);
+        var architecturalSeverity = ResolveArchitecturalSeverity(diag.Id, category, naturalReport, naturalSeverity, elevation);
+        if (naturalSeverity is null && elevatedSeverity is null && architecturalSeverity is null)
+        {
+            return null;
+        }
+
+        return new RawAnalyzerDiagnostic(
+            Id: diag.Id,
+            Title: diag.Descriptor.Title.ToString(CultureInfo.InvariantCulture),
+            Category: category,
+            NaturalSeverity: naturalSeverity,
+            ElevatedSeverity: elevatedSeverity,
+            ArchitecturalSeverity: architecturalSeverity,
+            Message: diag.GetMessage(CultureInfo.InvariantCulture),
+            Location: SymbolDependencyExtractor.ToSourceLocation(diag.Location, rootDir),
+            ProjectName: projectName);
+    }
+
+    private static bool IsGeneratedDiagnostic(Diagnostic diag, SyntaxTree? diagTree, bool includeGenerated)
+    {
+        if (includeGenerated || !diag.Location.IsInSource)
+        {
+            return false;
+        }
+        var filePath = diagTree?.FilePath;
+        return GeneratedCodeClassifier.IsGeneratedSyntaxTree(diagTree) ||
+               GeneratedCodeClassifier.IsMigrationFilePath(filePath);
+    }
+
+    private static RuleSeverity? MapNaturalSeverity(ReportDiagnostic report) => report switch
+    {
+        ReportDiagnostic.Error => RuleSeverity.Error,
+        ReportDiagnostic.Warn => RuleSeverity.Warning,
+        ReportDiagnostic.Info => RuleSeverity.Info,
+        _ => null
+    };
+
+    private static RuleSeverity? ResolveElevatedSeverity(
+        string diagnosticId,
+        ReportDiagnostic naturalReport,
+        RuleSeverity? naturalSeverity,
+        AnalyzerElevationContext elevation)
+    {
+        var elevatedSeverity = naturalSeverity;
+        if (elevation.StandardElevatedIds.Contains(diagnosticId) || elevation.ArchElevatedIds.Contains(diagnosticId))
+        {
+            if (naturalReport == ReportDiagnostic.Error)
+            {
+                elevatedSeverity = RuleSeverity.Error;
+            }
+            else if (naturalReport is ReportDiagnostic.Warn or ReportDiagnostic.Info or ReportDiagnostic.Hidden ||
+                     elevation.ArchElevatedIds.Contains(diagnosticId))
+            {
+                elevatedSeverity = RuleSeverity.Warning;
+            }
+        }
+        return elevatedSeverity;
+    }
+
+    private static RuleSeverity? ResolveArchitecturalSeverity(
+        string diagnosticId,
+        string category,
+        ReportDiagnostic naturalReport,
+        RuleSeverity? naturalSeverity,
+        AnalyzerElevationContext elevation)
+    {
+        var architecturalSeverity = IsPublicApiAnalyzerRule(diagnosticId, category) ? null : naturalSeverity;
+        if (elevation.ArchElevatedIds.Contains(diagnosticId))
+        {
+            architecturalSeverity = naturalReport == ReportDiagnostic.Error
+                ? RuleSeverity.Error
+                : RuleSeverity.Warning;
+        }
+        return architecturalSeverity;
     }
 
     public static async Task<(List<AnalyzerDiagnostic> Diagnostics, IReadOnlyCollection<Type> LoadedAnalyzerTypes, IReadOnlyCollection<string> AvailableCategories)> RunAsync(
@@ -500,23 +676,64 @@ internal static class RoslynAnalyzerRunner
             : null;
         const string globalKey = "dotnet_analyzer_diagnostic.severity";
 
-        static bool TryParseEditorConfigSeverity(AnalyzerConfigOptions opts, string key, out ReportDiagnostic report)
+        var treeResult = ResolveTreeDiagnosticSeverity(
+            id, idKey, categoryKey, globalKey, tree, treeOptionsProvider, configProvider, cancellationToken);
+        if (treeResult is not null)
         {
-            if (opts.TryGetValue(key, out var raw))
-            {
-                switch (raw.Trim().ToLowerInvariant())
-                {
-                    case "error": report = ReportDiagnostic.Error; return true;
-                    case "warning": report = ReportDiagnostic.Warn; return true;
-                    case "suggestion": report = ReportDiagnostic.Info; return true;
-                    case "silent": report = ReportDiagnostic.Hidden; return true;
-                    case "none": report = ReportDiagnostic.Suppress; return true;
-                }
-            }
-            report = ReportDiagnostic.Default;
-            return false;
+            return treeResult.Value;
         }
 
+        var globalResult = ResolveGlobalDiagnosticSeverity(
+            id, idKey, categoryKey, globalKey, origSpecificOptions, treeOptionsProvider, configProvider, cancellationToken);
+        if (globalResult is not null)
+        {
+            return globalResult.Value;
+        }
+
+        return ResolveDescriptorDefault(descriptor, emittedSeverity);
+    }
+
+    private static bool TryParseEditorConfigSeverity(AnalyzerConfigOptions opts, string key, out ReportDiagnostic report)
+    {
+        if (opts.TryGetValue(key, out var raw))
+        {
+            switch (raw.Trim().ToLowerInvariant())
+            {
+                case "error": report = ReportDiagnostic.Error; return true;
+                case "warning": report = ReportDiagnostic.Warn; return true;
+                case "suggestion": report = ReportDiagnostic.Info; return true;
+                case "silent": report = ReportDiagnostic.Hidden; return true;
+                case "none": report = ReportDiagnostic.Suppress; return true;
+            }
+        }
+        report = ReportDiagnostic.Default;
+        return false;
+    }
+
+    private static (ReportDiagnostic Report, bool ExplicitlySuppressed)? ResolveTreeDiagnosticSeverity(
+        string id,
+        string idKey,
+        string? categoryKey,
+        string globalKey,
+        SyntaxTree? tree,
+        SyntaxTreeOptionsProvider? treeOptionsProvider,
+        AnalyzerConfigOptionsProvider? configProvider,
+        CancellationToken cancellationToken)
+    {
+        var providerResult = ResolveTreeProviderSeverity(id, tree, treeOptionsProvider, cancellationToken);
+        if (providerResult is not null)
+        {
+            return providerResult;
+        }
+        return ResolveTreeConfigSeverity(id, idKey, categoryKey, globalKey, tree, treeOptionsProvider, configProvider, cancellationToken);
+    }
+
+    private static (ReportDiagnostic Report, bool ExplicitlySuppressed)? ResolveTreeProviderSeverity(
+        string id,
+        SyntaxTree? tree,
+        SyntaxTreeOptionsProvider? treeOptionsProvider,
+        CancellationToken cancellationToken)
+    {
         // 1. Per-tree Roslyn SyntaxTreeOptionsProvider (.editorconfig / .globalconfig merged by Roslyn)
         if (tree is not null && treeOptionsProvider is not null &&
             treeOptionsProvider.TryGetDiagnosticValue(tree, id, cancellationToken, out var treeSev) &&
@@ -524,33 +741,74 @@ internal static class RoslynAnalyzerRunner
         {
             return (treeSev, treeSev == ReportDiagnostic.Suppress);
         }
+        return null;
+    }
 
+    private static (ReportDiagnostic Report, bool ExplicitlySuppressed)? ResolveTreeConfigSeverity(
+        string id,
+        string idKey,
+        string? categoryKey,
+        string globalKey,
+        SyntaxTree? tree,
+        SyntaxTreeOptionsProvider? treeOptionsProvider,
+        AnalyzerConfigOptionsProvider? configProvider,
+        CancellationToken cancellationToken)
+    {
         // 2. Per-tree AnalyzerConfigOptions (.editorconfig)
-        if (tree is not null && configProvider is not null)
+        if (tree is null || configProvider is null)
         {
-            var treeOpts = configProvider.GetOptions(tree);
-            if (TryParseEditorConfigSeverity(treeOpts, idKey, out var idTreeSev))
-            {
-                return (idTreeSev, idTreeSev == ReportDiagnostic.Suppress);
-            }
-            if (categoryKey is not null && TryParseEditorConfigSeverity(treeOpts, categoryKey, out var catTreeSev))
-            {
-                return (catTreeSev, catTreeSev == ReportDiagnostic.Suppress);
-            }
-            if (TryParseEditorConfigSeverity(treeOpts, globalKey, out var allTreeSev))
-            {
-                // Specific per-ID global severity (e.g. SDK AnalysisLevel .globalconfig) outranks bulk severity = none
-                if (allTreeSev == ReportDiagnostic.Suppress &&
-                    treeOptionsProvider is not null &&
-                    treeOptionsProvider.TryGetGlobalDiagnosticValue(id, cancellationToken, out var globalOverride) &&
-                    globalOverride is not (ReportDiagnostic.Suppress or ReportDiagnostic.Default))
-                {
-                    return (globalOverride, false);
-                }
-                return (allTreeSev, allTreeSev == ReportDiagnostic.Suppress);
-            }
+            return null;
         }
+        var treeOpts = configProvider.GetOptions(tree);
+        if (TryParseEditorConfigSeverity(treeOpts, idKey, out var idTreeSev))
+        {
+            return (idTreeSev, idTreeSev == ReportDiagnostic.Suppress);
+        }
+        if (categoryKey is not null && TryParseEditorConfigSeverity(treeOpts, categoryKey, out var catTreeSev))
+        {
+            return (catTreeSev, catTreeSev == ReportDiagnostic.Suppress);
+        }
+        if (!TryParseEditorConfigSeverity(treeOpts, globalKey, out var allTreeSev))
+        {
+            return null;
+        }
+        // Specific per-ID global severity (e.g. SDK AnalysisLevel .globalconfig) outranks bulk severity = none
+        if (allTreeSev == ReportDiagnostic.Suppress &&
+            TryGetGlobalNonDefaultOverride(treeOptionsProvider, id, cancellationToken, out var globalOverride))
+        {
+            return (globalOverride, false);
+        }
+        return (allTreeSev, allTreeSev == ReportDiagnostic.Suppress);
+    }
 
+    private static bool TryGetGlobalNonDefaultOverride(
+        SyntaxTreeOptionsProvider? treeOptionsProvider,
+        string id,
+        CancellationToken cancellationToken,
+        out ReportDiagnostic value)
+    {
+        value = ReportDiagnostic.Default;
+        if (treeOptionsProvider is null)
+        {
+            return false;
+        }
+        if (!treeOptionsProvider.TryGetGlobalDiagnosticValue(id, cancellationToken, out value))
+        {
+            return false;
+        }
+        return value is not (ReportDiagnostic.Suppress or ReportDiagnostic.Default);
+    }
+
+    private static (ReportDiagnostic Report, bool ExplicitlySuppressed)? ResolveGlobalDiagnosticSeverity(
+        string id,
+        string idKey,
+        string? categoryKey,
+        string globalKey,
+        ImmutableDictionary<string, ReportDiagnostic> origSpecificOptions,
+        SyntaxTreeOptionsProvider? treeOptionsProvider,
+        AnalyzerConfigOptionsProvider? configProvider,
+        CancellationToken cancellationToken)
+    {
         // 3. Original compilation SpecificDiagnosticOptions (<NoWarn>, <WarningsAsErrors>, etc.)
         if (origSpecificOptions.TryGetValue(id, out var compOptSev) && compOptSev != ReportDiagnostic.Default)
         {
@@ -568,28 +826,49 @@ internal static class RoslynAnalyzerRunner
         // 5. Global AnalyzerConfigOptions
         if (configProvider is not null)
         {
-            var gOpts = configProvider.GlobalOptions;
-            if (TryParseEditorConfigSeverity(gOpts, idKey, out var idGSev))
-            {
-                return (idGSev, idGSev == ReportDiagnostic.Suppress);
-            }
-            if (categoryKey is not null && TryParseEditorConfigSeverity(gOpts, categoryKey, out var catGSev))
-            {
-                return (catGSev, catGSev == ReportDiagnostic.Suppress);
-            }
-            if (TryParseEditorConfigSeverity(gOpts, globalKey, out var allGSev))
-            {
-                return (allGSev, allGSev == ReportDiagnostic.Suppress);
-            }
+            return ResolveGlobalConfigSeverity(configProvider.GlobalOptions, idKey, categoryKey, globalKey);
         }
+        return null;
+    }
 
+    private static (ReportDiagnostic Report, bool ExplicitlySuppressed)? ResolveGlobalConfigSeverity(
+        AnalyzerConfigOptions globalOptions,
+        string idKey,
+        string? categoryKey,
+        string globalKey)
+    {
+        if (TryParseEditorConfigSeverity(globalOptions, idKey, out var idGSev))
+        {
+            return (idGSev, idGSev == ReportDiagnostic.Suppress);
+        }
+        if (categoryKey is not null && TryParseEditorConfigSeverity(globalOptions, categoryKey, out var catGSev))
+        {
+            return (catGSev, catGSev == ReportDiagnostic.Suppress);
+        }
+        if (TryParseEditorConfigSeverity(globalOptions, globalKey, out var allGSev))
+        {
+            return (allGSev, allGSev == ReportDiagnostic.Suppress);
+        }
+        return null;
+    }
+
+    private static (ReportDiagnostic Report, bool ExplicitlySuppressed) ResolveDescriptorDefault(
+        DiagnosticDescriptor descriptor,
+        DiagnosticSeverity emittedSeverity)
+    {
         // 6. Descriptor default
         if (!descriptor.IsEnabledByDefault)
         {
             return (ReportDiagnostic.Suppress, false);
         }
+        return (ResolveDescriptorDefaultReport(descriptor, emittedSeverity), false);
+    }
 
-        var defaultReport = descriptor.DefaultSeverity switch
+    private static ReportDiagnostic ResolveDescriptorDefaultReport(
+        DiagnosticDescriptor descriptor,
+        DiagnosticSeverity emittedSeverity)
+    {
+        return descriptor.DefaultSeverity switch
         {
             DiagnosticSeverity.Error => ReportDiagnostic.Error,
             DiagnosticSeverity.Warning => ReportDiagnostic.Warn,
@@ -603,7 +882,6 @@ internal static class RoslynAnalyzerRunner
                 _ => ReportDiagnostic.Hidden
             }
         };
-        return (defaultReport, false);
     }
 
     private static HashSet<string>? BuildCategoryFilter(IReadOnlyList<string>? requestedCategories)
@@ -751,26 +1029,25 @@ internal static class RoslynAnalyzerRunner
         var categoryKey = !string.IsNullOrWhiteSpace(category)
             ? $"dotnet_analyzer_diagnostic.category-{category.ToLowerInvariant()}.severity"
             : null;
+        return ConfigHasNone(configProvider.GlobalOptions, idKey, categoryKey);
+    }
+
+    private static bool ConfigHasNone(AnalyzerConfigOptions options, string idKey, string? categoryKey)
+    {
         const string globalKey = "dotnet_analyzer_diagnostic.severity";
-
-        static bool HasNone(AnalyzerConfigOptions options, string idKey, string? categoryKey)
+        if (options.TryGetValue(idKey, out var idSev))
         {
-            if (options.TryGetValue(idKey, out var idSev))
-            {
-                return idSev.Trim().Equals("none", StringComparison.OrdinalIgnoreCase);
-            }
-            if (categoryKey is not null && options.TryGetValue(categoryKey, out var catSev))
-            {
-                return catSev.Trim().Equals("none", StringComparison.OrdinalIgnoreCase);
-            }
-            if (options.TryGetValue(globalKey, out var allSev))
-            {
-                return allSev.Trim().Equals("none", StringComparison.OrdinalIgnoreCase);
-            }
-            return false;
+            return idSev.Trim().Equals("none", StringComparison.OrdinalIgnoreCase);
         }
-
-        return HasNone(configProvider.GlobalOptions, idKey, categoryKey);
+        if (categoryKey is not null && options.TryGetValue(categoryKey, out var catSev))
+        {
+            return catSev.Trim().Equals("none", StringComparison.OrdinalIgnoreCase);
+        }
+        if (options.TryGetValue(globalKey, out var allSev))
+        {
+            return allSev.Trim().Equals("none", StringComparison.OrdinalIgnoreCase);
+        }
+        return false;
     }
 
     private static bool IsDiagnosticTreeConfiguredAsSuppressed(
@@ -794,35 +1071,33 @@ internal static class RoslynAnalyzerRunner
             }
         }
 
-        if (configProvider is not null)
+        if (configProvider is null)
         {
-            var idKey = $"dotnet_diagnostic.{diagnosticId.ToLowerInvariant()}.severity";
-            var categoryKey = !string.IsNullOrWhiteSpace(category)
-                ? $"dotnet_analyzer_diagnostic.category-{category.ToLowerInvariant()}.severity"
-                : null;
-            const string globalKey = "dotnet_analyzer_diagnostic.severity";
-            var opts = configProvider.GetOptions(tree);
-            if (opts.TryGetValue(idKey, out var idSev))
-            {
-                return idSev.Trim().Equals("none", StringComparison.OrdinalIgnoreCase);
-            }
-            if (categoryKey is not null && opts.TryGetValue(categoryKey, out var catSev))
-            {
-                return catSev.Trim().Equals("none", StringComparison.OrdinalIgnoreCase);
-            }
-            if (opts.TryGetValue(globalKey, out var allSev))
-            {
-                // Specific per-ID global severity (e.g. SDK AnalysisLevel=latest-all .globalconfig) outranks bulk dotnet_analyzer_diagnostic.severity = none.
-                if (treeOptionsProvider is not null &&
-                    treeOptionsProvider.TryGetGlobalDiagnosticValue(diagnosticId, cancellationToken, out var globalSev) &&
-                    globalSev is not (ReportDiagnostic.Suppress or ReportDiagnostic.Default))
-                {
-                    return false;
-                }
-                return allSev.Trim().Equals("none", StringComparison.OrdinalIgnoreCase);
-            }
+            return false;
         }
-
+        var idKey = $"dotnet_diagnostic.{diagnosticId.ToLowerInvariant()}.severity";
+        var categoryKey = !string.IsNullOrWhiteSpace(category)
+            ? $"dotnet_analyzer_diagnostic.category-{category.ToLowerInvariant()}.severity"
+            : null;
+        const string globalKey = "dotnet_analyzer_diagnostic.severity";
+        var opts = configProvider.GetOptions(tree);
+        if (opts.TryGetValue(idKey, out var idSev))
+        {
+            return idSev.Trim().Equals("none", StringComparison.OrdinalIgnoreCase);
+        }
+        if (categoryKey is not null && opts.TryGetValue(categoryKey, out var catSev))
+        {
+            return catSev.Trim().Equals("none", StringComparison.OrdinalIgnoreCase);
+        }
+        if (opts.TryGetValue(globalKey, out var allSev))
+        {
+            // Specific per-ID global severity (e.g. SDK AnalysisLevel=latest-all .globalconfig) outranks bulk dotnet_analyzer_diagnostic.severity = none.
+            if (TryGetGlobalNonDefaultOverride(treeOptionsProvider, diagnosticId, cancellationToken, out _))
+            {
+                return false;
+            }
+            return allSev.Trim().Equals("none", StringComparison.OrdinalIgnoreCase);
+        }
         return false;
     }
 
@@ -834,59 +1109,81 @@ internal static class RoslynAnalyzerRunner
         string category,
         CancellationToken cancellationToken)
     {
-        if (treeOptionsProvider is not null)
-        {
-            if (treeOptionsProvider.TryGetGlobalDiagnosticValue(diagnosticId, cancellationToken, out var globalSev) &&
-                globalSev is ReportDiagnostic.Info or ReportDiagnostic.Hidden)
-            {
-                return true;
-            }
-            foreach (var tree in syntaxTrees)
-            {
-                if (treeOptionsProvider.TryGetDiagnosticValue(tree, diagnosticId, cancellationToken, out var treeSev) &&
-                    treeSev is ReportDiagnostic.Info or ReportDiagnostic.Hidden)
-                {
-                    return true;
-                }
-            }
-        }
-
         var idKey = $"dotnet_diagnostic.{diagnosticId.ToLowerInvariant()}.severity";
         var categoryKey = !string.IsNullOrWhiteSpace(category)
             ? $"dotnet_analyzer_diagnostic.category-{category.ToLowerInvariant()}.severity"
             : null;
-
-        static bool HasInfoOrSilent(AnalyzerConfigOptions options, string idKey, string? categoryKey)
-        {
-            if (options.TryGetValue(idKey, out var idSev))
-            {
-                var v = idSev.Trim();
-                return v.Equals("suggestion", StringComparison.OrdinalIgnoreCase) ||
-                       v.Equals("silent", StringComparison.OrdinalIgnoreCase);
-            }
-            if (categoryKey is not null && options.TryGetValue(categoryKey, out var catSev))
-            {
-                var v = catSev.Trim();
-                return v.Equals("suggestion", StringComparison.OrdinalIgnoreCase) ||
-                       v.Equals("silent", StringComparison.OrdinalIgnoreCase);
-            }
-            return false;
-        }
-
-        if (HasInfoOrSilent(configProvider.GlobalOptions, idKey, categoryKey))
+        if (IsTreeProviderInfoOrHidden(treeOptionsProvider, syntaxTrees, diagnosticId, cancellationToken))
         {
             return true;
         }
+        return IsConfigInfoOrHidden(configProvider, syntaxTrees, idKey, categoryKey);
+    }
 
+    private static bool IsTreeProviderInfoOrHidden(
+        SyntaxTreeOptionsProvider? treeOptionsProvider,
+        IEnumerable<SyntaxTree> syntaxTrees,
+        string diagnosticId,
+        CancellationToken cancellationToken)
+    {
+        if (treeOptionsProvider is null)
+        {
+            return false;
+        }
+        if (treeOptionsProvider.TryGetGlobalDiagnosticValue(diagnosticId, cancellationToken, out var globalSev) &&
+            globalSev is ReportDiagnostic.Info or ReportDiagnostic.Hidden)
+        {
+            return true;
+        }
         foreach (var tree in syntaxTrees)
         {
-            if (HasInfoOrSilent(configProvider.GetOptions(tree), idKey, categoryKey))
+            if (treeOptionsProvider.TryGetDiagnosticValue(tree, diagnosticId, cancellationToken, out var treeSev) &&
+                treeSev is ReportDiagnostic.Info or ReportDiagnostic.Hidden)
             {
                 return true;
             }
         }
-
         return false;
+    }
+
+    private static bool IsConfigInfoOrHidden(
+        AnalyzerConfigOptionsProvider configProvider,
+        IEnumerable<SyntaxTree> syntaxTrees,
+        string idKey,
+        string? categoryKey)
+    {
+        if (ConfigHasInfoOrSilent(configProvider.GlobalOptions, idKey, categoryKey))
+        {
+            return true;
+        }
+        foreach (var tree in syntaxTrees)
+        {
+            if (ConfigHasInfoOrSilent(configProvider.GetOptions(tree), idKey, categoryKey))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool ConfigHasInfoOrSilent(AnalyzerConfigOptions options, string idKey, string? categoryKey)
+    {
+        if (options.TryGetValue(idKey, out var idSev))
+        {
+            return IsInfoOrSilentValue(idSev);
+        }
+        if (categoryKey is not null && options.TryGetValue(categoryKey, out var catSev))
+        {
+            return IsInfoOrSilentValue(catSev);
+        }
+        return false;
+    }
+
+    private static bool IsInfoOrSilentValue(string raw)
+    {
+        var v = raw.Trim();
+        return v.Equals("suggestion", StringComparison.OrdinalIgnoreCase) ||
+               v.Equals("silent", StringComparison.OrdinalIgnoreCase);
     }
 
     private static RuleSeverity MapSeverity(DiagnosticSeverity severity) => severity switch

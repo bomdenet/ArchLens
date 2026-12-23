@@ -14,38 +14,40 @@ internal sealed record GenericSignatureContext(
 internal sealed class SignatureTypeProvider(Action<string, bool>? onTypeRef = null)
     : ISignatureTypeProvider<string, object?>
 {
-    public string GetPrimitiveType(PrimitiveTypeCode typeCode) => typeCode switch
+    private static readonly Dictionary<PrimitiveTypeCode, string> PrimitiveTypeNames = new()
     {
-        PrimitiveTypeCode.Void => "void",
-        PrimitiveTypeCode.Boolean => "bool",
-        PrimitiveTypeCode.Char => "char",
-        PrimitiveTypeCode.SByte => "sbyte",
-        PrimitiveTypeCode.Byte => "byte",
-        PrimitiveTypeCode.Int16 => "short",
-        PrimitiveTypeCode.UInt16 => "ushort",
-        PrimitiveTypeCode.Int32 => "int",
-        PrimitiveTypeCode.UInt32 => "uint",
-        PrimitiveTypeCode.Int64 => "long",
-        PrimitiveTypeCode.UInt64 => "ulong",
-        PrimitiveTypeCode.Single => "float",
-        PrimitiveTypeCode.Double => "double",
-        PrimitiveTypeCode.String => "string",
-        PrimitiveTypeCode.Object => "object",
-        PrimitiveTypeCode.IntPtr => "nint",
-        PrimitiveTypeCode.UIntPtr => "nuint",
-        _ => typeCode.ToString()
+        [PrimitiveTypeCode.Void] = "void",
+        [PrimitiveTypeCode.Boolean] = "bool",
+        [PrimitiveTypeCode.Char] = "char",
+        [PrimitiveTypeCode.SByte] = "sbyte",
+        [PrimitiveTypeCode.Byte] = "byte",
+        [PrimitiveTypeCode.Int16] = "short",
+        [PrimitiveTypeCode.UInt16] = "ushort",
+        [PrimitiveTypeCode.Int32] = "int",
+        [PrimitiveTypeCode.UInt32] = "uint",
+        [PrimitiveTypeCode.Int64] = "long",
+        [PrimitiveTypeCode.UInt64] = "ulong",
+        [PrimitiveTypeCode.Single] = "float",
+        [PrimitiveTypeCode.Double] = "double",
+        [PrimitiveTypeCode.String] = "string",
+        [PrimitiveTypeCode.Object] = "object",
+        [PrimitiveTypeCode.IntPtr] = "nint",
+        [PrimitiveTypeCode.UIntPtr] = "nuint"
     };
+
+    public string GetPrimitiveType(PrimitiveTypeCode typeCode) =>
+        PrimitiveTypeNames.TryGetValue(typeCode, out var name) ? name : typeCode.ToString();
 
     public string GetTypeFromDefinition(MetadataReader reader, TypeDefinitionHandle handle, byte rawTypeKind)
     {
-        var id = MetadataNameFormatter.FormatTypeDefinition(reader, handle);
+        var id = MetadataTypeNameFormatter.FormatTypeDefinition(reader, handle);
         onTypeRef?.Invoke(id, false);
         return id;
     }
 
     public string GetTypeFromReference(MetadataReader reader, TypeReferenceHandle handle, byte rawTypeKind)
     {
-        var id = MetadataNameFormatter.FormatTypeReference(reader, handle);
+        var id = MetadataTypeNameFormatter.FormatTypeReference(reader, handle);
         onTypeRef?.Invoke(id, false);
         return id;
     }
@@ -109,7 +111,7 @@ internal sealed class SignatureTypeProvider(Action<string, bool>? onTypeRef = nu
                 var close = genericType.IndexOf('>', i + 1);
                 if (close > i)
                 {
-                    var slotCount = MetadataNameFormatter.CountTopLevelArgs(genericType[(i + 1)..close]);
+                    var slotCount = MetadataTypeNameFormatter.CountTopLevelArgs(genericType[(i + 1)..close]);
                     result.Append('<');
                     for (var s = 0; s < slotCount; s++)
                     {
@@ -138,37 +140,11 @@ internal sealed class SignatureTypeProvider(Action<string, bool>? onTypeRef = nu
 
 internal static class MetadataNameFormatter
 {
-    public static string FormatTypeDefinition(MetadataReader reader, TypeDefinitionHandle handle)
-    {
-        var typeDef = reader.GetTypeDefinition(handle);
-        var rawName = reader.GetString(typeDef.Name);
-        var ns = reader.GetString(typeDef.Namespace);
-        var formattedName = FormatGenericName(rawName, typeDef.GetGenericParameters(), reader);
+    public static string FormatTypeDefinition(MetadataReader reader, TypeDefinitionHandle handle) =>
+        MetadataTypeNameFormatter.FormatTypeDefinition(reader, handle);
 
-        if (typeDef.IsNested)
-        {
-            var declaring = FormatTypeDefinition(reader, typeDef.GetDeclaringType());
-            return $"{declaring}.{formattedName}";
-        }
-
-        return string.IsNullOrEmpty(ns) ? formattedName : $"{ns}.{formattedName}";
-    }
-
-    public static string FormatTypeReference(MetadataReader reader, TypeReferenceHandle handle)
-    {
-        var typeRef = reader.GetTypeReference(handle);
-        var rawName = reader.GetString(typeRef.Name);
-        var ns = reader.GetString(typeRef.Namespace);
-        var formattedName = FormatBacktickName(rawName);
-
-        if (typeRef.ResolutionScope.Kind == HandleKind.TypeReference)
-        {
-            var declaring = FormatTypeReference(reader, (TypeReferenceHandle)typeRef.ResolutionScope);
-            return $"{declaring}.{formattedName}";
-        }
-
-        return string.IsNullOrEmpty(ns) ? formattedName : $"{ns}.{formattedName}";
-    }
+    public static string FormatTypeReference(MetadataReader reader, TypeReferenceHandle handle) =>
+        MetadataTypeNameFormatter.FormatTypeReference(reader, handle);
 
     public static string FormatEntityHandleType(
         MetadataReader reader,
@@ -354,6 +330,47 @@ internal static class MetadataNameFormatter
         }
 
         return sb.ToString();
+    }
+
+    internal static int CountTopLevelArgs(string inner) =>
+        MetadataTypeNameFormatter.CountTopLevelArgs(inner);
+
+    internal static List<string> SplitTopLevelArgs(string inner) =>
+        MetadataTypeNameFormatter.SplitTopLevelArgs(inner);
+}
+
+internal static class MetadataTypeNameFormatter
+{
+    internal static string FormatTypeDefinition(MetadataReader reader, TypeDefinitionHandle handle)
+    {
+        var typeDef = reader.GetTypeDefinition(handle);
+        var rawName = reader.GetString(typeDef.Name);
+        var ns = reader.GetString(typeDef.Namespace);
+        var formattedName = FormatGenericName(rawName, typeDef.GetGenericParameters(), reader);
+
+        if (typeDef.IsNested)
+        {
+            var declaring = FormatTypeDefinition(reader, typeDef.GetDeclaringType());
+            return $"{declaring}.{formattedName}";
+        }
+
+        return string.IsNullOrEmpty(ns) ? formattedName : $"{ns}.{formattedName}";
+    }
+
+    internal static string FormatTypeReference(MetadataReader reader, TypeReferenceHandle handle)
+    {
+        var typeRef = reader.GetTypeReference(handle);
+        var rawName = reader.GetString(typeRef.Name);
+        var ns = reader.GetString(typeRef.Namespace);
+        var formattedName = FormatBacktickName(rawName);
+
+        if (typeRef.ResolutionScope.Kind == HandleKind.TypeReference)
+        {
+            var declaring = FormatTypeReference(reader, (TypeReferenceHandle)typeRef.ResolutionScope);
+            return $"{declaring}.{formattedName}";
+        }
+
+        return string.IsNullOrEmpty(ns) ? formattedName : $"{ns}.{formattedName}";
     }
 
     private static string FormatGenericName(string rawName, GenericParameterHandleCollection genericParams, MetadataReader reader)

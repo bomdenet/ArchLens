@@ -1,4 +1,5 @@
 using System.Collections;
+using System.Data.Common;
 using System.Globalization;
 using System.Reflection;
 using System.Runtime.CompilerServices;
@@ -129,55 +130,93 @@ public sealed class GraphSqlQueryEngine : IDisposable
         while (i < sql.Length)
         {
             var c = sql[i];
-            if (c == '-' && i + 1 < sql.Length && sql[i + 1] == '-')
+            if (IsLineCommentStart(sql, i))
             {
-                i += 2;
-                while (i < sql.Length && sql[i] != '\n') i++;
+                i = SkipLineComment(sql, i);
                 continue;
             }
-            if (c == '/' && i + 1 < sql.Length && sql[i + 1] == '*')
+            if (IsBlockCommentStart(sql, i))
             {
-                i += 2;
-                while (i + 1 < sql.Length && !(sql[i] == '*' && sql[i + 1] == '/')) i++;
-                i += 2;
+                i = SkipBlockCommentIdentifiers(sql, i);
                 continue;
             }
             if (c == '\'')
             {
-                i++;
-                while (i < sql.Length)
-                {
-                    if (sql[i] == '\'')
-                    {
-                        i++;
-                        if (i < sql.Length && sql[i] == '\'') { i++; continue; }
-                        break;
-                    }
-                    i++;
-                }
+                i = SkipSingleQuotedLiteral(sql, i);
                 continue;
             }
-            if (c == '"' || c == '`' || c == '[')
+            if (c is '"' or '`' or '[')
             {
-                var close = c == '[' ? ']' : c;
-                i++;
-                var start = i;
-                while (i < sql.Length && sql[i] != close) i++;
-                var ident = sql[start..i].Trim();
-                if (i < sql.Length) i++;
+                i = ReadQuotedIdentifier(sql, i, out var ident);
                 if (ident.Length > 0) yield return ident;
                 continue;
             }
-            if (char.IsLetter(c) || c == '_')
+            if (IsIdentifierStart(c))
             {
-                var start = i;
-                i++;
-                while (i < sql.Length && (char.IsLetterOrDigit(sql[i]) || sql[i] == '_')) i++;
-                yield return sql[start..i];
+                var end = ReadIdentifierEnd(sql, i);
+                yield return sql[i..end];
+                i = end;
                 continue;
             }
             i++;
         }
+    }
+
+    private static bool IsLineCommentStart(string sql, int i) =>
+        i + 1 < sql.Length && sql[i] == '-' && sql[i + 1] == '-';
+
+    private static bool IsBlockCommentStart(string sql, int i) =>
+        i + 1 < sql.Length && sql[i] == '/' && sql[i + 1] == '*';
+
+    private static int SkipLineComment(string sql, int i)
+    {
+        i += 2;
+        while (i < sql.Length && sql[i] != '\n') i++;
+        return i;
+    }
+
+    private static int SkipBlockCommentIdentifiers(string sql, int i)
+    {
+        i += 2;
+        while (i + 1 < sql.Length && !(sql[i] == '*' && sql[i + 1] == '/')) i++;
+        i += 2;
+        return i;
+    }
+
+    private static int SkipSingleQuotedLiteral(string sql, int start)
+    {
+        var i = start + 1;
+        while (i < sql.Length)
+        {
+            if (sql[i] == '\'')
+            {
+                i++;
+                if (i < sql.Length && sql[i] == '\'') { i++; continue; }
+                break;
+            }
+            i++;
+        }
+        return i;
+    }
+
+    private static int ReadQuotedIdentifier(string sql, int i, out string ident)
+    {
+        var close = sql[i] == '[' ? ']' : sql[i];
+        i++;
+        var start = i;
+        while (i < sql.Length && sql[i] != close) i++;
+        ident = sql[start..i].Trim();
+        if (i < sql.Length) i++;
+        return i;
+    }
+
+    private static bool IsIdentifierStart(char c) => char.IsLetter(c) || c == '_';
+
+    private static int ReadIdentifierEnd(string sql, int start)
+    {
+        var i = start + 1;
+        while (i < sql.Length && (char.IsLetterOrDigit(sql[i]) || sql[i] == '_')) i++;
+        return i;
     }
 
     public const string SchemaDocumentation = """
@@ -331,143 +370,18 @@ public sealed class GraphSqlQueryEngine : IDisposable
         TimeSpan effectiveTimeout,
         CancellationToken cancellationToken)
     {
-        using var conn = new SqliteConnection(projection.ConnectionString);
-        conn.Open();
-
-        // Layer 1: SQLite query_only lock (per connection; the cached keeper database stays read-only for queries)
-        using (var lockCmd = conn.CreateCommand())
-        {
-            lockCmd.CommandText = "PRAGMA query_only = ON; PRAGMA busy_timeout = 5000;";
-            lockCmd.ExecuteNonQuery();
-        }
-
-        // Layer 2: Engine-level SQLite authorizer allowing ONLY read-only SELECT / READ / safe functions
-        var handle = conn.Handle!;
-        // Cap maximum string/blob allocation per SQL value (1 MB) and column count (64) to prevent OOM DoS.
-        const int MaxCellBytes = 1 * 1024 * 1024;
-        const long MaxTotalResultBytes = 4L * 1024 * 1024;
-        raw.sqlite3_limit(handle, raw.SQLITE_LIMIT_LENGTH, MaxCellBytes);
-        raw.sqlite3_limit(handle, raw.SQLITE_LIMIT_COLUMN, 64);
+        using var conn = OpenQueryConnection(projection.ConnectionString);
         var deadlineMs = Environment.TickCount64 + (long)Math.Ceiling(effectiveTimeout.TotalMilliseconds);
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeoutCts.CancelAfter(effectiveTimeout);
 
-        raw.sqlite3_set_authorizer(handle, (_, actionCode, param0, param1, _, _) =>
-        {
-            if (actionCode == raw.SQLITE_SELECT || actionCode == raw.SQLITE_RECURSIVE)
-            {
-                return raw.SQLITE_OK;
-            }
-
-            if (actionCode == raw.SQLITE_READ)
-            {
-                // Block pragma_* table-valued functions (e.g. pragma_database_list, pragma_compile_options)
-                if (!string.IsNullOrEmpty(param0) &&
-                    param0.StartsWith("pragma_", StringComparison.OrdinalIgnoreCase))
-                {
-                    return raw.SQLITE_DENY;
-                }
-                return raw.SQLITE_OK;
-            }
-
-            if (actionCode == raw.SQLITE_FUNCTION)
-            {
-                var fnName = param1 ?? param0 ?? string.Empty;
-                return ForbiddenFunctions.Contains(fnName) ? raw.SQLITE_DENY : raw.SQLITE_OK;
-            }
-
-            return raw.SQLITE_DENY;
-        }, null);
-
-        // Layer 3: Deterministic CPU/infinite-recursion DoS cutoff via progress handler + sqlite3_interrupt
-        raw.sqlite3_progress_handler(handle, 1000, _ =>
-            timeoutCts.IsCancellationRequested || Environment.TickCount64 >= deadlineMs ? 1 : 0, null);
-
-        using var cancelReg = timeoutCts.Token.Register(() =>
-        {
-            try { raw.sqlite3_interrupt(handle); } catch { }
-        });
+        InstallReadOnlyAuthorizer(conn);
+        InstallProgressGuard(conn, timeoutCts, deadlineMs);
+        using var cancelReg = RegisterInterruptOnCancellation(conn, timeoutCts);
 
         try
         {
-            using var cmd = conn.CreateCommand();
-            cmd.CommandText = sql;
-            cmd.CommandTimeout = Math.Max(1, (int)Math.Ceiling(effectiveTimeout.TotalSeconds));
-
-            using var reader = cmd.ExecuteReader();
-
-            // Deduplicate column names upfront so result.Columns and each row's keys match 1:1 without overwrites.
-            var columns = new List<string>(reader.FieldCount);
-            var usedColumnNames = new HashSet<string>(StringComparer.Ordinal);
-            for (var i = 0; i < reader.FieldCount; i++)
-            {
-                var baseName = reader.GetName(i);
-                var candidate = baseName;
-                var suffix = 1;
-                while (!usedColumnNames.Add(candidate))
-                {
-                    candidate = $"{baseName}_{suffix++}";
-                }
-                columns.Add(candidate);
-            }
-
-            var rows = new List<IReadOnlyDictionary<string, object?>>();
-            var truncated = false;
-            long totalPayloadBytes = 0;
-
-            while (reader.Read())
-            {
-                if (cancellationToken.IsCancellationRequested)
-                {
-                    throw new OperationCanceledException("SQL query was cancelled.", cancellationToken);
-                }
-                if (timeoutCts.IsCancellationRequested || Environment.TickCount64 >= deadlineMs)
-                {
-                    throw new TimeoutException($"SQL query exceeded the {effectiveTimeout.TotalSeconds:0.#}s execution time limit.");
-                }
-
-                if (rows.Count >= clampedMaxRows)
-                {
-                    truncated = true;
-                    break;
-                }
-
-                var row = new Dictionary<string, object?>(reader.FieldCount, StringComparer.Ordinal);
-                for (var i = 0; i < reader.FieldCount; i++)
-                {
-                    if (reader.IsDBNull(i))
-                    {
-                        row[columns[i]] = null;
-                        continue;
-                    }
-
-                    var value = reader.GetValue(i);
-                    if (value is double d && !double.IsFinite(d))
-                    {
-                        value = null;
-                    }
-                    else if (value is float f && !float.IsFinite(f))
-                    {
-                        value = null;
-                    }
-                    totalPayloadBytes += value switch
-                    {
-                        string s => s.Length,
-                        byte[] bytes => bytes.Length,
-                        _ => 16
-                    };
-                    if (totalPayloadBytes > MaxTotalResultBytes)
-                    {
-                        throw new InvalidOperationException(
-                            $"SQL query result exceeded maximum allowed payload size ({MaxTotalResultBytes / (1024 * 1024)} MB). Narrow your SELECT expressions or LIMIT.");
-                    }
-
-                    row[columns[i]] = value;
-                }
-                rows.Add(row);
-            }
-
-            return new SqlQueryResult(columns, rows, rows.Count, truncated);
+            return ReadQueryResult(conn, sql, clampedMaxRows, effectiveTimeout, deadlineMs, timeoutCts, cancellationToken);
         }
         catch (SqliteException ex) when (ex.SqliteErrorCode == raw.SQLITE_INTERRUPT)
         {
@@ -494,9 +408,213 @@ public sealed class GraphSqlQueryEngine : IDisposable
         }
         finally
         {
-            try { raw.sqlite3_progress_handler(handle, 0, null, null); } catch { }
-            try { raw.sqlite3_set_authorizer(handle, (strdelegate_authorizer?)null, null); } catch { }
+            RemoveQueryGuards(conn);
         }
+    }
+
+    private static SqliteConnection OpenQueryConnection(string connectionString)
+    {
+        var conn = new SqliteConnection(connectionString);
+        try
+        {
+            conn.Open();
+            using (var lockCmd = conn.CreateCommand())
+            {
+                // Layer 1: SQLite query_only lock (per connection; the cached keeper database stays read-only for queries)
+                lockCmd.CommandText = "PRAGMA query_only = ON; PRAGMA busy_timeout = 5000;";
+                lockCmd.ExecuteNonQuery();
+            }
+
+            var handle = conn.Handle!;
+            // Cap maximum string/blob allocation per SQL value (1 MB) and column count (64) to prevent OOM DoS.
+            const int MaxCellBytes = 1 * 1024 * 1024;
+            raw.sqlite3_limit(handle, raw.SQLITE_LIMIT_LENGTH, MaxCellBytes);
+            raw.sqlite3_limit(handle, raw.SQLITE_LIMIT_COLUMN, 64);
+            return conn;
+        }
+        catch
+        {
+            conn.Dispose();
+            throw;
+        }
+    }
+
+    private static void InstallReadOnlyAuthorizer(SqliteConnection conn)
+    {
+        var handle = conn.Handle!;
+        // Layer 2: Engine-level SQLite authorizer allowing ONLY read-only SELECT / READ / safe functions
+        raw.sqlite3_set_authorizer(handle, (_, actionCode, param0, param1, _, _) =>
+        {
+            if (actionCode == raw.SQLITE_SELECT || actionCode == raw.SQLITE_RECURSIVE)
+            {
+                return raw.SQLITE_OK;
+            }
+
+            if (actionCode == raw.SQLITE_READ)
+            {
+                // Block pragma_* table-valued functions (e.g. pragma_database_list, pragma_compile_options)
+                if (!string.IsNullOrEmpty(param0) &&
+                    param0.StartsWith("pragma_", StringComparison.OrdinalIgnoreCase))
+                {
+                    return raw.SQLITE_DENY;
+                }
+                return raw.SQLITE_OK;
+            }
+
+            if (actionCode == raw.SQLITE_FUNCTION)
+            {
+                var fnName = param1 ?? param0 ?? string.Empty;
+                return ForbiddenFunctions.Contains(fnName) ? raw.SQLITE_DENY : raw.SQLITE_OK;
+            }
+
+            return raw.SQLITE_DENY;
+        }, null);
+    }
+
+    private static void InstallProgressGuard(
+        SqliteConnection conn,
+        CancellationTokenSource timeoutCts,
+        long deadlineMs)
+    {
+        var handle = conn.Handle!;
+        // Layer 3: Deterministic CPU/infinite-recursion DoS cutoff via progress handler + sqlite3_interrupt
+        raw.sqlite3_progress_handler(handle, 1000, _ =>
+            timeoutCts.IsCancellationRequested || Environment.TickCount64 >= deadlineMs ? 1 : 0, null);
+    }
+
+    private static CancellationTokenRegistration RegisterInterruptOnCancellation(
+        SqliteConnection conn,
+        CancellationTokenSource timeoutCts)
+    {
+        var handle = conn.Handle!;
+        return timeoutCts.Token.Register(() =>
+        {
+            try { raw.sqlite3_interrupt(handle); } catch { }
+        });
+    }
+
+    private static void RemoveQueryGuards(SqliteConnection conn)
+    {
+        var handle = conn.Handle!;
+        try { raw.sqlite3_progress_handler(handle, 0, null, null); } catch { }
+        try { raw.sqlite3_set_authorizer(handle, (strdelegate_authorizer?)null, null); } catch { }
+    }
+
+    private SqlQueryResult ReadQueryResult(
+        SqliteConnection conn,
+        string sql,
+        int clampedMaxRows,
+        TimeSpan effectiveTimeout,
+        long deadlineMs,
+        CancellationTokenSource timeoutCts,
+        CancellationToken cancellationToken)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = sql;
+        cmd.CommandTimeout = Math.Max(1, (int)Math.Ceiling(effectiveTimeout.TotalSeconds));
+
+        using var reader = cmd.ExecuteReader();
+        var columns = BuildUniqueColumnNames(reader);
+        var rows = ReadRows(
+            reader, columns, clampedMaxRows, effectiveTimeout, deadlineMs, timeoutCts, cancellationToken, out var truncated);
+        return new SqlQueryResult(columns, rows, rows.Count, truncated);
+    }
+
+    private static List<string> BuildUniqueColumnNames(DbDataReader reader)
+    {
+        // Deduplicate column names upfront so result.Columns and each row's keys match 1:1 without overwrites.
+        var columns = new List<string>(reader.FieldCount);
+        var usedColumnNames = new HashSet<string>(StringComparer.Ordinal);
+        for (var i = 0; i < reader.FieldCount; i++)
+        {
+            var baseName = reader.GetName(i);
+            var candidate = baseName;
+            var suffix = 1;
+            while (!usedColumnNames.Add(candidate))
+            {
+                candidate = $"{baseName}_{suffix++}";
+            }
+            columns.Add(candidate);
+        }
+        return columns;
+    }
+
+    private static List<IReadOnlyDictionary<string, object?>> ReadRows(
+        DbDataReader reader,
+        List<string> columns,
+        int clampedMaxRows,
+        TimeSpan effectiveTimeout,
+        long deadlineMs,
+        CancellationTokenSource timeoutCts,
+        CancellationToken cancellationToken,
+        out bool truncated)
+    {
+        var rows = new List<IReadOnlyDictionary<string, object?>>();
+        truncated = false;
+        long totalPayloadBytes = 0;
+
+        while (reader.Read())
+        {
+            if (cancellationToken.IsCancellationRequested)
+            {
+                throw new OperationCanceledException("SQL query was cancelled.", cancellationToken);
+            }
+            if (timeoutCts.IsCancellationRequested || Environment.TickCount64 >= deadlineMs)
+            {
+                throw new TimeoutException($"SQL query exceeded the {effectiveTimeout.TotalSeconds:0.#}s execution time limit.");
+            }
+
+            if (rows.Count >= clampedMaxRows)
+            {
+                truncated = true;
+                break;
+            }
+
+            rows.Add(ReadCurrentRow(reader, columns, ref totalPayloadBytes));
+        }
+
+        return rows;
+    }
+
+    private static IReadOnlyDictionary<string, object?> ReadCurrentRow(
+        DbDataReader reader,
+        List<string> columns,
+        ref long totalPayloadBytes)
+    {
+        const long MaxTotalResultBytes = 4L * 1024 * 1024;
+        var row = new Dictionary<string, object?>(reader.FieldCount, StringComparer.Ordinal);
+        for (var i = 0; i < reader.FieldCount; i++)
+        {
+            if (reader.IsDBNull(i))
+            {
+                row[columns[i]] = null;
+                continue;
+            }
+
+            var value = reader.GetValue(i);
+            if (value is double d && !double.IsFinite(d))
+            {
+                value = null;
+            }
+            else if (value is float f && !float.IsFinite(f))
+            {
+                value = null;
+            }
+            totalPayloadBytes += value switch
+            {
+                string s => s.Length,
+                byte[] bytes => bytes.Length,
+                _ => 16
+            };
+            if (totalPayloadBytes > MaxTotalResultBytes)
+            {
+                throw new InvalidOperationException(
+                    $"SQL query result exceeded maximum allowed payload size ({MaxTotalResultBytes / (1024 * 1024)} MB). Narrow your SELECT expressions or LIMIT.");
+            }
+
+            row[columns[i]] = value;
+        }
+        return row;
     }
 
     private CachedProjection AcquireProjection(
@@ -743,33 +861,59 @@ public sealed class GraphSqlQueryEngine : IDisposable
             return;
         }
 
+        if (TryAppendSimpleValue(sb, value, depth, seen))
+        {
+            return;
+        }
+
+        if (value is DateTime or DateTimeOffset or TimeSpan or Guid or decimal)
+        {
+            sb.Append(Convert.ToString(value, CultureInfo.InvariantCulture));
+            return;
+        }
+
+        AppendComplexValue(sb, value, depth, seen);
+    }
+
+    private static bool TryAppendSimpleValue(
+        StringBuilder sb,
+        object value,
+        int depth,
+        HashSet<object> seen)
+    {
         switch (value)
         {
             case string s:
                 AppendQuotedString(sb, s);
-                return;
+                return true;
             case char c:
                 sb.Append('\'').Append(c).Append('\'');
-                return;
+                return true;
             case bool b:
                 sb.Append(b ? "true" : "false");
-                return;
+                return true;
             case Enum e:
                 sb.Append(e.GetType().FullName).Append('.').Append(e);
-                return;
+                return true;
             case Type t:
                 sb.Append(t.FullName);
-                return;
+                return true;
             case Delegate d:
                 AppendMethodIdentity(sb, d.Method);
                 sb.Append("->");
                 AppendStableValue(sb, d.Target, depth + 1, seen);
-                return;
-            case DateTime or DateTimeOffset or TimeSpan or Guid or decimal:
-                sb.Append(Convert.ToString(value, CultureInfo.InvariantCulture));
-                return;
+                return true;
+            default:
+                return false;
         }
+    }
 
+    private static void AppendComplexValue(
+        StringBuilder sb,
+        object value,
+        int depth,
+        HashSet<object> seen)
+    {
         var valueType = value.GetType();
         if (valueType.IsPrimitive || valueType.IsEnum)
         {
@@ -783,94 +927,121 @@ public sealed class GraphSqlQueryEngine : IDisposable
             return;
         }
 
-        if (!valueType.IsValueType)
+        if (valueType.IsValueType)
         {
-            if (!seen.Add(value))
-            {
-                sb.Append("<cycle>");
-                return;
-            }
-
-            try
-            {
-                if (value is IDictionary dictionary)
-                {
-                    var dictionaryEntries = new List<(object? Key, object? Value)>();
-                    var enumerator = dictionary.GetEnumerator();
-                    while (enumerator.MoveNext())
-                    {
-                        dictionaryEntries.Add((enumerator.Key, enumerator.Value));
-                    }
-                    AppendDictionary(sb, dictionaryEntries, depth, seen);
-                    AppendComparerIdentity(sb, value, valueType, depth, seen);
-                    return;
-                }
-
-                if (IsReadOnlyDictionary(valueType))
-                {
-                    var entries = new List<(object? Key, object? Value)>();
-                    foreach (var entry in (IEnumerable)value)
-                    {
-                        var entryType = entry?.GetType();
-                        if (entryType is not null &&
-                            entryType.IsGenericType &&
-                            entryType.GetGenericTypeDefinition() == typeof(KeyValuePair<,>))
-                        {
-                            entries.Add((
-                                entryType.GetProperty("Key")?.GetValue(entry),
-                                entryType.GetProperty("Value")?.GetValue(entry)));
-                        }
-                    }
-                    AppendDictionary(sb, entries, depth, seen);
-                    AppendComparerIdentity(sb, value, valueType, depth, seen);
-                    return;
-                }
-
-                if (value is IEnumerable enumerable)
-                {
-                    sb.Append('[');
-                    var first = true;
-                    var count = 0;
-                    foreach (var item in enumerable)
-                    {
-                        if (count++ >= 256)
-                        {
-                            sb.Append(",<truncated>");
-                            break;
-                        }
-                        if (!first)
-                        {
-                            sb.Append(',');
-                        }
-                        first = false;
-                        AppendStableValue(sb, item, depth + 1, seen);
-                    }
-                    sb.Append(']');
-                    AppendComparerIdentity(sb, value, valueType, depth, seen);
-                    return;
-                }
-
-                var toStringMethod = valueType.GetMethod(nameof(ToString), Type.EmptyTypes);
-                if (toStringMethod?.DeclaringType is not null &&
-                    toStringMethod.DeclaringType != typeof(object) &&
-                    toStringMethod.DeclaringType != typeof(ValueType))
-                {
-                    sb.Append(valueType.FullName)
-                        .Append(':')
-                        .Append(Convert.ToString(value, CultureInfo.InvariantCulture));
-                    return;
-                }
-
-                AppendFields(sb, value, valueType, depth, seen);
-                return;
-            }
-            finally
-            {
-                seen.Remove(value);
-            }
+            AppendFields(sb, value, valueType, depth, seen);
+            return;
         }
 
-        AppendFields(sb, value, valueType, depth, seen);
+        if (!seen.Add(value))
+        {
+            sb.Append("<cycle>");
+            return;
+        }
+
+        try
+        {
+            if (TryAppendDictionaryValue(sb, value, valueType, depth, seen)) return;
+            if (TryAppendEnumerableValue(sb, value, valueType, depth, seen)) return;
+            if (TryAppendCustomToString(sb, value, valueType)) return;
+            AppendFields(sb, value, valueType, depth, seen);
+        }
+        finally
+        {
+            seen.Remove(value);
+        }
+    }
+
+    private static bool TryAppendDictionaryValue(
+        StringBuilder sb,
+        object value,
+        Type valueType,
+        int depth,
+        HashSet<object> seen)
+    {
+        if (value is IDictionary dictionary)
+        {
+            var dictionaryEntries = new List<(object? Key, object? Value)>();
+            var enumerator = dictionary.GetEnumerator();
+            while (enumerator.MoveNext())
+            {
+                dictionaryEntries.Add((enumerator.Key, enumerator.Value));
+            }
+            AppendDictionary(sb, dictionaryEntries, depth, seen);
+            AppendComparerIdentity(sb, value, valueType, depth, seen);
+            return true;
+        }
+
+        if (!IsReadOnlyDictionary(valueType))
+        {
+            return false;
+        }
+
+        var entries = new List<(object? Key, object? Value)>();
+        foreach (var entry in (IEnumerable)value)
+        {
+            var entryType = entry?.GetType();
+            if (entryType is not null &&
+                entryType.IsGenericType &&
+                entryType.GetGenericTypeDefinition() == typeof(KeyValuePair<,>))
+            {
+                entries.Add((
+                    entryType.GetProperty("Key")?.GetValue(entry),
+                    entryType.GetProperty("Value")?.GetValue(entry)));
+            }
+        }
+        AppendDictionary(sb, entries, depth, seen);
+        AppendComparerIdentity(sb, value, valueType, depth, seen);
+        return true;
+    }
+
+    private static bool TryAppendEnumerableValue(
+        StringBuilder sb,
+        object value,
+        Type valueType,
+        int depth,
+        HashSet<object> seen)
+    {
+        if (value is not IEnumerable enumerable)
+        {
+            return false;
+        }
+
+        sb.Append('[');
+        var first = true;
+        var count = 0;
+        foreach (var item in enumerable)
+        {
+            if (count++ >= 256)
+            {
+                sb.Append(",<truncated>");
+                break;
+            }
+            if (!first)
+            {
+                sb.Append(',');
+            }
+            first = false;
+            AppendStableValue(sb, item, depth + 1, seen);
+        }
+        sb.Append(']');
+        AppendComparerIdentity(sb, value, valueType, depth, seen);
+        return true;
+    }
+
+    private static bool TryAppendCustomToString(StringBuilder sb, object value, Type valueType)
+    {
+        var toStringMethod = valueType.GetMethod(nameof(ToString), Type.EmptyTypes);
+        if (toStringMethod?.DeclaringType is not null &&
+            toStringMethod.DeclaringType != typeof(object) &&
+            toStringMethod.DeclaringType != typeof(ValueType))
+        {
+            sb.Append(valueType.FullName)
+                .Append(':')
+                .Append(Convert.ToString(value, CultureInfo.InvariantCulture));
+            return true;
+        }
+        return false;
     }
 
     private static void AppendFields(
@@ -1121,7 +1292,12 @@ public sealed class GraphSqlQueryEngine : IDisposable
             throw new InvalidOperationException("Only a single read-only SQL statement is allowed.");
         }
 
-        var first = tokens[0];
+        ValidateFirstSqlToken(tokens[0], sql);
+        ValidateForbiddenSqlTokens(tokens);
+    }
+
+    private static void ValidateFirstSqlToken(string first, string sql)
+    {
         if (!first.Equals("SELECT", StringComparison.OrdinalIgnoreCase) &&
             !first.Equals("WITH", StringComparison.OrdinalIgnoreCase) &&
             !first.Equals("EXPLAIN", StringComparison.OrdinalIgnoreCase))
@@ -1132,19 +1308,17 @@ public sealed class GraphSqlQueryEngine : IDisposable
             }
             throw new ArgumentException($"Invalid SQL syntax: queries must start with SELECT, WITH, or EXPLAIN (got '{first}'). Did you mean SELECT?", nameof(sql));
         }
+    }
 
+    private static void ValidateForbiddenSqlTokens(List<string> tokens)
+    {
         for (var idx = 0; idx < tokens.Count; idx++)
         {
             var token = tokens[idx];
             var isAliasAfterAs = idx > 0 && tokens[idx - 1].Equals("AS", StringComparison.OrdinalIgnoreCase);
             if (!isAliasAfterAs && ForbiddenKeywords.Contains(token))
             {
-                if (token.Equals("PRAGMA", StringComparison.OrdinalIgnoreCase))
-                {
-                    throw new InvalidOperationException(
-                        "PRAGMA is forbidden in read-only queries. Query 'SELECT * FROM schema_info' or pass includeSchema: true (CLI: --schema) to inspect tables and columns.");
-                }
-                throw new InvalidOperationException($"Forbidden SQL keyword '{token}' in read-only query.");
+                ThrowForbiddenKeyword(token);
             }
 
             if (token.StartsWith("pragma_", StringComparison.OrdinalIgnoreCase))
@@ -1158,6 +1332,16 @@ public sealed class GraphSqlQueryEngine : IDisposable
                 throw new InvalidOperationException($"Forbidden SQL function '{token}' in read-only query.");
             }
         }
+    }
+
+    private static void ThrowForbiddenKeyword(string token)
+    {
+        if (token.Equals("PRAGMA", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException(
+                "PRAGMA is forbidden in read-only queries. Query 'SELECT * FROM schema_info' or pass includeSchema: true (CLI: --schema) to inspect tables and columns.");
+        }
+        throw new InvalidOperationException($"Forbidden SQL keyword '{token}' in read-only query.");
     }
 
     private static List<string> TokenizeSqlOutsideLiterals(string sql, out bool hasMultipleStatements)
@@ -1177,80 +1361,18 @@ public sealed class GraphSqlQueryEngine : IDisposable
                 continue;
             }
 
-            // Line comment --
-            if (ch == '-' && i + 1 < sql.Length && sql[i + 1] == '-')
+            if (TryConsumeSqlComment(sql, ref i, out var commentError))
             {
-                i += 2;
-                while (i < sql.Length && sql[i] != '\n') i++;
-                continue;
-            }
-
-            // Block comment /* ... */
-            if (ch == '/' && i + 1 < sql.Length && sql[i + 1] == '*')
-            {
-                i += 2;
-                var closed = false;
-                while (i + 1 < sql.Length)
+                if (commentError is not null)
                 {
-                    if (sql[i] == '*' && sql[i + 1] == '/')
-                    {
-                        i += 2;
-                        closed = true;
-                        break;
-                    }
-                    i++;
-                }
-                if (!closed)
-                {
-                    throw new InvalidOperationException("Unterminated block comment in SQL query.");
+                    throw new InvalidOperationException(commentError);
                 }
                 continue;
             }
 
-            // Single-quoted string literal ('...')
-            if (ch == '\'')
+            if (TryConsumeQuotedSqlToken(sql, ch, ref i))
             {
                 if (sawSemicolon) hasMultipleStatements = true;
-                i = ConsumeQuoted(sql, i, '\'');
-                continue;
-            }
-
-            // Double-quoted identifier ("...")
-            if (ch == '"')
-            {
-                if (sawSemicolon) hasMultipleStatements = true;
-                i = ConsumeQuoted(sql, i, '"');
-                continue;
-            }
-
-            // Backtick-quoted identifier (`...`)
-            if (ch == '`')
-            {
-                if (sawSemicolon) hasMultipleStatements = true;
-                i = ConsumeQuoted(sql, i, '`');
-                continue;
-            }
-
-            // Bracket-quoted identifier ([...])
-            if (ch == '[')
-            {
-                if (sawSemicolon) hasMultipleStatements = true;
-                i++;
-                var closed = false;
-                while (i < sql.Length)
-                {
-                    if (sql[i] == ']')
-                    {
-                        i++;
-                        closed = true;
-                        break;
-                    }
-                    i++;
-                }
-                if (!closed)
-                {
-                    throw new InvalidOperationException("Unterminated bracket-quoted identifier in SQL query.");
-                }
                 continue;
             }
 
@@ -1269,7 +1391,7 @@ public sealed class GraphSqlQueryEngine : IDisposable
             if (char.IsLetter(ch) || ch == '_')
             {
                 var start = i;
-                while (i < sql.Length && (char.IsLetterOrDigit(sql[i]) || sql[i] == '_')) i++;
+                i = ReadSqlIdentifierEnd(sql, i);
                 tokens.Add(sql[start..i]);
                 continue;
             }
@@ -1278,6 +1400,87 @@ public sealed class GraphSqlQueryEngine : IDisposable
         }
 
         return tokens;
+    }
+
+    private static bool TryConsumeSqlComment(string sql, ref int i, out string? errorMessage)
+    {
+        errorMessage = null;
+        if (IsLineCommentStart(sql, i))
+        {
+            i = SkipLineComment(sql, i);
+            return true;
+        }
+
+        if (!IsBlockCommentStart(sql, i))
+        {
+            return false;
+        }
+
+        i += 2;
+        var closed = false;
+        while (i + 1 < sql.Length)
+        {
+            if (sql[i] == '*' && sql[i + 1] == '/')
+            {
+                i += 2;
+                closed = true;
+                break;
+            }
+            i++;
+        }
+        if (!closed)
+        {
+            errorMessage = "Unterminated block comment in SQL query.";
+        }
+        return true;
+    }
+
+    private static bool TryConsumeQuotedSqlToken(string sql, char ch, ref int i)
+    {
+        switch (ch)
+        {
+            case '\'':
+            case '"':
+            case '`':
+                i = ConsumeQuoted(sql, i, ch);
+                return true;
+            case '[':
+                i = ConsumeBracketQuotedIdentifier(sql, i);
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private static int ConsumeBracketQuotedIdentifier(string sql, int start)
+    {
+        var i = start + 1;
+        var closed = false;
+        while (i < sql.Length)
+        {
+            if (sql[i] == ']')
+            {
+                i++;
+                closed = true;
+                break;
+            }
+            i++;
+        }
+        if (!closed)
+        {
+            throw new InvalidOperationException("Unterminated bracket-quoted identifier in SQL query.");
+        }
+        return i;
+    }
+
+    private static int ReadSqlIdentifierEnd(string sql, int start)
+    {
+        var i = start + 1;
+        while (i < sql.Length && (char.IsLetterOrDigit(sql[i]) || sql[i] == '_'))
+        {
+            i++;
+        }
+        return i;
     }
 
     private static int ConsumeQuoted(string sql, int start, char quote)

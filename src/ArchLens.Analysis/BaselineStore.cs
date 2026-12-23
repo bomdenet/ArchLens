@@ -73,17 +73,47 @@ public static class BaselineStore
 
         var json = File.ReadAllText(fullPath);
         ValidateRawBaselineJson(json, fullPath, rejectExtraTopLevelKeys: false);
-        BaselineDocument dto;
+        var dto = DeserializeBaselineDocument(json, fullPath);
+        ValidateBaselineDocument(dto, fullPath);
+
+        var graph = new CodeGraph(
+            rootPath: dto.RootPath ?? string.Empty,
+            nodes: dto.Nodes!,
+            edges: dto.Edges!,
+            projects: dto.Projects!,
+            diagnostics: [],
+            diRegistrations: dto.DiRegistrations ?? [],
+            analyzerDiagnostics: dto.AnalyzerDiagnostics ?? [],
+            loadStatus: dto.LoadStatus,
+            excludedTestProjectCount: dto.ExcludedTestProjectCount,
+            methodsIncluded: dto.MethodsIncluded,
+            externalDependencies: dto.ExternalDependencies);
+
+        return new ArchitectureSnapshot(
+            SnapshotId: dto.SnapshotId,
+            TargetPath: dto.TargetPath,
+            CapturedAt: dto.CapturedAt,
+            Graph: graph)
+        {
+            RuleConfigurationFingerprint = dto.RuleConfigurationFingerprint
+        };
+    }
+
+    private static BaselineDocument DeserializeBaselineDocument(string json, string fullPath)
+    {
         try
         {
-            dto = JsonSerializer.Deserialize<BaselineDocument>(json, JsonOptions)
+            return JsonSerializer.Deserialize<BaselineDocument>(json, JsonOptions)
                 ?? throw new InvalidDataException($"Baseline file '{fullPath}' is empty or invalid.");
         }
         catch (JsonException ex)
         {
             throw new InvalidDataException($"Invalid baseline JSON in '{fullPath}': {ex.Message}", ex);
         }
+    }
 
+    private static void ValidateBaselineDocument(BaselineDocument dto, string fullPath)
+    {
         if (dto.Version != 1)
         {
             throw new InvalidDataException($"Unsupported baseline version '{dto.Version}' in '{fullPath}' (expected version 1).");
@@ -104,22 +134,36 @@ public static class BaselineStore
             throw new InvalidDataException($"Baseline file '{fullPath}' is missing required graph fields (nodes, edges, projects).");
         }
 
-        if (dto.Nodes.Any(n => n is null) ||
-            dto.Edges.Any(e => e is null) ||
-            dto.Projects.Any(p => p is null) ||
-            (dto.DiRegistrations is not null && dto.DiRegistrations.Any(r => r is null)) ||
-            (dto.AnalyzerDiagnostics is not null && dto.AnalyzerDiagnostics.Any(d => d is null)))
-        {
-            throw new InvalidDataException($"Invalid baseline JSON in '{fullPath}': graph arrays must not contain null entries.");
-        }
+        ValidateNoNullBaselineEntries(dto, fullPath);
 
         if (dto.Projects.Any(p => string.IsNullOrWhiteSpace(p.Name)))
         {
             throw new InvalidDataException($"Invalid baseline JSON in '{fullPath}': every project entry must define a non-empty 'name'.");
         }
 
+        var nodeIds = ValidateBaselineNodes(dto, fullPath);
+        ValidateBaselineEdges(dto, fullPath, nodeIds);
+        ValidateBaselineDiRegistrations(dto, fullPath);
+        ValidateBaselineAnalyzerDiagnostics(dto, fullPath);
+        ValidateBaselineExternalDependencies(dto, fullPath, nodeIds);
+    }
+
+    private static void ValidateNoNullBaselineEntries(BaselineDocument dto, string fullPath)
+    {
+        if (dto.Nodes!.Any(n => n is null) ||
+            dto.Edges!.Any(e => e is null) ||
+            dto.Projects!.Any(p => p is null) ||
+            (dto.DiRegistrations is not null && dto.DiRegistrations.Any(r => r is null)) ||
+            (dto.AnalyzerDiagnostics is not null && dto.AnalyzerDiagnostics.Any(d => d is null)))
+        {
+            throw new InvalidDataException($"Invalid baseline JSON in '{fullPath}': graph arrays must not contain null entries.");
+        }
+    }
+
+    private static HashSet<string> ValidateBaselineNodes(BaselineDocument dto, string fullPath)
+    {
         var nodeIds = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var n in dto.Nodes)
+        foreach (var n in dto.Nodes!)
         {
             if (string.IsNullOrWhiteSpace(n.Id) || string.IsNullOrWhiteSpace(n.Name) || string.IsNullOrWhiteSpace(n.FullName) || n.ProjectName is null)
             {
@@ -134,8 +178,12 @@ public static class BaselineStore
                 throw new InvalidDataException($"Invalid baseline JSON in '{fullPath}': duplicate node id '{n.Id}'.");
             }
         }
+        return nodeIds;
+    }
 
-        foreach (var e in dto.Edges)
+    private static void ValidateBaselineEdges(BaselineDocument dto, string fullPath, HashSet<string> nodeIds)
+    {
+        foreach (var e in dto.Edges!)
         {
             if (string.IsNullOrWhiteSpace(e.FromId) || string.IsNullOrWhiteSpace(e.ToId))
             {
@@ -150,19 +198,28 @@ public static class BaselineStore
                 throw new InvalidDataException($"Invalid baseline JSON in '{fullPath}': edge '{e.FromId}' -> '{e.ToId}' references a node ID not present in 'nodes'.");
             }
         }
+    }
 
+    private static void ValidateBaselineDiRegistrations(BaselineDocument dto, string fullPath)
+    {
         if (dto.DiRegistrations is not null &&
             dto.DiRegistrations.Any(r => string.IsNullOrWhiteSpace(r.ServiceTypeId) || string.IsNullOrWhiteSpace(r.ImplementationTypeId)))
         {
             throw new InvalidDataException($"Invalid baseline JSON in '{fullPath}': every diRegistration entry must define non-empty 'serviceTypeId' and 'implementationTypeId'.");
         }
+    }
 
+    private static void ValidateBaselineAnalyzerDiagnostics(BaselineDocument dto, string fullPath)
+    {
         if (dto.AnalyzerDiagnostics is not null &&
             dto.AnalyzerDiagnostics.Any(d => string.IsNullOrWhiteSpace(d.Id) || d.Message is null))
         {
             throw new InvalidDataException($"Invalid baseline JSON in '{fullPath}': every analyzerDiagnostic entry must define non-empty 'id' and 'message'.");
         }
+    }
 
+    private static void ValidateBaselineExternalDependencies(BaselineDocument dto, string fullPath, HashSet<string> nodeIds)
+    {
         if (dto.ExternalDependencies is not null)
         {
             foreach (var dependency in dto.ExternalDependencies)
@@ -183,28 +240,6 @@ public static class BaselineStore
                 }
             }
         }
-
-        var graph = new CodeGraph(
-            rootPath: dto.RootPath ?? string.Empty,
-            nodes: dto.Nodes,
-            edges: dto.Edges,
-            projects: dto.Projects,
-            diagnostics: [],
-            diRegistrations: dto.DiRegistrations ?? [],
-            analyzerDiagnostics: dto.AnalyzerDiagnostics ?? [],
-            loadStatus: dto.LoadStatus,
-            excludedTestProjectCount: dto.ExcludedTestProjectCount,
-            methodsIncluded: dto.MethodsIncluded,
-            externalDependencies: dto.ExternalDependencies);
-
-        return new ArchitectureSnapshot(
-            SnapshotId: dto.SnapshotId,
-            TargetPath: dto.TargetPath,
-            CapturedAt: dto.CapturedAt,
-            Graph: graph)
-        {
-            RuleConfigurationFingerprint = dto.RuleConfigurationFingerprint
-        };
     }
 
     public static string? DiscoverBaselineFile(string targetPath)
@@ -235,6 +270,22 @@ public static class BaselineStore
     public static string? GetScopeMismatchWarning(ArchitectureSnapshot baseline, ArchitectureSnapshot current)
     {
         var warnings = new List<string>();
+        AddProjectScopeWarnings(warnings, baseline, current);
+        AddTestInclusionWarning(warnings, baseline, current);
+        AddMethodInclusionWarning(warnings, baseline, current);
+        AddLoadStatusWarnings(warnings, baseline, current);
+        AddTargetFrameworkWarning(warnings, baseline, current);
+
+        return warnings.Count > 0
+            ? $"Warning: {string.Join("; ", warnings)}; deltas may not be directly comparable."
+            : null;
+    }
+
+    private static void AddProjectScopeWarnings(
+        List<string> warnings,
+        ArchitectureSnapshot baseline,
+        ArchitectureSnapshot current)
+    {
         var baseProjects = baseline.Graph.Projects.Select(p => p.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var currProjects = current.Graph.Projects.Select(p => p.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
         if (baseProjects.Count > 0 && currProjects.Count > 0 && !baseProjects.Overlaps(currProjects))
@@ -246,23 +297,43 @@ public static class BaselineStore
         {
             warnings.Add($"target scope differs (baseline target '{baseline.TargetPath}' covers {baseProjects.Count} project(s), current target '{current.TargetPath}' covers {currProjects.Count} project(s))");
         }
+    }
 
-        var baseHasTests = baseline.Graph.GetNodes(NodeKind.Project)
-            .Any(p => EntryPointDetectors.HasMetadataFlag(p, MetadataKeys.IsTestProject) || EntryPointDetectors.HasMetadataFlag(p, MetadataKeys.IsTestSupportProject));
-        var currHasTests = current.Graph.GetNodes(NodeKind.Project)
-            .Any(p => EntryPointDetectors.HasMetadataFlag(p, MetadataKeys.IsTestProject) || EntryPointDetectors.HasMetadataFlag(p, MetadataKeys.IsTestSupportProject));
+    private static void AddTestInclusionWarning(
+        List<string> warnings,
+        ArchitectureSnapshot baseline,
+        ArchitectureSnapshot current)
+    {
+        var baseHasTests = HasIncludedTestProjects(baseline.Graph);
+        var currHasTests = HasIncludedTestProjects(current.Graph);
         if (baseHasTests != currHasTests ||
             (baseline.Graph.ExcludedTestProjectCount > 0 && current.Graph.ExcludedTestProjectCount == 0 && currHasTests) ||
             (current.Graph.ExcludedTestProjectCount > 0 && baseline.Graph.ExcludedTestProjectCount == 0 && baseHasTests))
         {
             warnings.Add($"test-project inclusion differs (baseline includeTests={baseHasTests.ToString().ToLowerInvariant()}, current includeTests={currHasTests.ToString().ToLowerInvariant()})");
         }
+    }
 
+    private static bool HasIncludedTestProjects(CodeGraph graph) =>
+        graph.GetNodes(NodeKind.Project)
+            .Any(p => EntryPointDetectors.HasMetadataFlag(p, MetadataKeys.IsTestProject) || EntryPointDetectors.HasMetadataFlag(p, MetadataKeys.IsTestSupportProject));
+
+    private static void AddMethodInclusionWarning(
+        List<string> warnings,
+        ArchitectureSnapshot baseline,
+        ArchitectureSnapshot current)
+    {
         if (baseline.Graph.MethodsIncluded != current.Graph.MethodsIncluded)
         {
             warnings.Add($"method-level extraction differs (baseline includeMethods={baseline.Graph.MethodsIncluded.ToString().ToLowerInvariant()}, current includeMethods={current.Graph.MethodsIncluded.ToString().ToLowerInvariant()})");
         }
+    }
 
+    private static void AddLoadStatusWarnings(
+        List<string> warnings,
+        ArchitectureSnapshot baseline,
+        ArchitectureSnapshot current)
+    {
         var baseBackend = baseline.Graph.LoadStatus?.Backend;
         var currBackend = current.Graph.LoadStatus?.Backend;
         if (!string.IsNullOrWhiteSpace(baseBackend) && !string.IsNullOrWhiteSpace(currBackend) &&
@@ -279,7 +350,13 @@ public static class BaselineStore
         {
             warnings.Add($"current snapshot was captured from a degraded workspace ({currDegraded.ProjectsLoaded}/{currDegraded.ProjectsExpected} projects loaded cleanly)");
         }
+    }
 
+    private static void AddTargetFrameworkWarning(
+        List<string> warnings,
+        ArchitectureSnapshot baseline,
+        ArchitectureSnapshot current)
+    {
         var baseTfms = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var p in baseline.Graph.Projects)
         {
@@ -299,10 +376,6 @@ public static class BaselineStore
         {
             warnings.Add($"targetFramework differs ({string.Join(", ", tfmMismatches)})");
         }
-
-        return warnings.Count > 0
-            ? $"Warning: {string.Join("; ", warnings)}; deltas may not be directly comparable."
-            : null;
     }
 
     private static readonly HashSet<string> AllowedBaselineTopLevelKeys = new(StringComparer.OrdinalIgnoreCase)
@@ -316,66 +389,57 @@ public static class BaselineStore
     private static void ValidateRawBaselineJson(string json, string fullPath, bool rejectExtraTopLevelKeys)
     {
         ValidateNoDuplicateJsonKeys(json, fullPath);
+        using var doc = ParseBaselineJsonDocument(json, fullPath);
+        var root = doc.RootElement;
 
-        JsonDocument doc;
+        if (root.ValueKind != JsonValueKind.Object)
+        {
+            throw new InvalidDataException($"Invalid baseline JSON in '{fullPath}': root element must be a JSON object.");
+        }
+
+        if (rejectExtraTopLevelKeys)
+        {
+            ValidateAllowedTopLevelKeys(root, fullPath);
+        }
+
+        ValidateArrayEntriesHaveKind(root, "nodes", "node", fullPath);
+        ValidateArrayEntriesHaveKind(root, "edges", "edge", fullPath);
+        ValidateArrayEntriesHaveKind(root, "externalDependencies", "externalDependency", fullPath);
+    }
+
+    private static JsonDocument ParseBaselineJsonDocument(string json, string fullPath)
+    {
         try
         {
-            doc = JsonDocument.Parse(json);
+            return JsonDocument.Parse(json);
         }
         catch (JsonException ex)
         {
             throw new InvalidDataException($"Invalid baseline JSON in '{fullPath}': {ex.Message}", ex);
         }
+    }
 
-        using (doc)
+    private static void ValidateAllowedTopLevelKeys(JsonElement root, string fullPath)
+    {
+        foreach (var prop in root.EnumerateObject())
         {
-            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            if (!AllowedBaselineTopLevelKeys.Contains(prop.Name))
             {
-                throw new InvalidDataException($"Invalid baseline JSON in '{fullPath}': root element must be a JSON object.");
+                throw new InvalidDataException($"File '{fullPath}' contains non-baseline property '{prop.Name}'.");
             }
+        }
+    }
 
-            if (rejectExtraTopLevelKeys)
+    private static void ValidateArrayEntriesHaveKind(JsonElement root, string propertyName, string entryName, string fullPath)
+    {
+        if (TryGetPropertyCaseInsensitive(root, propertyName, out var array) &&
+            array.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in array.EnumerateArray())
             {
-                foreach (var prop in doc.RootElement.EnumerateObject())
+                if (item.ValueKind == JsonValueKind.Object && !TryGetPropertyCaseInsensitive(item, "kind", out _))
                 {
-                    if (!AllowedBaselineTopLevelKeys.Contains(prop.Name))
-                    {
-                        throw new InvalidDataException($"File '{fullPath}' contains non-baseline property '{prop.Name}'.");
-                    }
-                }
-            }
-
-            if (TryGetPropertyCaseInsensitive(doc.RootElement, "nodes", out var nodesEl) && nodesEl.ValueKind == JsonValueKind.Array)
-            {
-                foreach (var item in nodesEl.EnumerateArray())
-                {
-                    if (item.ValueKind == JsonValueKind.Object && !TryGetPropertyCaseInsensitive(item, "kind", out _))
-                    {
-                        throw new InvalidDataException($"Invalid baseline JSON in '{fullPath}': every node entry must explicitly specify 'kind'.");
-                    }
-                }
-            }
-
-            if (TryGetPropertyCaseInsensitive(doc.RootElement, "edges", out var edgesEl) && edgesEl.ValueKind == JsonValueKind.Array)
-            {
-                foreach (var item in edgesEl.EnumerateArray())
-                {
-                    if (item.ValueKind == JsonValueKind.Object && !TryGetPropertyCaseInsensitive(item, "kind", out _))
-                    {
-                        throw new InvalidDataException($"Invalid baseline JSON in '{fullPath}': every edge entry must explicitly specify 'kind'.");
-                    }
-                }
-            }
-
-            if (TryGetPropertyCaseInsensitive(doc.RootElement, "externalDependencies", out var externalDepsEl) &&
-                externalDepsEl.ValueKind == JsonValueKind.Array)
-            {
-                foreach (var item in externalDepsEl.EnumerateArray())
-                {
-                    if (item.ValueKind == JsonValueKind.Object && !TryGetPropertyCaseInsensitive(item, "kind", out _))
-                    {
-                        throw new InvalidDataException($"Invalid baseline JSON in '{fullPath}': every externalDependency entry must explicitly specify 'kind'.");
-                    }
+                    throw new InvalidDataException($"Invalid baseline JSON in '{fullPath}': every {entryName} entry must explicitly specify 'kind'.");
                 }
             }
         }

@@ -64,14 +64,7 @@ internal static class MetadataEdgeRecorder
 
     internal static bool IsExternalDependencyCandidate(string sourceId, string targetName, DependencyKind kind)
     {
-        if (string.IsNullOrWhiteSpace(sourceId) ||
-            sourceId.StartsWith("project:", StringComparison.Ordinal) ||
-            string.IsNullOrWhiteSpace(targetName) ||
-            targetName.StartsWith("project:", StringComparison.Ordinal) ||
-            targetName.Contains("::", StringComparison.Ordinal) ||
-            !targetName.Contains('.', StringComparison.Ordinal) ||
-            targetName.StartsWith('<') ||
-            targetName.StartsWith("__", StringComparison.Ordinal))
+        if (IsInvalidDependencyEndpoint(sourceId, targetName))
         {
             return false;
         }
@@ -86,28 +79,40 @@ internal static class MetadataEdgeRecorder
             return false;
         }
 
-        if (IgnoredExternalDelegateNames.Contains(targetName) ||
-            targetName.StartsWith("System.Action", StringComparison.Ordinal) ||
-            targetName.StartsWith("System.Func", StringComparison.Ordinal) ||
-            targetName.StartsWith("System.Predicate", StringComparison.Ordinal) ||
-            targetName.StartsWith("System.Comparison", StringComparison.Ordinal) ||
-            targetName.StartsWith("System.EventHandler", StringComparison.Ordinal) ||
-            targetName.StartsWith("System.Converter", StringComparison.Ordinal) ||
-            (targetName.StartsWith("System.", StringComparison.Ordinal) &&
-             targetName.EndsWith("EventHandler", StringComparison.Ordinal)))
-        {
-            return false;
-        }
+        return !IsIgnoredDelegateOrSystemType(targetName) && !HasIgnoredCompilerPlumbingPrefix(targetName);
+    }
 
+    private static bool IsInvalidDependencyEndpoint(string sourceId, string targetName) =>
+        string.IsNullOrWhiteSpace(sourceId) ||
+        sourceId.StartsWith("project:", StringComparison.Ordinal) ||
+        string.IsNullOrWhiteSpace(targetName) ||
+        targetName.StartsWith("project:", StringComparison.Ordinal) ||
+        targetName.Contains("::", StringComparison.Ordinal) ||
+        !targetName.Contains('.', StringComparison.Ordinal) ||
+        targetName.StartsWith('<') ||
+        targetName.StartsWith("__", StringComparison.Ordinal);
+
+    private static bool IsIgnoredDelegateOrSystemType(string targetName) =>
+        IgnoredExternalDelegateNames.Contains(targetName) ||
+        targetName.StartsWith("System.Action", StringComparison.Ordinal) ||
+        targetName.StartsWith("System.Func", StringComparison.Ordinal) ||
+        targetName.StartsWith("System.Predicate", StringComparison.Ordinal) ||
+        targetName.StartsWith("System.Comparison", StringComparison.Ordinal) ||
+        targetName.StartsWith("System.EventHandler", StringComparison.Ordinal) ||
+        targetName.StartsWith("System.Converter", StringComparison.Ordinal) ||
+        (targetName.StartsWith("System.", StringComparison.Ordinal) &&
+         targetName.EndsWith("EventHandler", StringComparison.Ordinal));
+
+    private static bool HasIgnoredCompilerPlumbingPrefix(string targetName)
+    {
         foreach (var prefix in IgnoredCompilerPlumbingPrefixes)
         {
             if (targetName.StartsWith(prefix, StringComparison.Ordinal))
             {
-                return false;
+                return true;
             }
         }
-
-        return true;
+        return false;
     }
 
 

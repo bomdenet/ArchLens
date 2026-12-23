@@ -27,78 +27,27 @@ internal static class RoslynTargetResolver
 
         try
         {
-            var inputs = new List<string> { csprojPath };
-            inputs.AddRange(CsprojMetadataReader.FindAncestorMsBuildFiles(csprojPath));
-            inputs.AddRange(CsprojMetadataReader.ReadImportedProjectFiles(csprojPath));
-
             var defaultCompileItems = true;
             var includePatterns = new List<string>();
             var removePatterns = new List<string>();
-
             var unknownRemovePattern = false;
-            foreach (var input in inputs.Distinct(PathKeyComparer))
+
+            foreach (var input in EnumerateProjectInputFiles(csprojPath).Distinct(PathKeyComparer))
             {
                 if (!File.Exists(input)) continue;
-                XDocument document;
-                try
-                {
-                    document = XDocument.Load(input);
-                }
-                catch
+                if (!TryLoadDocument(input, out var document))
                 {
                     continue;
                 }
 
-                var isProjectFile = string.Equals(input, csprojPath, PathComparison);
-                foreach (var element in document.Descendants())
-                {
-                    if (element.Name.LocalName.Equals("EnableDefaultCompileItems", StringComparison.OrdinalIgnoreCase) ||
-                        element.Name.LocalName.Equals("EnableDefaultItems", StringComparison.OrdinalIgnoreCase))
-                    {
-                        var raw = element.Value.Trim();
-                        if (raw.Contains("$(", StringComparison.Ordinal) ||
-                            (bool.TryParse(raw, out var enabled) && !enabled))
-                        {
-                            defaultCompileItems = false;
-                        }
-                        continue;
-                    }
-
-                    if (!element.Name.LocalName.Equals("Compile", StringComparison.OrdinalIgnoreCase))
-                    {
-                        continue;
-                    }
-
-                    var include = (string?)element.Attribute("Include");
-                    if (isProjectFile &&
-                        !string.IsNullOrWhiteSpace(include) &&
-                        !HasCondition(element))
-                    {
-                        includePatterns.AddRange(include.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
-                    }
-
-                    var remove = (string?)element.Attribute("Remove");
-                    if (!string.IsNullOrWhiteSpace(remove))
-                    {
-                        var patterns = remove.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-                        if (patterns.Any(p => p.Contains("$(", StringComparison.Ordinal)))
-                        {
-                            unknownRemovePattern = true;
-                        }
-                        removePatterns.AddRange(patterns);
-                    }
-
-                    var exclude = (string?)element.Attribute("Exclude");
-                    if (!string.IsNullOrWhiteSpace(exclude))
-                    {
-                        var patterns = exclude.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-                        if (patterns.Any(p => p.Contains("$(", StringComparison.Ordinal)))
-                        {
-                            unknownRemovePattern = true;
-                        }
-                        removePatterns.AddRange(patterns);
-                    }
-                }
+                ProcessCompileDocument(
+                    document!,
+                    input,
+                    csprojPath,
+                    ref defaultCompileItems,
+                    includePatterns,
+                    removePatterns,
+                    ref unknownRemovePattern);
             }
 
             if (unknownRemovePattern)
@@ -123,6 +72,112 @@ internal static class RoslynTargetResolver
         {
             return false;
         }
+    }
+
+    private static IEnumerable<string> EnumerateProjectInputFiles(string csprojPath)
+    {
+        yield return csprojPath;
+        foreach (var file in CsprojMetadataReader.FindAncestorMsBuildFiles(csprojPath))
+        {
+            yield return file;
+        }
+        foreach (var file in CsprojMetadataReader.ReadImportedProjectFiles(csprojPath))
+        {
+            yield return file;
+        }
+    }
+
+    private static bool TryLoadDocument(string input, out XDocument? document)
+    {
+        try
+        {
+            document = XDocument.Load(input);
+            return true;
+        }
+        catch
+        {
+            document = null;
+            return false;
+        }
+    }
+
+    private static void ProcessCompileDocument(
+        XDocument document,
+        string input,
+        string csprojPath,
+        ref bool defaultCompileItems,
+        List<string> includePatterns,
+        List<string> removePatterns,
+        ref bool unknownRemovePattern)
+    {
+        var isProjectFile = string.Equals(input, csprojPath, PathComparison);
+        foreach (var element in document.Descendants())
+        {
+            if (IsEnableDefaultCompileItemsElement(element))
+            {
+                if (DisablesDefaultCompileItems(element.Value.Trim()))
+                {
+                    defaultCompileItems = false;
+                }
+                continue;
+            }
+
+            if (!element.Name.LocalName.Equals("Compile", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            AddCompileIncludePatterns(element, isProjectFile, includePatterns);
+            AddCompileRemovePatterns(element, removePatterns, ref unknownRemovePattern);
+        }
+    }
+
+    private static bool IsEnableDefaultCompileItemsElement(XElement element) =>
+        element.Name.LocalName.Equals("EnableDefaultCompileItems", StringComparison.OrdinalIgnoreCase) ||
+        element.Name.LocalName.Equals("EnableDefaultItems", StringComparison.OrdinalIgnoreCase);
+
+    private static bool DisablesDefaultCompileItems(string raw) =>
+        raw.Contains("$(", StringComparison.Ordinal) ||
+        (bool.TryParse(raw, out var enabled) && !enabled);
+
+    private static void AddCompileIncludePatterns(
+        XElement element,
+        bool isProjectFile,
+        List<string> includePatterns)
+    {
+        var include = (string?)element.Attribute("Include");
+        if (isProjectFile &&
+            !string.IsNullOrWhiteSpace(include) &&
+            !HasCondition(element))
+        {
+            includePatterns.AddRange(include.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
+        }
+    }
+
+    private static void AddCompileRemovePatterns(
+        XElement element,
+        List<string> removePatterns,
+        ref bool unknownRemovePattern)
+    {
+        AddPatternList((string?)element.Attribute("Remove"), removePatterns, ref unknownRemovePattern);
+        AddPatternList((string?)element.Attribute("Exclude"), removePatterns, ref unknownRemovePattern);
+    }
+
+    private static void AddPatternList(
+        string? rawPatterns,
+        List<string> removePatterns,
+        ref bool unknownRemovePattern)
+    {
+        if (string.IsNullOrWhiteSpace(rawPatterns))
+        {
+            return;
+        }
+        var patterns = rawPatterns.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (patterns.Any(p => p.Contains("$(", StringComparison.Ordinal)))
+        {
+            unknownRemovePattern = true;
+        }
+        removePatterns.AddRange(patterns);
     }
 
     internal static bool HasCondition(XElement element)
@@ -355,12 +410,7 @@ internal static class RoslynTargetResolver
         var fullPath = Path.GetFullPath(targetPath);
         if (File.Exists(fullPath))
         {
-            var ext = Path.GetExtension(fullPath);
-            if (ext.Equals(".dll", StringComparison.OrdinalIgnoreCase) || ext.Equals(".exe", StringComparison.OrdinalIgnoreCase))
-            {
-                throw new NotSupportedException(
-                    $"The Roslyn backend requires C# source files (.slnx, .sln, .csproj, or a source directory), not a compiled binary ('{fullPath}'). Use backend 'auto' or 'il' instead.");
-            }
+            EnsureSupportedFileTarget(fullPath);
             return fullPath;
         }
 
@@ -369,29 +419,9 @@ internal static class RoslynTargetResolver
             throw new FileNotFoundException($"Target path does not exist: '{fullPath}'.", fullPath);
         }
 
-        var slnxFiles = Directory.GetFiles(fullPath, "*.slnx", SearchOption.TopDirectoryOnly)
-            .OrderBy(f => Path.GetFileName(f), StringComparer.OrdinalIgnoreCase)
-            .ToArray();
-        var slnFiles = Directory.GetFiles(fullPath, "*.sln", SearchOption.TopDirectoryOnly)
-            .OrderBy(f => Path.GetFileName(f), StringComparer.OrdinalIgnoreCase)
-            .ToArray();
-        if (slnxFiles.Length > 0 || slnFiles.Length > 0)
+        if (TryResolveSolutionSelection(fullPath, diagnostics, out var chosenSolution))
         {
-            var dirName = Path.GetFileName(Path.TrimEndingDirectorySeparator(fullPath));
-            var preferred = slnxFiles.Length > 0 ? slnxFiles : slnFiles;
-            var chosen = preferred.FirstOrDefault(f =>
-                Path.GetFileNameWithoutExtension(f).Equals(dirName, StringComparison.OrdinalIgnoreCase))
-                ?? preferred[0];
-            var allSolutions = slnxFiles.Concat(slnFiles).ToArray();
-            if (allSolutions.Length > 1)
-            {
-                var others = allSolutions.Where(f => !string.Equals(f, chosen, StringComparison.OrdinalIgnoreCase))
-                    .Select(Path.GetFileName);
-                diagnostics?.Add(new ExtractionDiagnostic(
-                    ExtractionDiagnosticSeverity.Warning,
-                    $"Multiple solution files found in '{fullPath}'; selected '{Path.GetFileName(chosen)}' (ignored: {string.Join(", ", others)}). Pass the explicit solution file path to analyze a different solution."));
-            }
-            return chosen;
+            return chosenSolution;
         }
 
         var csprojs = Directory.GetFiles(fullPath, "*.csproj", SearchOption.TopDirectoryOnly);
@@ -406,6 +436,62 @@ internal static class RoslynTargetResolver
         }
 
         // Fall back to recursive discovery (e.g., passing 'src/' subdirectory)
+        if (TryResolveRecursiveTarget(fullPath) is { } recursiveTarget)
+        {
+            return recursiveTarget;
+        }
+
+        ThrowIfBinaryDirectory(fullPath);
+        throw new FileNotFoundException($"No .slnx, .sln, or .csproj file found in directory '{fullPath}'.", fullPath);
+    }
+
+    private static void EnsureSupportedFileTarget(string fullPath)
+    {
+        var ext = Path.GetExtension(fullPath);
+        if (ext.Equals(".dll", StringComparison.OrdinalIgnoreCase) || ext.Equals(".exe", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new NotSupportedException(
+                $"The Roslyn backend requires C# source files (.slnx, .sln, .csproj, or a source directory), not a compiled binary ('{fullPath}'). Use backend 'auto' or 'il' instead.");
+        }
+    }
+
+    private static bool TryResolveSolutionSelection(
+        string fullPath,
+        List<ExtractionDiagnostic>? diagnostics,
+        out string chosen)
+    {
+        var slnxFiles = Directory.GetFiles(fullPath, "*.slnx", SearchOption.TopDirectoryOnly)
+            .OrderBy(f => Path.GetFileName(f), StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        var slnFiles = Directory.GetFiles(fullPath, "*.sln", SearchOption.TopDirectoryOnly)
+            .OrderBy(f => Path.GetFileName(f), StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        if (slnxFiles.Length == 0 && slnFiles.Length == 0)
+        {
+            chosen = string.Empty;
+            return false;
+        }
+
+        var dirName = Path.GetFileName(Path.TrimEndingDirectorySeparator(fullPath));
+        var preferred = slnxFiles.Length > 0 ? slnxFiles : slnFiles;
+        var selectedSolution = preferred.FirstOrDefault(f =>
+            Path.GetFileNameWithoutExtension(f).Equals(dirName, StringComparison.OrdinalIgnoreCase))
+            ?? preferred[0];
+        chosen = selectedSolution;
+        var allSolutions = slnxFiles.Concat(slnFiles).ToArray();
+        if (allSolutions.Length > 1)
+        {
+            var others = allSolutions.Where(f => !string.Equals(f, selectedSolution, StringComparison.OrdinalIgnoreCase))
+                .Select(Path.GetFileName);
+            diagnostics?.Add(new ExtractionDiagnostic(
+                ExtractionDiagnosticSeverity.Warning,
+                $"Multiple solution files found in '{fullPath}'; selected '{Path.GetFileName(selectedSolution)}' (ignored: {string.Join(", ", others)}). Pass the explicit solution file path to analyze a different solution."));
+        }
+        return true;
+    }
+
+    private static string? TryResolveRecursiveTarget(string fullPath)
+    {
         var nestedSlnx = FindRecursiveSourceFiles(fullPath, "*.slnx");
         if (nestedSlnx.Count == 1) return nestedSlnx[0];
 
@@ -416,14 +502,17 @@ internal static class RoslynTargetResolver
         if (nestedCsprojs.Count == 1) return nestedCsprojs[0];
         if (nestedCsprojs.Count > 1) return fullPath;
 
+        return null;
+    }
+
+    private static void ThrowIfBinaryDirectory(string fullPath)
+    {
         if (Directory.GetFiles(fullPath, "*.dll", SearchOption.TopDirectoryOnly).Length > 0 ||
             Directory.GetFiles(fullPath, "*.exe", SearchOption.TopDirectoryOnly).Length > 0)
         {
             throw new NotSupportedException(
                 $"The Roslyn backend requires C# source files (.slnx, .sln, .csproj, or a source directory), not a compiled binary directory ('{fullPath}'). Use backend 'auto' or 'il' instead.");
         }
-
-        throw new FileNotFoundException($"No .slnx, .sln, or .csproj file found in directory '{fullPath}'.", fullPath);
     }
 
     internal static string? TryFindShallowSourceSolution(string rootDir, List<ExtractionDiagnostic>? diagnostics)

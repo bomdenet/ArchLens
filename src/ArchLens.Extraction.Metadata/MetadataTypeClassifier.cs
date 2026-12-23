@@ -90,54 +90,62 @@ internal static class MetadataTypeClassifier
     {
         var normalized = MakeRelativePath(rootDir, rawDocPath).Replace('\\', '/');
         var name = Path.GetFileNameWithoutExtension(normalized);
-        string relKey;
-
-        string? diskPath = null;
-        try
-        {
-            if (File.Exists(rawDocPath)) diskPath = Path.GetFullPath(rawDocPath);
-            else if (!string.IsNullOrWhiteSpace(rootDir))
-            {
-                var combined = Path.GetFullPath(Path.Combine(rootDir, normalized));
-                if (File.Exists(combined)) diskPath = combined;
-            }
-        }
-        catch { }
-
-        string? projRoot = null;
-        if (diskPath is not null)
-        {
-            var cur = Path.GetDirectoryName(diskPath);
-            for (var depth = 0; depth < 12 && !string.IsNullOrEmpty(cur); depth++)
-            {
-                if (Directory.Exists(cur) && Directory.EnumerateFiles(cur, "*.csproj").Any())
-                {
-                    projRoot = cur;
-                    break;
-                }
-                cur = Path.GetDirectoryName(cur);
-            }
-        }
-
-        if (projRoot is not null && diskPath is not null)
-        {
-            relKey = Path.GetRelativePath(projRoot, diskPath).Replace('\\', '/');
-        }
-        else if (!string.IsNullOrWhiteSpace(assemblyName))
-        {
-            var marker = "/" + assemblyName + "/";
-            var idx = normalized.LastIndexOf(marker, StringComparison.OrdinalIgnoreCase);
-            relKey = idx >= 0 ? normalized[(idx + marker.Length)..] : Path.GetFileName(normalized);
-        }
-        else
-        {
-            relKey = Path.GetFileName(normalized);
-        }
+        var diskPath = TryResolveDiskPath(rawDocPath, normalized, rootDir);
+        var projRoot = FindProjectRoot(diskPath);
+        var relKey = ComputeFileLocalRelativeKey(normalized, assemblyName, projRoot, diskPath);
 
         var hashInput = $"{assemblyName}:{relKey}".ToLowerInvariant();
         var hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
             System.Text.Encoding.UTF8.GetBytes(hashInput)))[..6];
         return $"{name}:{hash}";
+    }
+
+    private static string? TryResolveDiskPath(string rawDocPath, string normalized, string rootDir)
+    {
+        try
+        {
+            if (File.Exists(rawDocPath)) return Path.GetFullPath(rawDocPath);
+            if (!string.IsNullOrWhiteSpace(rootDir))
+            {
+                var combined = Path.GetFullPath(Path.Combine(rootDir, normalized));
+                if (File.Exists(combined)) return combined;
+            }
+        }
+        catch { }
+        return null;
+    }
+
+    private static string? FindProjectRoot(string? diskPath)
+    {
+        if (diskPath is null) return null;
+
+        var cur = Path.GetDirectoryName(diskPath);
+        for (var depth = 0; depth < 12 && !string.IsNullOrEmpty(cur); depth++)
+        {
+            if (Directory.Exists(cur) && Directory.EnumerateFiles(cur, "*.csproj").Any())
+            {
+                return cur;
+            }
+            cur = Path.GetDirectoryName(cur);
+        }
+        return null;
+    }
+
+    private static string ComputeFileLocalRelativeKey(string normalized, string assemblyName, string? projRoot, string? diskPath)
+    {
+        if (projRoot is not null && diskPath is not null)
+        {
+            return Path.GetRelativePath(projRoot, diskPath).Replace('\\', '/');
+        }
+
+        if (!string.IsNullOrWhiteSpace(assemblyName))
+        {
+            var marker = "/" + assemblyName + "/";
+            var idx = normalized.LastIndexOf(marker, StringComparison.OrdinalIgnoreCase);
+            return idx >= 0 ? normalized[(idx + marker.Length)..] : Path.GetFileName(normalized);
+        }
+
+        return Path.GetFileName(normalized);
     }
 
     internal static string DemangleFileLocalTypeId(
@@ -271,70 +279,71 @@ internal static class MetadataTypeClassifier
     {
         var reader = asm.Reader;
         var name = reader.GetString(td.Name);
-        if (name == "<Module>")
-        {
-            return true;
-        }
-
-        if (name.StartsWith('<') && !IsFileLocalMetadataTypeName(name))
-        {
-            return true;
-        }
+        if (IsSyntheticTypeName(name)) return true;
 
         // Preserve synthesized top-level statements Program class (which has [CompilerGenerated] + <Main>$)
-        if (name == "Program" && HasTopLevelMain(reader, td))
+        if (name == "Program" && HasTopLevelMain(reader, td)) return false;
+
+        if (td.IsNested && ShouldSkipDeclaringType(asm, td, includeGenerated, generatedPathCache, rootDir))
         {
-            return false;
+            return true;
         }
 
-        if (td.IsNested)
-        {
-            var declHandle = td.GetDeclaringType();
-            if (!declHandle.IsNil && ShouldSkipType(asm, reader.GetTypeDefinition(declHandle), includeGenerated, generatedPathCache, rootDir))
-            {
-                return true;
-            }
-        }
-
-        if (!includeGenerated)
-        {
-            var (hasHardGenerated, hasGeneratedCodeAttr) = InspectGeneratedTypeAttributes(reader, td);
-            if (hasHardGenerated)
-            {
-                return true;
-            }
-
-            var ns = reader.GetString(td.Namespace);
-            if (ns.StartsWith("AspNetCoreGeneratedDocument", StringComparison.Ordinal) ||
-                ns.StartsWith("__Blazor", StringComparison.Ordinal) ||
-                ns.StartsWith("TUnit.Generated", StringComparison.Ordinal) ||
-                ns.Equals("Zomp.SyncMethodGenerator", StringComparison.Ordinal) ||
-                ns.Equals("Mediator.Internals", StringComparison.Ordinal) ||
-                ((ns.Length == 0 || ns == "Vogen") && name.StartsWith("IVogen", StringComparison.Ordinal)) ||
-                (name == "_Imports" && !HasAnyUserPdbDocument(asm, td, generatedPathCache, rootDir)) ||
-                (ns == "Microsoft.CodeAnalysis" && name == "EmbeddedAttribute") ||
-                IsSystemPolyfillType(asm, td, ns, name, generatedPathCache, rootDir))
-            {
-                return true;
-            }
-
-            // Preserve user-authored partial types decorated with [GeneratedCode] by source generators (e.g. Vogen)
-            // when their Portable PDB contains at least one non-generated user source document.
-            if (hasGeneratedCodeAttr)
-            {
-                if (asm.PdbReader is null || !HasAnyUserPdbDocument(asm, td, generatedPathCache, rootDir))
-                {
-                    return true;
-                }
-            }
-            else if (asm.PdbReader is not null && IsTypeAllGeneratedInPdb(asm, td, generatedPathCache, rootDir, ignoreMethodOnlyGenerators: true))
-            {
-                return true;
-            }
-        }
-
-        return false;
+        return !includeGenerated && ShouldSkipTypeWhenExcludingGenerated(asm, td, reader, name, generatedPathCache, rootDir);
     }
+
+    private static bool IsSyntheticTypeName(string name) =>
+        name == "<Module>" || (name.StartsWith('<') && !IsFileLocalMetadataTypeName(name));
+
+    private static bool ShouldSkipDeclaringType(
+        LoadedAssembly asm,
+        TypeDefinition td,
+        bool includeGenerated,
+        Dictionary<string, bool> generatedPathCache,
+        string rootDir)
+    {
+        var declHandle = td.GetDeclaringType();
+        return !declHandle.IsNil &&
+               ShouldSkipType(asm, asm.Reader.GetTypeDefinition(declHandle), includeGenerated, generatedPathCache, rootDir);
+    }
+
+    private static bool ShouldSkipTypeWhenExcludingGenerated(
+        LoadedAssembly asm,
+        TypeDefinition td,
+        MetadataReader reader,
+        string name,
+        Dictionary<string, bool> generatedPathCache,
+        string rootDir)
+    {
+        var (hasHardGenerated, hasGeneratedCodeAttr) = InspectGeneratedTypeAttributes(reader, td);
+        if (hasHardGenerated) return true;
+
+        var ns = reader.GetString(td.Namespace);
+        if (IsGeneratedNamespaceOrTypeName(ns, name) ||
+            (name == "_Imports" && !HasAnyUserPdbDocument(asm, td, generatedPathCache, rootDir)) ||
+            IsSystemPolyfillType(asm, td, ns, name, generatedPathCache, rootDir))
+        {
+            return true;
+        }
+
+        // Preserve user-authored partial types decorated with [GeneratedCode] by source generators (e.g. Vogen)
+        // when their Portable PDB contains at least one non-generated user source document.
+        if (hasGeneratedCodeAttr)
+        {
+            return asm.PdbReader is null || !HasAnyUserPdbDocument(asm, td, generatedPathCache, rootDir);
+        }
+
+        return asm.PdbReader is not null && IsTypeAllGeneratedInPdb(asm, td, generatedPathCache, rootDir, ignoreMethodOnlyGenerators: true);
+    }
+
+    private static bool IsGeneratedNamespaceOrTypeName(string ns, string name) =>
+        ns.StartsWith("AspNetCoreGeneratedDocument", StringComparison.Ordinal) ||
+        ns.StartsWith("__Blazor", StringComparison.Ordinal) ||
+        ns.StartsWith("TUnit.Generated", StringComparison.Ordinal) ||
+        ns.Equals("Zomp.SyncMethodGenerator", StringComparison.Ordinal) ||
+        ns.Equals("Mediator.Internals", StringComparison.Ordinal) ||
+        ((ns.Length == 0 || ns == "Vogen") && name.StartsWith("IVogen", StringComparison.Ordinal)) ||
+        (ns == "Microsoft.CodeAnalysis" && name == "EmbeddedAttribute");
 
     internal static bool IsSystemPolyfillType(
         LoadedAssembly asm,
@@ -344,34 +353,29 @@ internal static class MetadataTypeClassifier
         Dictionary<string, bool> generatedPathCache,
         string rootDir)
     {
-        if (ns == "System.Runtime.CompilerServices" &&
-            name is "RefSafetyRulesAttribute" or "IsExternalInit" or "RequiredMemberAttribute" or "CompilerFeatureRequiredAttribute")
-        {
-            return true;
-        }
-
-        if (asm.ProjectName.StartsWith("System.", StringComparison.OrdinalIgnoreCase) ||
-            asm.ProjectName.Equals("System", StringComparison.OrdinalIgnoreCase))
-        {
-            return false;
-        }
-
-        var isPolyfillNamespace =
-            ns is "System.Diagnostics.CodeAnalysis" or "System.Runtime.CompilerServices" or "System.Runtime.InteropServices" ||
-            (ns == "System.Diagnostics" && name == "DebuggerDisableUserUnhandledExceptionsAttribute");
-        if (!isPolyfillNamespace)
-        {
-            return false;
-        }
-
-        var visibility = td.Attributes & TypeAttributes.VisibilityMask;
-        var isNonPublic = visibility is not (TypeAttributes.Public or TypeAttributes.NestedPublic);
-        if (!isNonPublic)
-        {
-            return false;
-        }
-
+        if (IsCompilerServicesPolyfillAttribute(ns, name)) return true;
+        if (IsSystemProjectName(asm.ProjectName)) return false;
+        if (!IsPolyfillNamespace(ns, name)) return false;
+        if (IsPublicType(td)) return false;
         return !HasAnyUserPdbDocument(asm, td, generatedPathCache, rootDir);
+    }
+
+    private static bool IsCompilerServicesPolyfillAttribute(string ns, string name) =>
+        ns == "System.Runtime.CompilerServices" &&
+        name is "RefSafetyRulesAttribute" or "IsExternalInit" or "RequiredMemberAttribute" or "CompilerFeatureRequiredAttribute";
+
+    private static bool IsSystemProjectName(string projectName) =>
+        projectName.StartsWith("System.", StringComparison.OrdinalIgnoreCase) ||
+        projectName.Equals("System", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsPolyfillNamespace(string ns, string name) =>
+        ns is "System.Diagnostics.CodeAnalysis" or "System.Runtime.CompilerServices" or "System.Runtime.InteropServices" ||
+        (ns == "System.Diagnostics" && name == "DebuggerDisableUserUnhandledExceptionsAttribute");
+
+    private static bool IsPublicType(TypeDefinition td)
+    {
+        var visibility = td.Attributes & TypeAttributes.VisibilityMask;
+        return visibility is TypeAttributes.Public or TypeAttributes.NestedPublic;
     }
 
     internal static bool HasAnyUserPdbDocument(
@@ -458,51 +462,56 @@ internal static class MetadataTypeClassifier
         if (cache.TryGetValue(rawDocPath, out var cached)) return cached;
 
         var normalized = rawDocPath.Replace('\\', '/');
-        var isGen =
-            normalized.Contains("/obj/", StringComparison.OrdinalIgnoreCase) ||
-            normalized.StartsWith("obj/", StringComparison.OrdinalIgnoreCase) ||
-            normalized.Contains("/.nuget/packages/", StringComparison.OrdinalIgnoreCase) ||
-            normalized.Contains("/contentfiles/", StringComparison.OrdinalIgnoreCase) ||
-            normalized.EndsWith(".cshtml", StringComparison.OrdinalIgnoreCase) ||
-            normalized.EndsWith(".g.cs", StringComparison.OrdinalIgnoreCase) ||
-            normalized.EndsWith(".g.i.cs", StringComparison.OrdinalIgnoreCase) ||
-            normalized.EndsWith(".generated.cs", StringComparison.OrdinalIgnoreCase) ||
-            normalized.EndsWith(".designer.cs", StringComparison.OrdinalIgnoreCase) ||
-            normalized.EndsWith(".i.cs", StringComparison.OrdinalIgnoreCase);
-
-        if (!isGen)
-        {
-            // Check <auto-generated> header if source file is accessible on disk (catches Polyfill and source-generator outputs without .g.cs).
-            string? diskPath = File.Exists(rawDocPath) ? rawDocPath : null;
-            if (diskPath is null && !string.IsNullOrWhiteSpace(rootDir))
-            {
-                var rel = MakeRelativePath(rootDir, rawDocPath);
-                var combined = Path.Combine(rootDir, rel);
-                if (File.Exists(combined)) diskPath = combined;
-            }
-            if (diskPath is not null)
-            {
-                try
-                {
-                    using var sr = new StreamReader(diskPath);
-                    for (var lineIdx = 0; lineIdx < 12; lineIdx++)
-                    {
-                        var line = sr.ReadLine();
-                        if (line is null) break;
-                        if (line.Contains("<auto-generated", StringComparison.OrdinalIgnoreCase) ||
-                            line.Contains("<autogenerated", StringComparison.OrdinalIgnoreCase))
-                        {
-                            isGen = true;
-                            break;
-                        }
-                    }
-                }
-                catch { }
-            }
-        }
-
+        var isGen = IsGeneratedPathPattern(normalized) ||
+                    HasAutoGeneratedHeader(rawDocPath, rootDir);
         cache[rawDocPath] = isGen;
         return isGen;
+    }
+
+    private static bool IsGeneratedPathPattern(string normalized) =>
+        normalized.Contains("/obj/", StringComparison.OrdinalIgnoreCase) ||
+        normalized.StartsWith("obj/", StringComparison.OrdinalIgnoreCase) ||
+        normalized.Contains("/.nuget/packages/", StringComparison.OrdinalIgnoreCase) ||
+        normalized.Contains("/contentfiles/", StringComparison.OrdinalIgnoreCase) ||
+        normalized.EndsWith(".cshtml", StringComparison.OrdinalIgnoreCase) ||
+        normalized.EndsWith(".g.cs", StringComparison.OrdinalIgnoreCase) ||
+        normalized.EndsWith(".g.i.cs", StringComparison.OrdinalIgnoreCase) ||
+        normalized.EndsWith(".generated.cs", StringComparison.OrdinalIgnoreCase) ||
+        normalized.EndsWith(".designer.cs", StringComparison.OrdinalIgnoreCase) ||
+        normalized.EndsWith(".i.cs", StringComparison.OrdinalIgnoreCase);
+
+    private static bool HasAutoGeneratedHeader(string rawDocPath, string rootDir)
+    {
+        // Check <auto-generated> header if source file is accessible on disk (catches Polyfill and source-generator outputs without .g.cs).
+        var diskPath = ResolveExistingSourcePath(rawDocPath, rootDir);
+        if (diskPath is null) return false;
+
+        try
+        {
+            using var sr = new StreamReader(diskPath);
+            for (var lineIdx = 0; lineIdx < 12; lineIdx++)
+            {
+                var line = sr.ReadLine();
+                if (line is null) break;
+                if (line.Contains("<auto-generated", StringComparison.OrdinalIgnoreCase) ||
+                    line.Contains("<autogenerated", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    private static string? ResolveExistingSourcePath(string rawDocPath, string rootDir)
+    {
+        if (File.Exists(rawDocPath)) return rawDocPath;
+        if (string.IsNullOrWhiteSpace(rootDir)) return null;
+
+        var rel = MakeRelativePath(rootDir, rawDocPath);
+        var combined = Path.Combine(rootDir, rel);
+        return File.Exists(combined) ? combined : null;
     }
 
     internal static (bool HasHardGenerated, bool HasGeneratedCodeAttribute) InspectGeneratedTypeAttributes(MetadataReader reader, TypeDefinition td)

@@ -40,6 +40,22 @@ internal static class YamlRuleBuilder
         List<string>? globalExclude,
         HashSet<string> seenCustomRuleIds)
     {
+        var id = ResolveRuleId(entry, index, seenCustomRuleIds);
+        var rule = entry!;
+        var name = string.IsNullOrWhiteSpace(rule.Name) ? id : rule.Name;
+        var description = rule.Description ?? string.Empty;
+        var severity = ParseSeverity(rule.Severity);
+        var type = (rule.Type ?? string.Empty).Trim().ToLowerInvariant();
+        var includeEfAndGenerated = ResolveIncludeEfAndGenerated(rule);
+        ValidateAcknowledgements(id, type, rule);
+
+        return BuildTypedRule(
+            id, name, description, severity, type, rule,
+            effectiveRootNs, globalAcks, globalExclude, includeEfAndGenerated);
+    }
+
+    private static string ResolveRuleId(RuleEntry? entry, int index, HashSet<string> seenCustomRuleIds)
+    {
         if (entry is null)
         {
             throw new InvalidOperationException($"Rule entry #{index} in 'rules:' is null or empty. Remove the empty list item or define a valid rule object.");
@@ -49,37 +65,49 @@ internal static class YamlRuleBuilder
         {
             throw new InvalidOperationException($"Duplicate rule id '{id}' in 'rules:'. Each rule entry in a rules file must have a unique id.");
         }
-        var name = string.IsNullOrWhiteSpace(entry.Name) ? id : entry.Name;
-        var description = entry.Description ?? string.Empty;
-        var severity = ParseSeverity(entry.Severity);
-        var type = (entry.Type ?? string.Empty).Trim().ToLowerInvariant();
-        var includeEfAndGenerated = entry.IncludeEfAndGenerated
-            ?? entry.IncludeGeneratedOrEf
-            ?? entry.IncludeInfrastructure
-            ?? false;
+        return id;
+    }
 
+    private static bool ResolveIncludeEfAndGenerated(RuleEntry entry) =>
+        entry.IncludeEfAndGenerated
+        ?? entry.IncludeGeneratedOrEf
+        ?? entry.IncludeInfrastructure
+        ?? false;
+
+    private static void ValidateAcknowledgements(string id, string type, RuleEntry entry)
+    {
         if (entry.Acknowledge is { Count: > 0 } &&
             type is not ("max_metric" or "god_class" or "no_dead_code"))
         {
             throw new InvalidOperationException(
                 $"Rule '{id}' ({type}) does not support 'acknowledge:'. Acknowledgements are only supported on 'max_metric', 'god_class', and 'no_dead_code' rules.");
         }
-
-        return type switch
-        {
-            "forbid_dependency" => BuildForbidDependencyRule(id, name, description, severity, entry, globalExclude),
-            "allow_only_dependencies" => BuildAllowOnlyDependenciesRule(id, name, description, severity, entry, globalExclude),
-            "no_cycles" => BuildNoCyclesRule(id, name, description, severity, entry),
-            "max_metric" => BuildMaxMetricRule(id, name, description, severity, entry, globalExclude, includeEfAndGenerated),
-            "god_class" => BuildGodClassRule(id, name, description, severity, entry, globalExclude, includeEfAndGenerated),
-            "naming_convention" => BuildNamingConventionRule(id, name, description, severity, entry, globalExclude),
-            "no_captive_dependencies" => new NoCaptiveDependenciesRule(id, name, description, severity),
-            "no_dead_code" => BuildNoDeadCodeRule(id, name, description, severity, entry, globalAcks, globalExclude),
-            "slice_isolation" => BuildSliceIsolationRule(id, name, description, severity, entry, effectiveRootNs, globalExclude),
-            _ => throw new InvalidOperationException(
-                $"Unsupported rule type '{entry.Type}' in rule '{id}'. Supported types: forbid_dependency, allow_only_dependencies, no_cycles, max_metric, god_class, naming_convention, no_captive_dependencies, no_dead_code, slice_isolation.")
-        };
     }
+
+    private static IArchitectureRule BuildTypedRule(
+        string id,
+        string name,
+        string description,
+        RuleSeverity severity,
+        string type,
+        RuleEntry entry,
+        string? effectiveRootNs,
+        IReadOnlyList<DeadCodeAcknowledgement> globalAcks,
+        List<string>? globalExclude,
+        bool includeEfAndGenerated) => type switch
+    {
+        "forbid_dependency" => BuildForbidDependencyRule(id, name, description, severity, entry, globalExclude),
+        "allow_only_dependencies" => BuildAllowOnlyDependenciesRule(id, name, description, severity, entry, globalExclude),
+        "no_cycles" => BuildNoCyclesRule(id, name, description, severity, entry),
+        "max_metric" => BuildMaxMetricRule(id, name, description, severity, entry, globalExclude, includeEfAndGenerated),
+        "god_class" => BuildGodClassRule(id, name, description, severity, entry, globalExclude, includeEfAndGenerated),
+        "naming_convention" => BuildNamingConventionRule(id, name, description, severity, entry, globalExclude),
+        "no_captive_dependencies" => new NoCaptiveDependenciesRule(id, name, description, severity),
+        "no_dead_code" => BuildNoDeadCodeRule(id, name, description, severity, entry, globalAcks, globalExclude),
+        "slice_isolation" => BuildSliceIsolationRule(id, name, description, severity, entry, effectiveRootNs, globalExclude),
+        _ => throw new InvalidOperationException(
+            $"Unsupported rule type '{entry.Type}' in rule '{id}'. Supported types: forbid_dependency, allow_only_dependencies, no_cycles, max_metric, god_class, naming_convention, no_captive_dependencies, no_dead_code, slice_isolation.")
+    };
 
     public static List<string>? ValidatePatternList(IReadOnlyList<string?>? patterns, string context)
     {
@@ -161,53 +189,56 @@ internal static class YamlRuleBuilder
         var seenRawKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var (key, values) in layers)
         {
-            if (string.IsNullOrWhiteSpace(key))
-            {
-                continue;
-            }
-
-            var trimmedKey = key.Trim();
-            var normalizedRawKey = trimmedKey.Replace("_", string.Empty, StringComparison.Ordinal);
-            if (!seenRawKeys.Add(normalizedRawKey))
-            {
-                throw new InvalidOperationException(
-                    $"Duplicate layer key '{trimmedKey}' in 'layers:' (layer names are case-insensitive). Combine all patterns under a single '{trimmedKey.ToLowerInvariant()}:' entry.");
-            }
-
-            if (values is null)
-            {
-                continue;
-            }
-
-            var cleaned = ValidatePatternList(values.Items, $"layers.{trimmedKey}");
-            if (cleaned is not { Count: > 0 })
-            {
-                continue;
-            }
-
-            var targetKey = LayerKeyAliases.TryGetValue(normalizedRawKey, out var aliased)
-                ? aliased
-                : trimmedKey;
-
-            if (!map.TryGetValue(targetKey, out var existing))
-            {
-                map[targetKey] = cleaned;
-            }
-            else
-            {
-                foreach (var p in cleaned)
-                {
-                    if (!existing.Contains(p, StringComparer.OrdinalIgnoreCase))
-                    {
-                        existing.Add(p);
-                    }
-                }
-            }
+            AddLayerEntry(key, values, seenRawKeys, map);
         }
 
         return map.Count > 0
             ? map.ToDictionary(kv => kv.Key, kv => (IReadOnlyList<string>)kv.Value, StringComparer.OrdinalIgnoreCase)
             : null;
+    }
+
+    private static void AddLayerEntry(
+        string key,
+        StringOrList? values,
+        HashSet<string> seenRawKeys,
+        Dictionary<string, List<string>> map)
+    {
+        if (string.IsNullOrWhiteSpace(key))
+        {
+            return;
+        }
+
+        var trimmedKey = key.Trim();
+        var normalizedRawKey = trimmedKey.Replace("_", string.Empty, StringComparison.Ordinal);
+        if (!seenRawKeys.Add(normalizedRawKey))
+        {
+            throw new InvalidOperationException(
+                $"Duplicate layer key '{trimmedKey}' in 'layers:' (layer names are case-insensitive). Combine all patterns under a single '{trimmedKey.ToLowerInvariant()}:' entry.");
+        }
+
+        var cleaned = values is null ? null : ValidatePatternList(values.Items, $"layers.{trimmedKey}");
+        if (cleaned is not { Count: > 0 })
+        {
+            return;
+        }
+
+        var targetKey = LayerKeyAliases.TryGetValue(normalizedRawKey, out var aliased)
+            ? aliased
+            : trimmedKey;
+
+        if (!map.TryGetValue(targetKey, out var existing))
+        {
+            map[targetKey] = cleaned;
+            return;
+        }
+
+        foreach (var p in cleaned)
+        {
+            if (!existing.Contains(p, StringComparer.OrdinalIgnoreCase))
+            {
+                existing.Add(p);
+            }
+        }
     }
 
     private static ForbidDependencyRule BuildForbidDependencyRule(
@@ -223,14 +254,9 @@ internal static class YamlRuleBuilder
         var toProjects = CombinePatterns(entry.ToProject, ValidatePatternList(entry.ToProjects?.Items, $"rule '{id}' ('to_projects')"));
         var excludeFromProjects = CombinePatterns(entry.ExcludeFromProject, ValidatePatternList(entry.ExcludeFromProjects?.Items, $"rule '{id}' ('exclude_from_projects')"));
         var toPatterns = ValidatePatternList(entry.To?.Items, $"rule '{id}' ('to')") ?? [];
-        var ruleExcludeFrom = ValidatePatternList(entry.ExcludeFrom?.Items, $"rule '{id}' ('exclude_from')");
-        var mergedExcludeFrom = MergeExcludes(globalExclude, ruleExcludeFrom);
+        var mergedExcludeFrom = MergeExcludes(globalExclude, ValidatePatternList(entry.ExcludeFrom?.Items, $"rule '{id}' ('exclude_from')"));
 
-        if (string.IsNullOrWhiteSpace(entry.From) && (fromProjects is null || fromProjects.Count == 0))
-            throw new InvalidOperationException($"Rule '{id}' (forbid_dependency) requires 'from' or 'from_project'/'from_projects'.");
-        if (toPatterns.Count == 0 && (toProjects is null || toProjects.Count == 0))
-            throw new InvalidOperationException($"Rule '{id}' (forbid_dependency) requires at least one entry in 'to' or 'to_project'/'to_projects'.");
-
+        ValidateForbidEndpoints(id, entry.From, fromProjects, toPatterns, toProjects);
         var trimmedFrom = string.IsNullOrWhiteSpace(entry.From) ? null : entry.From.Trim();
         ValidateGlobs(id, [trimmedFrom], fromProjects, toPatterns, toProjects, mergedExcludeFrom, excludeFromProjects);
         return new ForbidDependencyRule(
@@ -238,8 +264,29 @@ internal static class YamlRuleBuilder
             mergedExcludeFrom, fromProjects, toProjects, excludeFromProjects);
     }
 
+    private static void ValidateForbidEndpoints(
+        string id, string? from, List<string>? fromProjects, List<string> toPatterns, List<string>? toProjects)
+    {
+        if (string.IsNullOrWhiteSpace(from) && (fromProjects is null || fromProjects.Count == 0))
+            throw new InvalidOperationException($"Rule '{id}' (forbid_dependency) requires 'from' or 'from_project'/'from_projects'.");
+        if (toPatterns.Count == 0 && (toProjects is null || toProjects.Count == 0))
+            throw new InvalidOperationException($"Rule '{id}' (forbid_dependency) requires at least one entry in 'to' or 'to_project'/'to_projects'.");
+    }
+
     private static AllowOnlyDependenciesRule BuildAllowOnlyDependenciesRule(
         string id, string name, string description, RuleSeverity severity, RuleEntry entry, List<string>? globalExclude)
+    {
+        EnsureNoAllowOnlyExcludes(id, entry);
+        var fromProjects = CombinePatterns(entry.FromProject, ValidatePatternList(entry.FromProjects?.Items, $"rule '{id}' ('from_projects')"));
+        var allowed = ValidatePatternList((entry.Allow ?? entry.To)?.Items, $"rule '{id}' ('allow')") ?? [];
+
+        ValidateAllowOnlyEndpoints(id, entry.From, fromProjects, allowed);
+        var trimmedFrom = string.IsNullOrWhiteSpace(entry.From) ? null : entry.From.Trim();
+        ValidateGlobs(id, [trimmedFrom], fromProjects, allowed, globalExclude);
+        return new AllowOnlyDependenciesRule(id, name, description, severity, trimmedFrom ?? "*", allowed, fromProjects, globalExclude);
+    }
+
+    private static void EnsureNoAllowOnlyExcludes(string id, RuleEntry entry)
     {
         if (entry.Exclude is { Count: > 0 } || entry.ExcludeFrom?.Items is { Count: > 0 } ||
             !string.IsNullOrWhiteSpace(entry.ExcludeFromProject) || entry.ExcludeFromProjects?.Items is { Count: > 0 })
@@ -247,18 +294,14 @@ internal static class YamlRuleBuilder
             throw new InvalidOperationException(
                 $"Rule '{id}' (allow_only_dependencies) does not support 'exclude:' or 'exclude_from:'. Narrow 'from' / 'from_project' or use 'forbid_dependency' for exclusions.");
         }
+    }
 
-        var fromProjects = CombinePatterns(entry.FromProject, ValidatePatternList(entry.FromProjects?.Items, $"rule '{id}' ('from_projects')"));
-        var allowed = ValidatePatternList((entry.Allow ?? entry.To)?.Items, $"rule '{id}' ('allow')") ?? [];
-
-        if (string.IsNullOrWhiteSpace(entry.From) && (fromProjects is null || fromProjects.Count == 0))
+    private static void ValidateAllowOnlyEndpoints(string id, string? from, List<string>? fromProjects, List<string> allowed)
+    {
+        if (string.IsNullOrWhiteSpace(from) && (fromProjects is null || fromProjects.Count == 0))
             throw new InvalidOperationException($"Rule '{id}' (allow_only_dependencies) requires 'from' or 'from_project'/'from_projects'.");
         if (allowed.Count == 0)
             throw new InvalidOperationException($"Rule '{id}' (allow_only_dependencies) requires at least one entry in 'allow'.");
-
-        var trimmedFrom = string.IsNullOrWhiteSpace(entry.From) ? null : entry.From.Trim();
-        ValidateGlobs(id, [trimmedFrom], fromProjects, allowed, globalExclude);
-        return new AllowOnlyDependenciesRule(id, name, description, severity, trimmedFrom ?? "*", allowed, fromProjects, globalExclude);
     }
 
     private static NoCyclesRule BuildNoCyclesRule(
@@ -273,9 +316,31 @@ internal static class YamlRuleBuilder
             excludeParentChild: !(entry.IncludeParentChild ?? false));
     }
 
+    private static readonly HashSet<string> TypeOnlyMetrics = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "lcom4",
+        "cohesion",
+        "constructor_params",
+        "ctor_params",
+        "ctor"
+    };
+
     private static MaxMetricRule BuildMaxMetricRule(
         string id, string name, string description, RuleSeverity severity, RuleEntry entry,
         List<string>? globalExclude, bool includeEfAndGenerated)
+    {
+        var (metric, threshold, scope) = ValidateMaxMetricRule(id, entry);
+        var excludes = MergeExcludes(globalExclude, ValidatePatternList(entry.Exclude, $"rule '{id}' ('exclude')"));
+        ValidateGlobs(id, [entry.Target], excludes);
+        return new MaxMetricRule(
+            id, name, description, severity, metric, threshold,
+            entry.Target, scope, excludeEfAndGenerated: !includeEfAndGenerated, excludePatterns: excludes)
+        {
+            Acknowledgements = AcknowledgeEntry.ParseMetrics(entry.Acknowledge, id, godClass: false)
+        };
+    }
+
+    private static (string Metric, double Threshold, NodeKind Scope) ValidateMaxMetricRule(string id, RuleEntry entry)
     {
         if (string.IsNullOrWhiteSpace(entry.Metric))
             throw new InvalidOperationException($"Rule '{id}' (max_metric) requires 'metric' (e.g. 'max_method_cyclomatic_complexity', 'lcom4', 'efferent_coupling').");
@@ -286,18 +351,11 @@ internal static class YamlRuleBuilder
         if (scope is not (NodeKind.Type or NodeKind.Method))
             throw new InvalidOperationException($"Rule '{id}' (max_metric) does not support scope '{entry.Scope}'. Supported scopes: type, method.");
 
-        var normalizedMetric = entry.Metric.Trim().ToLowerInvariant();
-        if (scope == NodeKind.Method && normalizedMetric is "lcom4" or "cohesion" or "constructor_params" or "ctor_params" or "ctor")
-            throw new InvalidOperationException($"Rule '{id}' (max_metric): metric '{entry.Metric.Trim()}' is only defined at type scope (not scope='method'). Change scope to 'type'.");
+        var metric = entry.Metric.Trim();
+        if (scope == NodeKind.Method && TypeOnlyMetrics.Contains(metric))
+            throw new InvalidOperationException($"Rule '{id}' (max_metric): metric '{metric}' is only defined at type scope (not scope='method'). Change scope to 'type'.");
 
-        var excludes = MergeExcludes(globalExclude, ValidatePatternList(entry.Exclude, $"rule '{id}' ('exclude')"));
-        ValidateGlobs(id, [entry.Target], excludes);
-        return new MaxMetricRule(
-            id, name, description, severity, entry.Metric.Trim(), entry.Threshold.Value,
-            entry.Target, scope, excludeEfAndGenerated: !includeEfAndGenerated, excludePatterns: excludes)
-        {
-            Acknowledgements = AcknowledgeEntry.ParseMetrics(entry.Acknowledge, id, godClass: false)
-        };
+        return (metric, entry.Threshold.Value, scope);
     }
 
     private static GodClassRule BuildGodClassRule(

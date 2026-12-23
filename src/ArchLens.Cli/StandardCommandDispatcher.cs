@@ -1,3 +1,5 @@
+using ArchLens.Analysis;
+using ArchLens.Model;
 using ArchLens.Query;
 
 namespace ArchLens.Cli;
@@ -16,27 +18,47 @@ internal static class StandardCommandDispatcher
             ? CliRuleLoader.LoadRules(ctx.YamlProvider, req.Options, req.TargetPath)
             : null;
 
-        var includeMethods = req.IncludeMethods ||
-                             req.Command == "inspect" ||
-                             (checkRules?.RequiresMethods ?? false);
-        var scanTestRefs = (req.Command == "dead-code" && !req.IncludeTests) ||
-                           (req.Command == "check" && (checkRules?.HasDeadCodeRule ?? false) && !req.IncludeTests);
-
+        var (includeMethods, scanTestRefs) = ResolveExtractionFlags(req, checkRules);
         var extractionOptions = ctx.BuildExtractionOptions(
             includeMethodsOverride: includeMethods,
             scanTestReferences: scanTestRefs);
         var snapshot = await ctx.SessionManager.GetOrLoadAsync(req.TargetPath, forceRefresh: req.ForceRefresh, extractionOptions);
 
-        var requireProjects = req.Command is "check" or "analyzers" or "dead-code" or "export";
-        var gateExit = ctx.CheckEmptyWorkspaceGates(snapshot, requireProjects);
+        var gateExit = ctx.CheckEmptyWorkspaceGates(snapshot, RequiresProjects(req.Command));
         if (gateExit.HasValue) return gateExit.Value;
 
-        var usesPlugins = req.Command is "hotspots" or "check" or "dead-code" or "query" or "inspect";
-        using var plugins = ctx.LoadPlugins(snapshot.Graph.RootPath, usesPlugins);
+        using var plugins = ctx.LoadPlugins(snapshot.Graph.RootPath, UsesPlugins(req.Command));
         var pluginErrExit = ctx.CheckPluginLoadErrors(plugins, failOnError: req.Command == "check");
         if (pluginErrExit.HasValue) return pluginErrExit.Value;
 
-        return req.Command switch
+        return Dispatch(ctx, snapshot, plugins, req.Command, checkRules);
+    }
+
+    private static (bool IncludeMethods, bool ScanTestReferences) ResolveExtractionFlags(
+        CliCommandRequest req,
+        LoadedRuleBundle? checkRules)
+    {
+        var includeMethods = req.IncludeMethods ||
+                             req.Command == "inspect" ||
+                             (checkRules?.RequiresMethods ?? false);
+        var scanTestRefs = (req.Command == "dead-code" && !req.IncludeTests) ||
+                           (req.Command == "check" && (checkRules?.HasDeadCodeRule ?? false) && !req.IncludeTests);
+        return (includeMethods, scanTestRefs);
+    }
+
+    private static bool RequiresProjects(string command) =>
+        command is "check" or "analyzers" or "dead-code" or "export";
+
+    private static bool UsesPlugins(string command) =>
+        command is "hotspots" or "check" or "dead-code" or "query" or "inspect";
+
+    private static int Dispatch(
+        CliContext ctx,
+        ArchitectureSnapshot snapshot,
+        LoadedPlugins plugins,
+        string command,
+        LoadedRuleBundle? checkRules) =>
+        command switch
         {
             "overview" => OverviewCommand.Run(ctx, snapshot),
             "graph" => GraphCommand.RunGraph(ctx, snapshot),
@@ -49,9 +71,8 @@ internal static class StandardCommandDispatcher
             "query" => QueryCommand.Run(ctx, snapshot, plugins),
             "inspect" => InspectImpactCommand.RunInspect(ctx, snapshot, plugins),
             "impact" => InspectImpactCommand.RunImpact(ctx, snapshot),
-            _ => ctx.EmitError("unknown_command", $"Unknown command '{req.Command}'.")
+            _ => ctx.EmitError("unknown_command", $"Unknown command '{command}'.")
         };
-    }
 
     private static int? ValidatePreflight(CliContext ctx)
     {

@@ -70,255 +70,209 @@ public sealed class WorkspaceSessionManager : IDisposable
         var extractor = SelectExtractor(targetPath, options);
         var opt = options ?? new ExtractionOptions();
         var key = NormalizeKey(targetPath, opt, extractor.Name, ignoreAnalyzerFilters: true);
-        var diskKey = key;
         var requestedAnalyzerFilterSig = BuildAnalyzerFilterSignature(opt);
         using var gate = await _locks.AcquireAsync(key, cancellationToken);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+        var existing = GetLiveCacheEntry(key, forceRefresh);
+        TrimCache(excludeKey: key);
+
+        if (existing is not null)
         {
+            var cachedResult = await TryServeExistingEntryAsync(
+                key, targetPath, options, opt, existing, extractor, requestedAnalyzerFilterSig, cancellationToken);
+            if (cachedResult is not null)
+            {
+                return cachedResult;
+            }
+        }
+
+        return await LoadColdAsync(
+            key, targetPath, options, opt, forceRefresh, extractor, requestedAnalyzerFilterSig, cancellationToken);
+    }
+
+    private CacheEntry? GetLiveCacheEntry(string key, bool forceRefresh)
+    {
+        CacheEntry? existing = null;
+        if (!forceRefresh && _entries.TryGetValue(key, out var candidate))
+        {
+            if (IsExpired(candidate))
+            {
+                RemoveEntry(key, candidate);
+            }
+            else
+            {
+                existing = candidate;
+                Touch(candidate);
+            }
+        }
+        return existing;
+    }
+
+    private async Task<ArchitectureSnapshot?> TryServeExistingEntryAsync(
+        string key,
+        string targetPath,
+        ExtractionOptions? options,
+        ExtractionOptions opt,
+        CacheEntry existing,
+        ICodeGraphExtractor extractor,
+        string requestedAnalyzerFilterSig,
+        CancellationToken cancellationToken)
+    {
+        var (changedFiles, forceFull) = existing.Tracker.ConsumeChangedFiles();
+        if (!forceFull && HasNewExternalLinkedCompilePaths(existing.Tracker, existing.Snapshot))
+        {
+            forceFull = true;
+        }
+        if (!forceFull && changedFiles.Count == 0)
+        {
+            var warmResult = TryServeWarmEntry(existing, targetPath, options, opt, requestedAnalyzerFilterSig);
+            if (warmResult is not null)
+            {
+                return warmResult;
+            }
+            forceFull = true;
+        }
+
+        if (!forceFull && existing.Extractor is IIncrementalCodeGraphExtractor incremental)
+        {
+            return await ExtractIncrementallyAsync(
+                key, targetPath, options, opt, existing, extractor, incremental,
+                changedFiles, requestedAnalyzerFilterSig, cancellationToken);
+        }
+
+        existing.Tracker.MarkForceFullReload();
+        return null;
+    }
+
+    private static ArchitectureSnapshot? TryServeWarmEntry(
+        CacheEntry existing,
+        string targetPath,
+        ExtractionOptions? options,
+        ExtractionOptions opt,
+        string requestedAnalyzerFilterSig)
+    {
+        if (existing.Extractor is RoslynCodeGraphExtractor roslynExtractor)
+        {
+            roslynExtractor.TouchWarmSession(targetPath, options);
+        }
+
+        if (!opt.IncludeAnalyzerDiagnostics)
+        {
+            return existing.Snapshot;
+        }
+
+        if (existing.ProjectedSnapshots.TryGetValue(requestedAnalyzerFilterSig, out var cachedProjected))
+        {
+            return cachedProjected;
+        }
+
+        if (string.Equals(existing.AnalyzerFilterSignature, requestedAnalyzerFilterSig, StringComparison.Ordinal))
+        {
+            return existing.Snapshot;
+        }
+
+        // Fast path (<5ms): filter cached raw analyzer diagnostics without recompiling Roslyn analyzers!
+        if (RoslynAnalyzerRunner.TryReprojectFromCachedBundle(existing.Snapshot, opt, out var inMemoryProjected))
+        {
+            CacheProjectedSnapshot(existing, requestedAnalyzerFilterSig, inMemoryProjected);
+            return inMemoryProjected;
+        }
+
+        // Entry came from persistent disk cache without raw analyzer bundle and caller changed filter params
+        return null;
+    }
+
+    private async Task<ArchitectureSnapshot> ExtractIncrementallyAsync(
+        string diskKey,
+        string targetPath,
+        ExtractionOptions? options,
+        ExtractionOptions opt,
+        CacheEntry existing,
+        ICodeGraphExtractor extractor,
+        IIncrementalCodeGraphExtractor incremental,
+        IReadOnlySet<string> changedFiles,
+        string requestedAnalyzerFilterSig,
+        CancellationToken cancellationToken)
+    {
+        IDisposable? targetGate = null;
+        try
+        {
+            targetGate = await _targetLocks.AcquireAsync(
+                ResolveCanonicalTargetPath(targetPath), cancellationToken);
+            var updated = await incremental.ExtractIncrementalAsync(
+                targetPath, existing.Snapshot, changedFiles, options, cancellationToken);
             ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-
-            CacheEntry? existing = null;
-            if (!forceRefresh && _entries.TryGetValue(key, out var candidate))
+            if (opt.IncludeAnalyzerDiagnostics &&
+                RoslynAnalyzerRunner.TryReprojectFromCachedBundle(updated, opt, out var reprojected))
             {
-                if (IsExpired(candidate))
+                updated = reprojected;
+            }
+            existing.Snapshot = updated;
+            existing.AnalyzerFilterSignature = requestedAnalyzerFilterSig;
+            existing.ProjectedSnapshots.Clear();
+            if (opt.IncludeAnalyzerDiagnostics)
+            {
+                CacheProjectedSnapshot(existing, requestedAnalyzerFilterSig, updated);
+            }
+            if (!(extractor.Name.Equals("IL", StringComparison.OrdinalIgnoreCase) && IsBinaryFilePath(Path.GetFullPath(targetPath))))
+            {
+                var expandedTracker = ExpandTrackerIfNeeded(
+                    GetWatchRootDirectory(targetPath),
+                    updated,
+                    existing.Tracker,
+                    watchBinaries: extractor.Name.Equals("IL", StringComparison.OrdinalIgnoreCase));
+                if (!ReferenceEquals(expandedTracker, existing.Tracker))
                 {
-                    RemoveEntry(key, candidate);
-                }
-                else
-                {
-                    existing = candidate;
-                    Touch(candidate);
+                    existing.Tracker.Dispose();
+                    existing.Tracker = expandedTracker;
                 }
             }
-            TrimCache(excludeKey: key);
+            Touch(existing);
+            PersistToCache(diskKey, existing.Tracker, updated);
+            return updated;
+        }
+        catch
+        {
+            existing.Tracker.MarkDirty(changedFiles);
+            throw;
+        }
+        finally
+        {
+            targetGate?.Dispose();
+        }
+    }
 
-            if (existing is not null)
-            {
-                var (changedFiles, forceFull) = existing.Tracker.ConsumeChangedFiles();
-                if (!forceFull && HasNewExternalLinkedCompilePaths(existing.Tracker, existing.Snapshot))
-                {
-                    forceFull = true;
-                }
-                if (!forceFull && changedFiles.Count == 0)
-                {
-                    if (existing.Extractor is RoslynCodeGraphExtractor roslynExtractor)
-                    {
-                        roslynExtractor.TouchWarmSession(targetPath, options);
-                    }
+    private async Task<ArchitectureSnapshot> LoadColdAsync(
+        string key,
+        string targetPath,
+        ExtractionOptions? options,
+        ExtractionOptions opt,
+        bool forceRefresh,
+        ICodeGraphExtractor extractor,
+        string requestedAnalyzerFilterSig,
+        CancellationToken cancellationToken)
+    {
+        var watchBinaries = extractor.Name.Equals("IL", StringComparison.OrdinalIgnoreCase);
+        var fullTargetPath = Path.GetFullPath(targetPath);
+        var isSingleBinaryTarget = watchBinaries && IsBinaryFilePath(fullTargetPath);
+        var initialWatchRoot = GetWatchRootDirectory(targetPath);
+        var (initialRoots, initialExtras) = BuildInitialWatchScope(fullTargetPath, initialWatchRoot, isSingleBinaryTarget);
+        var tracker = new FileChangeTracker(
+            initialRoots,
+            initialExtras,
+            watchBinaries,
+            enableWatchers: !isSingleBinaryTarget);
+        var state = new ColdLoadState(tracker, watchBinaries, isSingleBinaryTarget, initialWatchRoot);
 
-                    if (!opt.IncludeAnalyzerDiagnostics)
-                    {
-                        return existing.Snapshot;
-                    }
-
-                    if (existing.ProjectedSnapshots.TryGetValue(requestedAnalyzerFilterSig, out var cachedProjected))
-                    {
-                        return cachedProjected;
-                    }
-
-                    if (string.Equals(existing.AnalyzerFilterSignature, requestedAnalyzerFilterSig, StringComparison.Ordinal))
-                    {
-                        return existing.Snapshot;
-                    }
-
-                    // Fast path (<5ms): filter cached raw analyzer diagnostics without recompiling Roslyn analyzers!
-                    if (RoslynAnalyzerRunner.TryReprojectFromCachedBundle(existing.Snapshot, opt, out var inMemoryProjected))
-                    {
-                        CacheProjectedSnapshot(existing, requestedAnalyzerFilterSig, inMemoryProjected);
-                        return inMemoryProjected;
-                    }
-
-                    // Entry came from persistent disk cache without raw analyzer bundle and caller changed filter params
-                    forceFull = true;
-                }
-
-                if (!forceFull && existing.Extractor is IIncrementalCodeGraphExtractor incremental)
-                {
-                    IDisposable? targetGate = null;
-                    try
-                    {
-                        targetGate = await _targetLocks.AcquireAsync(
-                            ResolveCanonicalTargetPath(targetPath), cancellationToken);
-                        var updated = await incremental.ExtractIncrementalAsync(
-                            targetPath, existing.Snapshot, changedFiles, options, cancellationToken);
-                        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-                        if (opt.IncludeAnalyzerDiagnostics &&
-                            RoslynAnalyzerRunner.TryReprojectFromCachedBundle(updated, opt, out var reprojected))
-                        {
-                            updated = reprojected;
-                        }
-                        existing.Snapshot = updated;
-                        existing.AnalyzerFilterSignature = requestedAnalyzerFilterSig;
-                        existing.ProjectedSnapshots.Clear();
-                        if (opt.IncludeAnalyzerDiagnostics)
-                        {
-                            CacheProjectedSnapshot(existing, requestedAnalyzerFilterSig, updated);
-                        }
-                        if (!(extractor.Name.Equals("IL", StringComparison.OrdinalIgnoreCase) && IsBinaryFilePath(Path.GetFullPath(targetPath))))
-                        {
-                            var expandedTracker = ExpandTrackerIfNeeded(
-                                GetWatchRootDirectory(targetPath),
-                                updated,
-                                existing.Tracker,
-                                watchBinaries: extractor.Name.Equals("IL", StringComparison.OrdinalIgnoreCase));
-                            if (!ReferenceEquals(expandedTracker, existing.Tracker))
-                            {
-                                existing.Tracker.Dispose();
-                                existing.Tracker = expandedTracker;
-                            }
-                        }
-                        Touch(existing);
-                        PersistToCache(diskKey, existing.Tracker, updated);
-                        return updated;
-                    }
-                    catch
-                    {
-                        existing.Tracker.MarkDirty(changedFiles);
-                        throw;
-                    }
-                    finally
-                    {
-                        targetGate?.Dispose();
-                    }
-                }
-
-                existing.Tracker.MarkForceFullReload();
-            }
-
-            var watchBinaries = extractor.Name.Equals("IL", StringComparison.OrdinalIgnoreCase);
-            var fullTargetPath = Path.GetFullPath(targetPath);
-            var isSingleBinaryTarget = watchBinaries && IsBinaryFilePath(fullTargetPath);
-            var initialWatchRoot = GetWatchRootDirectory(targetPath);
-            var initialRoots = isSingleBinaryTarget
-                ? new List<string>()
-                : new List<string> { initialWatchRoot };
-            var initialExtras = isSingleBinaryTarget
-                ? CollectSingleBinaryFiles(fullTargetPath)
-                : CollectInitialExtraFiles(fullTargetPath, initialWatchRoot);
-            if (!isSingleBinaryTarget)
-            {
-                var discoveredScope = DiscoverPreExtractionScope(fullTargetPath, initialRoots, initialExtras);
-                initialRoots = discoveredScope.Roots;
-                initialExtras = discoveredScope.ExtraFiles;
-            }
-            var tracker = new FileChangeTracker(
-                initialRoots,
-                initialExtras,
-                watchBinaries,
-                enableWatchers: !isSingleBinaryTarget);
-            FileChangeTracker? diskCandidateTracker = null;
-
-            try
-            {
+        try
+        {
             // Tier 3: Check persistent disk cache (SQLite) on cold start using stored watched roots
-            if (!forceRefresh && _persistentCache is not null)
+            var diskSnapshot = TryLoadFromPersistentDiskCache(key, forceRefresh, opt, state);
+            if (diskSnapshot is not null)
             {
-                var evaluatedWatchedRoots = false;
-                var hit = _persistentCache.TryGetWithWatchedRoots(
-                    diskKey,
-                    (roots, extras) =>
-                    {
-                        evaluatedWatchedRoots = true;
-                        var hasStored = roots.Count > 0 || extras.Count > 0;
-                        var mergedRoots = new List<string>(hasStored ? roots : tracker.RootDirectories);
-                        var seenRoots = new HashSet<string>(mergedRoots, PathKeyComparer);
-                        var mergedExtras = new HashSet<string>(hasStored ? extras : tracker.ExtraFiles, PathKeyComparer);
-                        // Re-scan ancestor build/config files and linked <Compile Include> wildcards so newly created
-                        // ancestor props/.editorconfig or external linked source directories invalidate warm cache entries.
-                        if (!isSingleBinaryTarget)
-                        {
-                            var baseRoots = mergedRoots.ToList();
-                            foreach (var r in baseRoots)
-                            {
-                                foreach (var f in CsprojMetadataReader.FindAncestorMsBuildFiles(r)) mergedExtras.Add(f);
-                                foreach (var f in CsprojMetadataReader.FindAncestorEditorConfigs(r)) mergedExtras.Add(f);
-                                if (Directory.Exists(r))
-                                {
-                                    try
-                                    {
-                                        foreach (var csproj in Directory.EnumerateFiles(r, "*.csproj", SearchOption.AllDirectories))
-                                        {
-                                            var (linkedFiles, linkedDirs) = CsprojMetadataReader.ReadLinkedCompilePaths(csproj);
-                                            foreach (var lf in linkedFiles) mergedExtras.Add(lf);
-                                            foreach (var ld in linkedDirs)
-                                            {
-                                                if (seenRoots.Add(ld)) mergedRoots.Add(ld);
-                                            }
-                                            foreach (var imp in CsprojMetadataReader.ReadImportedProjectFiles(csproj))
-                                            {
-                                                mergedExtras.Add(imp);
-                                            }
-                                        }
-                                    }
-                                    catch { }
-                                }
-                            }
-                        }
-                        // Fingerprint and tracker must come from the same scan so an edit between
-                        // validation and tracker construction can neither be baselined nor silently ignored.
-                        var candidate = new FileChangeTracker(
-                            mergedRoots,
-                            mergedExtras.ToList(),
-                            watchBinaries,
-                            enableWatchers: !isSingleBinaryTarget);
-                        diskCandidateTracker?.Dispose();
-                        diskCandidateTracker = candidate;
-                        return candidate.ComputeCapturedFingerprint();
-                    },
-                    out var diskCached,
-                    out var cachedRoots,
-                    out var cachedExtras);
-
-                if (!hit && !evaluatedWatchedRoots)
-                {
-                    hit = _persistentCache.TryGet(diskKey, tracker.ComputeCapturedFingerprint(), out diskCached);
-                }
-
-                if (hit && diskCached is not null)
-                {
-                    ArchitectureSnapshot? resolvedDiskSnapshot = null;
-                    if (opt.IncludeAnalyzerDiagnostics)
-                    {
-                        // Always re-project analyzer diagnostics from the cached raw bundle for the caller's profile/categories/elevation.
-                        // If a persistent cache entry has no raw bundle attached, fall through to fresh extraction instead of serving
-                        // diagnostics projected for a different profile.
-                        if (RoslynAnalyzerRunner.TryReprojectFromCachedBundle(diskCached, opt, out var projected))
-                        {
-                            resolvedDiskSnapshot = projected;
-                        }
-                    }
-                    else
-                    {
-                        resolvedDiskSnapshot = diskCached;
-                    }
-
-                    if (resolvedDiskSnapshot is not null)
-                    {
-                        if (diskCandidateTracker is not null)
-                        {
-                            tracker.Dispose();
-                            tracker = diskCandidateTracker;
-                            diskCandidateTracker = null;
-                        }
-                        else if (!isSingleBinaryTarget &&
-                            (cachedRoots.Count > 0 || cachedExtras.Count > 0) &&
-                            NeedsExpandedTracker(tracker, cachedRoots.ToList(), cachedExtras.ToList()))
-                        {
-                            var expandedCacheTracker = tracker.ExpandScope(cachedRoots, cachedExtras, watchBinaries);
-                            tracker.Dispose();
-                            tracker = expandedCacheTracker;
-                        }
-
-                        if (!isSingleBinaryTarget)
-                        {
-                            tracker = ExpandTrackerIfNeeded(initialWatchRoot, resolvedDiskSnapshot, tracker, watchBinaries);
-                        }
-
-                        StoreEntry(key, resolvedDiskSnapshot, tracker, extractor, requestedAnalyzerFilterSig);
-                        return resolvedDiskSnapshot;
-                    }
-                }
-                diskCandidateTracker?.Dispose();
-                diskCandidateTracker = null;
+                StoreEntry(key, diskSnapshot, state.Tracker, extractor, requestedAnalyzerFilterSig);
+                return diskSnapshot;
             }
 
             ArchitectureSnapshot snapshot;
@@ -332,30 +286,219 @@ public sealed class WorkspaceSessionManager : IDisposable
             }
             catch
             {
-                tracker.Dispose();
+                state.Tracker.Dispose();
                 throw;
             }
 
             if (Volatile.Read(ref _disposed) != 0)
             {
-                tracker.Dispose();
+                state.Tracker.Dispose();
                 throw new ObjectDisposedException(nameof(WorkspaceSessionManager));
             }
 
-            if (!isSingleBinaryTarget)
+            if (!state.IsSingleBinaryTarget)
             {
-                tracker = ExpandTrackerIfNeeded(initialWatchRoot, snapshot, tracker, watchBinaries);
+                state.Tracker = ExpandTrackerIfNeeded(
+                    state.InitialWatchRoot, snapshot, state.Tracker, state.WatchBinaries);
             }
-            StoreEntry(key, snapshot, tracker, extractor, requestedAnalyzerFilterSig);
-            PersistToCache(diskKey, tracker, snapshot);
+            StoreEntry(key, snapshot, state.Tracker, extractor, requestedAnalyzerFilterSig);
+            PersistToCache(key, state.Tracker, snapshot);
             return snapshot;
-            }
-            catch
+        }
+        catch
+        {
+            state.DiskCandidateTracker?.Dispose();
+            state.Tracker.Dispose();
+            throw;
+        }
+    }
+
+    private static (List<string> Roots, List<string> Extras) BuildInitialWatchScope(
+        string fullTargetPath,
+        string initialWatchRoot,
+        bool isSingleBinaryTarget)
+    {
+        var initialRoots = isSingleBinaryTarget
+            ? new List<string>()
+            : new List<string> { initialWatchRoot };
+        var initialExtras = isSingleBinaryTarget
+            ? CollectSingleBinaryFiles(fullTargetPath)
+            : CollectInitialExtraFiles(fullTargetPath, initialWatchRoot);
+        if (!isSingleBinaryTarget)
+        {
+            var discoveredScope = DiscoverPreExtractionScope(fullTargetPath, initialRoots, initialExtras);
+            initialRoots = discoveredScope.Roots;
+            initialExtras = discoveredScope.ExtraFiles;
+        }
+        return (initialRoots, initialExtras);
+    }
+
+    private ArchitectureSnapshot? TryLoadFromPersistentDiskCache(
+        string diskKey,
+        bool forceRefresh,
+        ExtractionOptions opt,
+        ColdLoadState state)
+    {
+        var persistentCache = _persistentCache;
+        if (forceRefresh || persistentCache is null)
+        {
+            return null;
+        }
+
+        var evaluatedWatchedRoots = false;
+        var hit = persistentCache.TryGetWithWatchedRoots(
+            diskKey,
+            (roots, extras) =>
             {
-                diskCandidateTracker?.Dispose();
-                tracker.Dispose();
-                throw;
+                evaluatedWatchedRoots = true;
+                return BuildDiskCandidateFingerprint(roots, extras, state);
+            },
+            out var diskCached,
+            out var cachedRoots,
+            out var cachedExtras);
+
+        if (!hit && !evaluatedWatchedRoots)
+        {
+            hit = persistentCache.TryGet(diskKey, state.Tracker.ComputeCapturedFingerprint(), out diskCached);
+        }
+
+        if (hit && diskCached is not null)
+        {
+            var resolvedDiskSnapshot = ResolveDiskSnapshot(diskCached, opt);
+            if (resolvedDiskSnapshot is not null)
+            {
+                state.Tracker = AdoptDiskCacheTracker(state, cachedRoots, cachedExtras, resolvedDiskSnapshot);
+                return resolvedDiskSnapshot;
             }
+        }
+
+        state.DiskCandidateTracker?.Dispose();
+        state.DiskCandidateTracker = null;
+        return null;
+    }
+
+    private static ArchitectureSnapshot? ResolveDiskSnapshot(
+        ArchitectureSnapshot diskCached,
+        ExtractionOptions opt)
+    {
+        // Always re-project analyzer diagnostics from the cached raw bundle for the caller's profile/categories/elevation.
+        // If a persistent cache entry has no raw bundle attached, fall through to fresh extraction instead of serving
+        // diagnostics projected for a different profile.
+        if (opt.IncludeAnalyzerDiagnostics)
+        {
+            return RoslynAnalyzerRunner.TryReprojectFromCachedBundle(diskCached, opt, out var projected)
+                ? projected
+                : null;
+        }
+        return diskCached;
+    }
+
+    private FileChangeTracker AdoptDiskCacheTracker(
+        ColdLoadState state,
+        IReadOnlyList<string> cachedRoots,
+        IReadOnlyList<string> cachedExtras,
+        ArchitectureSnapshot resolvedDiskSnapshot)
+    {
+        if (state.DiskCandidateTracker is not null)
+        {
+            state.Tracker.Dispose();
+            state.Tracker = state.DiskCandidateTracker;
+            state.DiskCandidateTracker = null;
+        }
+        else if (!state.IsSingleBinaryTarget &&
+            (cachedRoots.Count > 0 || cachedExtras.Count > 0) &&
+            NeedsExpandedTracker(state.Tracker, cachedRoots.ToList(), cachedExtras.ToList()))
+        {
+            var expandedCacheTracker = state.Tracker.ExpandScope(cachedRoots, cachedExtras, state.WatchBinaries);
+            state.Tracker.Dispose();
+            state.Tracker = expandedCacheTracker;
+        }
+
+        if (!state.IsSingleBinaryTarget)
+        {
+            state.Tracker = ExpandTrackerIfNeeded(
+                state.InitialWatchRoot, resolvedDiskSnapshot, state.Tracker, state.WatchBinaries);
+        }
+        return state.Tracker;
+    }
+
+    private static string BuildDiskCandidateFingerprint(
+        IReadOnlyList<string> roots,
+        IReadOnlyList<string> extras,
+        ColdLoadState state)
+    {
+        var hasStored = roots.Count > 0 || extras.Count > 0;
+        var mergedRoots = new List<string>(hasStored ? roots : state.Tracker.RootDirectories);
+        var seenRoots = new HashSet<string>(mergedRoots, PathKeyComparer);
+        var mergedExtras = new HashSet<string>(hasStored ? extras : state.Tracker.ExtraFiles, PathKeyComparer);
+        // Re-scan ancestor build/config files and linked <Compile Include> wildcards so newly created
+        // ancestor props/.editorconfig or external linked source directories invalidate warm cache entries.
+        if (!state.IsSingleBinaryTarget)
+        {
+            MergeAncestorBuildInputs(mergedRoots, seenRoots, mergedExtras);
+        }
+        // Fingerprint and tracker must come from the same scan so an edit between
+        // validation and tracker construction can neither be baselined nor silently ignored.
+        var candidate = new FileChangeTracker(
+            mergedRoots,
+            mergedExtras.ToList(),
+            state.WatchBinaries,
+            enableWatchers: !state.IsSingleBinaryTarget);
+        state.DiskCandidateTracker?.Dispose();
+        state.DiskCandidateTracker = candidate;
+        return candidate.ComputeCapturedFingerprint();
+    }
+
+    private static void MergeAncestorBuildInputs(
+        List<string> mergedRoots,
+        HashSet<string> seenRoots,
+        HashSet<string> mergedExtras)
+    {
+        var baseRoots = mergedRoots.ToList();
+        foreach (var root in baseRoots)
+        {
+            foreach (var file in CsprojMetadataReader.FindAncestorMsBuildFiles(root)) mergedExtras.Add(file);
+            foreach (var file in CsprojMetadataReader.FindAncestorEditorConfigs(root)) mergedExtras.Add(file);
+            if (Directory.Exists(root))
+            {
+                ScanAllCsprojsUnderRoot(root, mergedRoots, seenRoots, mergedExtras);
+            }
+        }
+    }
+
+    private static void ScanAllCsprojsUnderRoot(
+        string root,
+        List<string> mergedRoots,
+        HashSet<string> seenRoots,
+        HashSet<string> mergedExtras)
+    {
+        try
+        {
+            foreach (var csproj in Directory.EnumerateFiles(root, "*.csproj", SearchOption.AllDirectories))
+            {
+                MergeCsprojMetadata(csproj, mergedRoots, seenRoots, mergedExtras);
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    private static void MergeCsprojMetadata(
+        string csproj,
+        List<string> mergedRoots,
+        HashSet<string> seenRoots,
+        HashSet<string> mergedExtras)
+    {
+        var (linkedFiles, linkedDirs) = CsprojMetadataReader.ReadLinkedCompilePaths(csproj);
+        foreach (var lf in linkedFiles) mergedExtras.Add(lf);
+        foreach (var ld in linkedDirs)
+        {
+            if (seenRoots.Add(ld)) mergedRoots.Add(ld);
+        }
+        foreach (var imp in CsprojMetadataReader.ReadImportedProjectFiles(csproj))
+        {
+            mergedExtras.Add(imp);
         }
     }
 
@@ -782,133 +925,124 @@ public sealed class WorkspaceSessionManager : IDisposable
         IEnumerable<string> initialRoots,
         IEnumerable<string> initialExtras)
     {
-        var roots = new List<string>();
-        var seenRoots = new HashSet<string>(PathKeyComparer);
-        var extras = new List<string>();
-        var seenExtras = new HashSet<string>(PathKeyComparer);
-
-        void AddRoot(string? path)
-        {
-            if (string.IsNullOrWhiteSpace(path))
-            {
-                return;
-            }
-            try
-            {
-                var full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
-                if (Directory.Exists(full) && seenRoots.Add(full))
-                {
-                    roots.Add(full);
-                }
-            }
-            catch
-            {
-                // Ignore malformed paths
-            }
-        }
-
-        void AddExtra(string? path)
-        {
-            if (string.IsNullOrWhiteSpace(path))
-            {
-                return;
-            }
-            try
-            {
-                var full = Path.GetFullPath(path);
-                if (File.Exists(full) && seenExtras.Add(full))
-                {
-                    extras.Add(full);
-                }
-            }
-            catch
-            {
-                // Ignore malformed paths
-            }
-        }
-
+        var state = new ScopeDiscoveryState(PathKeyComparer);
         foreach (var root in initialRoots)
         {
-            AddRoot(root);
+            AddScopeRoot(state, root);
         }
         foreach (var extra in initialExtras)
         {
-            AddExtra(extra);
+            AddScopeExtra(state, extra);
+        }
+        SeedScopeCsprojs(state, fullTargetPath);
+        ProcessScopeCsprojQueue(state);
+        AddAncestorScopeExtras(state);
+        return (state.Roots, state.ExtraFiles);
+    }
+
+    private static void AddScopeRoot(ScopeDiscoveryState state, string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return;
+        }
+        try
+        {
+            var full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+            if (Directory.Exists(full) && state.SeenRoots.Add(full))
+            {
+                state.Roots.Add(full);
+            }
+        }
+        catch
+        {
+            // Ignore malformed paths
+        }
+    }
+
+    private static void AddScopeExtra(ScopeDiscoveryState state, string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return;
+        }
+        try
+        {
+            var full = Path.GetFullPath(path);
+            if (File.Exists(full) && state.SeenExtras.Add(full))
+            {
+                state.ExtraFiles.Add(full);
+            }
+        }
+        catch
+        {
+            // Ignore malformed paths
+        }
+    }
+
+    private static void EnqueueScopeCsproj(ScopeDiscoveryState state, string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return;
+        }
+        try
+        {
+            var full = Path.GetFullPath(path);
+            if (File.Exists(full) && state.VisitedCsprojs.Add(full))
+            {
+                state.CsprojQueue.Enqueue(full);
+            }
+        }
+        catch
+        {
+            // Ignore malformed paths
+        }
+    }
+
+    private static void SeedScopeCsprojs(ScopeDiscoveryState state, string fullTargetPath)
+    {
+        if (fullTargetPath.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase))
+        {
+            EnqueueScopeCsproj(state, fullTargetPath);
+            return;
         }
 
-        var queue = new Queue<string>();
-        var visitedCsprojs = new HashSet<string>(PathKeyComparer);
-
-        void EnqueueCsproj(string? path)
+        foreach (var root in state.Roots.ToList())
         {
-            if (string.IsNullOrWhiteSpace(path))
-            {
-                return;
-            }
+            if (!Directory.Exists(root)) continue;
             try
             {
-                var full = Path.GetFullPath(path);
-                if (File.Exists(full) && visitedCsprojs.Add(full))
+                foreach (var csproj in Directory.EnumerateFiles(root, "*.csproj", SearchOption.AllDirectories))
                 {
-                    queue.Enqueue(full);
+                    EnqueueScopeCsproj(state, csproj);
                 }
             }
             catch
             {
-                // Ignore malformed paths
+                // Ignore unreadable roots
             }
         }
+    }
 
-        if (fullTargetPath.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase))
+    private static void ProcessScopeCsprojQueue(ScopeDiscoveryState state)
+    {
+        while (state.CsprojQueue.Count > 0)
         {
-            EnqueueCsproj(fullTargetPath);
-        }
-        else
-        {
-            foreach (var root in roots.ToList())
-            {
-                if (!Directory.Exists(root)) continue;
-                try
-                {
-                    foreach (var csproj in Directory.EnumerateFiles(root, "*.csproj", SearchOption.AllDirectories))
-                    {
-                        EnqueueCsproj(csproj);
-                    }
-                }
-                catch
-                {
-                    // Ignore unreadable roots
-                }
-            }
-        }
-
-        while (queue.Count > 0)
-        {
-            var csproj = queue.Dequeue();
+            var csproj = state.CsprojQueue.Dequeue();
             var csprojDir = Path.GetDirectoryName(csproj);
-            AddRoot(csprojDir);
+            AddScopeRoot(state, csprojDir);
             try
             {
                 var (linkedFiles, linkedDirs) = CsprojMetadataReader.ReadLinkedCompilePaths(csproj);
-                foreach (var linkedFile in linkedFiles) AddExtra(linkedFile);
-                foreach (var linkedDir in linkedDirs) AddRoot(linkedDir);
-                foreach (var imported in CsprojMetadataReader.ReadImportedProjectFiles(csproj)) AddExtra(imported);
+                foreach (var linkedFile in linkedFiles) AddScopeExtra(state, linkedFile);
+                foreach (var linkedDir in linkedDirs) AddScopeRoot(state, linkedDir);
+                foreach (var imported in CsprojMetadataReader.ReadImportedProjectFiles(csproj)) AddScopeExtra(state, imported);
 
                 var meta = CsprojMetadataReader.Read(csproj);
                 foreach (var relRef in meta.ProjectReferences)
                 {
-                    try
-                    {
-                        var refFull = Path.GetFullPath(Path.Combine(
-                            csprojDir ?? string.Empty,
-                            relRef.Replace('\\', Path.DirectorySeparatorChar)));
-                        AddRoot(Path.GetDirectoryName(refFull));
-                        EnqueueCsproj(refFull);
-                    }
-                    catch
-                    {
-                        // Ignore malformed reference paths
-                    }
+                    AddProjectReferenceScope(state, csprojDir, relRef);
                 }
             }
             catch
@@ -916,14 +1050,31 @@ public sealed class WorkspaceSessionManager : IDisposable
                 // Ignore malformed projects
             }
         }
+    }
 
-        foreach (var root in roots.ToList())
+    private static void AddProjectReferenceScope(ScopeDiscoveryState state, string? csprojDir, string relRef)
+    {
+        try
         {
-            foreach (var file in CsprojMetadataReader.FindAncestorMsBuildFiles(root)) AddExtra(file);
-            foreach (var file in CsprojMetadataReader.FindAncestorEditorConfigs(root)) AddExtra(file);
+            var refFull = Path.GetFullPath(Path.Combine(
+                csprojDir ?? string.Empty,
+                relRef.Replace('\\', Path.DirectorySeparatorChar)));
+            AddScopeRoot(state, Path.GetDirectoryName(refFull));
+            EnqueueScopeCsproj(state, refFull);
         }
+        catch
+        {
+            // Ignore malformed reference paths
+        }
+    }
 
-        return (roots, extras);
+    private static void AddAncestorScopeExtras(ScopeDiscoveryState state)
+    {
+        foreach (var root in state.Roots.ToList())
+        {
+            foreach (var file in CsprojMetadataReader.FindAncestorMsBuildFiles(root)) AddScopeExtra(state, file);
+            foreach (var file in CsprojMetadataReader.FindAncestorEditorConfigs(root)) AddScopeExtra(state, file);
+        }
     }
 
     private static (List<string> Roots, List<string> ExtraFiles) CollectWatchRootsAndExtras(string initialWatchRoot, ArchitectureSnapshot snapshot)
@@ -937,7 +1088,17 @@ public sealed class WorkspaceSessionManager : IDisposable
 
         var visitedCsprojs = new HashSet<string>(PathKeyComparer);
         var queue = new Queue<string>();
+        AddSnapshotProjectWatchRoots(snapshot, roots, visitedCsprojs, queue);
+        WalkProjectReferenceWatchScope(queue, roots, extraFiles, visitedCsprojs);
+        return (roots, extraFiles);
+    }
 
+    private static void AddSnapshotProjectWatchRoots(
+        ArchitectureSnapshot snapshot,
+        List<string> roots,
+        HashSet<string> visitedCsprojs,
+        Queue<string> queue)
+    {
         foreach (var proj in snapshot.Graph.Projects)
         {
             if (string.IsNullOrWhiteSpace(proj.FilePath))
@@ -963,8 +1124,15 @@ public sealed class WorkspaceSessionManager : IDisposable
                 // Ignore malformed paths
             }
         }
+    }
 
-        // Also walk transitive <ProjectReference> paths and linked <Compile Include=".." /> files
+    // Also walk transitive <ProjectReference> paths and linked <Compile Include=".." /> files
+    private static void WalkProjectReferenceWatchScope(
+        Queue<string> queue,
+        List<string> roots,
+        List<string> extraFiles,
+        HashSet<string> visitedCsprojs)
+    {
         while (queue.Count > 0)
         {
             var csproj = queue.Dequeue();
@@ -979,27 +1147,35 @@ public sealed class WorkspaceSessionManager : IDisposable
             var meta = CsprojMetadataReader.Read(csproj);
             foreach (var relRef in meta.ProjectReferences)
             {
-                try
-                {
-                    var refFull = Path.GetFullPath(Path.Combine(csprojDir, relRef.Replace('\\', Path.DirectorySeparatorChar)));
-                    var refDir = Path.GetDirectoryName(refFull);
-                    if (!string.IsNullOrWhiteSpace(refDir) && Directory.Exists(refDir))
-                    {
-                        roots.Add(refDir);
-                    }
-                    if (File.Exists(refFull) && visitedCsprojs.Add(refFull))
-                    {
-                        queue.Enqueue(refFull);
-                    }
-                }
-                catch
-                {
-                    // Ignore malformed reference paths
-                }
+                AppendProjectReferenceWatchScope(csprojDir, relRef, roots, queue, visitedCsprojs);
             }
         }
+    }
 
-        return (roots, extraFiles);
+    private static void AppendProjectReferenceWatchScope(
+        string csprojDir,
+        string relRef,
+        List<string> roots,
+        Queue<string> queue,
+        HashSet<string> visitedCsprojs)
+    {
+        try
+        {
+            var refFull = Path.GetFullPath(Path.Combine(csprojDir, relRef.Replace('\\', Path.DirectorySeparatorChar)));
+            var refDir = Path.GetDirectoryName(refFull);
+            if (!string.IsNullOrWhiteSpace(refDir) && Directory.Exists(refDir))
+            {
+                roots.Add(refDir);
+            }
+            if (File.Exists(refFull) && visitedCsprojs.Add(refFull))
+            {
+                queue.Enqueue(refFull);
+            }
+        }
+        catch
+        {
+            // Ignore malformed reference paths
+        }
     }
 
     private static bool NeedsExpandedTracker(FileChangeTracker currentTracker, List<string> allRoots, List<string> allExtras)
@@ -1153,6 +1329,29 @@ public sealed class WorkspaceSessionManager : IDisposable
             _explicitBaselineKeys.Clear();
             _baselineAccessSequences.Clear();
         }
+    }
+
+    private sealed class ColdLoadState(
+        FileChangeTracker tracker,
+        bool watchBinaries,
+        bool isSingleBinaryTarget,
+        string initialWatchRoot)
+    {
+        public FileChangeTracker Tracker { get; set; } = tracker;
+        public FileChangeTracker? DiskCandidateTracker { get; set; }
+        public bool WatchBinaries { get; } = watchBinaries;
+        public bool IsSingleBinaryTarget { get; } = isSingleBinaryTarget;
+        public string InitialWatchRoot { get; } = initialWatchRoot;
+    }
+
+    private sealed class ScopeDiscoveryState(StringComparer comparer)
+    {
+        public List<string> Roots { get; } = [];
+        public HashSet<string> SeenRoots { get; } = new(comparer);
+        public List<string> ExtraFiles { get; } = [];
+        public HashSet<string> SeenExtras { get; } = new(comparer);
+        public Queue<string> CsprojQueue { get; } = new();
+        public HashSet<string> VisitedCsprojs { get; } = new(comparer);
     }
 
     private sealed class CacheEntry(

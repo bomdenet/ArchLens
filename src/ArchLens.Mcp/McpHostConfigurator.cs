@@ -8,6 +8,7 @@ using ArchLens.Rules.Yaml;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using ModelContextProtocol;
+using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
 
 namespace ArchLens.Mcp;
@@ -81,70 +82,111 @@ internal static class McpHostConfigurator
                 return result;
             });
             filters.AddCallToolFilter(next => async (context, cancellationToken) =>
-            {
-                var toolName = context.Params?.Name ?? "tool";
-                if (context.Params?.Arguments is { Count: > 0 } providedArgs &&
-                    toolAllowedParams.TryGetValue(toolName, out var allowedParams))
-                {
-                    var validationError = ToolArgumentValidator.Validate(
-                        toolName, providedArgs, allowedParams, out var normalizedIntegralArgs);
-                    if (validationError is not null)
-                    {
-                        return McpResponseFormatter.Error(
-                            "invalid_argument",
-                            validationError.Message,
-                            hint: validationError.Hint);
-                    }
-
-                    if (normalizedIntegralArgs is not null && context.Params is not null)
-                    {
-                        context.Params.Arguments = normalizedIntegralArgs;
-                    }
-                }
-
-                try
-                {
-                    return await next(context, cancellationToken);
-                }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                {
-                    throw;
-                }
-                catch (Exception ex) when (ex is ArgumentException or System.Text.Json.JsonException or FormatException)
-                {
-                    return McpResponseFormatter.Error(
-                        "invalid_argument",
-                        $"Invalid arguments for '{toolName}': {McpResponseFormatter.CleanExceptionMessage(ex)}",
-                        hint: "Check the required parameter names and JSON value types in tools/list and try again.");
-                }
-            });
+                await HandleCallToolAsync(
+                    async () => await next(context, cancellationToken),
+                    context.Params,
+                    cancellationToken,
+                    toolAllowedParams));
             filters.AddGetPromptFilter(next => async (context, cancellationToken) =>
-            {
-                try
-                {
-                    return await next(context, cancellationToken);
-                }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                {
-                    throw;
-                }
-                catch (Exception ex) when (ex is ArgumentException or System.Text.Json.JsonException or FormatException)
-                {
-                    var promptName = context.Params?.Name ?? "prompt";
-                    throw new McpProtocolException(
-                        $"Invalid arguments for prompt '{promptName}': {McpResponseFormatter.CleanExceptionMessage(ex)}",
-                        McpErrorCode.InvalidParams);
-                }
-            });
+                await HandleGetPromptAsync(
+                    async () => await next(context, cancellationToken),
+                    context.Params,
+                    cancellationToken));
             filters.AddReadResourceFilter(next => async (context, cancellationToken) =>
             {
-                if (string.IsNullOrWhiteSpace(context.Params?.Uri))
-                {
-                    throw new McpProtocolException(
-                        "Missing required parameter 'uri' for resources/read.",
-                        McpErrorCode.InvalidParams);
-                }
+                ValidateReadResourceRequest(context.Params);
                 return await next(context, cancellationToken);
             });
         });
+
+    private static async Task<CallToolResult> HandleCallToolAsync(
+        Func<Task<CallToolResult>> invokeNext,
+        CallToolRequestParams? parameters,
+        CancellationToken cancellationToken,
+        IReadOnlyDictionary<string, Dictionary<string, ToolArgumentValidator.ToolParameterInfo>> toolAllowedParams)
+    {
+        var toolName = parameters?.Name ?? "tool";
+        var validationFailure = ValidateCallToolRequest(parameters, toolName, toolAllowedParams);
+        if (validationFailure is not null)
+        {
+            return validationFailure;
+        }
+
+        try
+        {
+            return await invokeNext();
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is ArgumentException or System.Text.Json.JsonException or FormatException)
+        {
+            return McpResponseFormatter.Error(
+                "invalid_argument",
+                $"Invalid arguments for '{toolName}': {McpResponseFormatter.CleanExceptionMessage(ex)}",
+                hint: "Check the required parameter names and JSON value types in tools/list and try again.");
+        }
+    }
+
+    private static CallToolResult? ValidateCallToolRequest(
+        CallToolRequestParams? parameters,
+        string toolName,
+        IReadOnlyDictionary<string, Dictionary<string, ToolArgumentValidator.ToolParameterInfo>> toolAllowedParams)
+    {
+        if (parameters?.Arguments is not { Count: > 0 } providedArgs ||
+            !toolAllowedParams.TryGetValue(toolName, out var allowedParams))
+        {
+            return null;
+        }
+
+        var validationError = ToolArgumentValidator.Validate(
+            toolName, providedArgs, allowedParams, out var normalizedIntegralArgs);
+        if (validationError is not null)
+        {
+            return McpResponseFormatter.Error(
+                "invalid_argument",
+                validationError.Message,
+                hint: validationError.Hint);
+        }
+
+        if (normalizedIntegralArgs is not null && parameters is not null)
+        {
+            parameters.Arguments = normalizedIntegralArgs;
+        }
+
+        return null;
+    }
+
+    private static async Task<GetPromptResult> HandleGetPromptAsync(
+        Func<Task<GetPromptResult>> invokeNext,
+        GetPromptRequestParams? parameters,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await invokeNext();
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is ArgumentException or System.Text.Json.JsonException or FormatException)
+        {
+            var promptName = parameters?.Name ?? "prompt";
+            throw new McpProtocolException(
+                $"Invalid arguments for prompt '{promptName}': {McpResponseFormatter.CleanExceptionMessage(ex)}",
+                McpErrorCode.InvalidParams);
+        }
+    }
+
+    private static void ValidateReadResourceRequest(ReadResourceRequestParams? parameters)
+    {
+        if (string.IsNullOrWhiteSpace(parameters?.Uri))
+        {
+            throw new McpProtocolException(
+                "Missing required parameter 'uri' for resources/read.",
+                McpErrorCode.InvalidParams);
+        }
+    }
 }

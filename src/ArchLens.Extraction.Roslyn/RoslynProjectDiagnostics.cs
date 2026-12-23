@@ -65,167 +65,25 @@ internal static class RoslynProjectDiagnostics
 
         foreach (var sel in selectedProjects)
         {
-            if (!compiledNames.Contains(sel.NormalizedName))
-            {
-                degradedSet.Add(sel.NormalizedName);
-                degradedDetails.Add(new DegradedProjectInfo(sel.NormalizedName, "COMPILATION_FAILED", $"Could not obtain Roslyn compilation for '{sel.NormalizedName}'."));
-                continue;
-            }
-
-            var projPath = sel.Project.FilePath;
-            var projFileName = string.IsNullOrWhiteSpace(projPath) ? null : Path.GetFileName(projPath);
-            var msbuildErrorMsg = string.Empty;
-            var hasExplicitXmlOrImportError = !string.IsNullOrWhiteSpace(projPath) &&
-                TryFindMissingUnconditionalImportOrMalformedXml(projPath, out msbuildErrorMsg);
-            if (hasExplicitXmlOrImportError)
-            {
-                diagnostics.Add(new ExtractionDiagnostic(ExtractionDiagnosticSeverity.Warning, msbuildErrorMsg, "MSBuildWorkspace"));
-                degradedSet.Add(sel.NormalizedName);
-                degradedDetails.Add(ParseDegradedProjectInfo(sel.NormalizedName, msbuildErrorMsg, projPath));
-                continue;
-            }
-
-            var syntaxFailure = diagnostics.FirstOrDefault(d =>
-                d.Source == "RoslynSyntax" &&
-                d.Severity >= ExtractionDiagnosticSeverity.Error &&
-                d.Message.StartsWith($"[{sel.NormalizedName}]", StringComparison.OrdinalIgnoreCase));
-
-            var compilerFailure = diagnostics.FirstOrDefault(d =>
-                d.Source == "RoslynCompiler" &&
-                d.Severity >= ExtractionDiagnosticSeverity.Error &&
-                d.Message.StartsWith($"[{sel.NormalizedName}]", StringComparison.OrdinalIgnoreCase));
-
-            var assetsState = !string.IsNullOrWhiteSpace(projPath)
-                ? InspectProjectRestoreAssets(projPath)
-                : RestoreAssetsState.Unknown;
-
-            var hasPackageRefs = !string.IsNullOrWhiteSpace(projPath) &&
-                ((!string.IsNullOrWhiteSpace(sel.TargetFramework)
-                    ? CsprojMetadataReader.Read(projPath, sel.TargetFramework).PackageReferences.Count > 0
-                    : projectMetaByPath is not null &&
-                      projectMetaByPath.TryGetValue(projPath, out var meta) &&
-                      meta.PackageReferences.Count > 0));
-
-            var matchingMsBuildDiags = diagnostics.Where(d =>
-                d.Source == "MSBuildWorkspace" &&
-                d.Severity >= ExtractionDiagnosticSeverity.Warning &&
-                ((!string.IsNullOrWhiteSpace(projPath) && d.Message.Contains(projPath, StringComparison.OrdinalIgnoreCase)) ||
-                 (!string.IsNullOrWhiteSpace(projFileName) && d.Message.Contains(projFileName, StringComparison.OrdinalIgnoreCase))))
-                .ToList();
-
-            if (syntaxFailure is not null)
-            {
-                degradedSet.Add(sel.NormalizedName);
-                degradedDetails.Add(new DegradedProjectInfo(sel.NormalizedName, "SYNTAX_ERROR", syntaxFailure.Message));
-                continue;
-            }
-
-            // Check restore state before attributing RoslynCompiler errors (CS0234/CS0246 from missing NuGet refs) as COMPILE_ERROR.
-            if (assetsState == RestoreAssetsState.Failed || (hasPackageRefs && assetsState == RestoreAssetsState.Missing))
-            {
-                degradedSet.Add(sel.NormalizedName);
-                var msg = assetsState == RestoreAssetsState.Failed
-                    ? $"NuGet restore failed for '{sel.NormalizedName}' (obj/project.assets.json contains restore errors)."
-                    : $"NuGet restore required for '{sel.NormalizedName}': project declares PackageReference entries but obj/project.assets.json was not found.";
-                diagnostics.Add(new ExtractionDiagnostic(ExtractionDiagnosticSeverity.Warning, msg, "MSBuildWorkspace"));
-                degradedDetails.Add(new DegradedProjectInfo(sel.NormalizedName, "RESTORE_REQUIRED", msg));
-                continue;
-            }
-
-            ExtractionDiagnostic? workspaceFailure = compilerFailure;
-            if (workspaceFailure is null && matchingMsBuildDiags.Count > 0)
-            {
-                var compiledCleanly = compiledNames.Contains(sel.NormalizedName);
-                foreach (var msbDiag in matchingMsBuildDiags)
-                {
-                    if (IsNuGetAuditDiagnostic(msbDiag.Message) ||
-                        IsNonFatalNuGetWarningDiagnostic(msbDiag.Message, assetsState) ||
-                        (compiledCleanly && (IsUnselectedTfmCompileTargetDiagnostic(msbDiag.Message) ||
-                                             IsNonFatalBuildTaskDiagnostic(msbDiag.Message))))
-                    {
-                        nonFatalWorkspaceDiagnostics.Add(msbDiag);
-                        continue;
-                    }
-                    workspaceFailure = msbDiag;
-                    break;
-                }
-            }
-
-            if (workspaceFailure is not null)
-            {
-                degradedSet.Add(sel.NormalizedName);
-                degradedDetails.Add(workspaceFailure.Source switch
-                {
-                    "RoslynCompiler" => new DegradedProjectInfo(sel.NormalizedName, "COMPILE_ERROR", workspaceFailure.Message),
-                    _ => ParseDegradedProjectInfo(sel.NormalizedName, workspaceFailure.Message, projPath)
-                });
-                continue;
-            }
+            ProcessSelectedProject(sel, compiledNames, diagnostics, projectMetaByPath, degradedSet, degradedDetails, nonFatalWorkspaceDiagnostics);
         }
 
-        var missingCount = 0;
-        if (missingDeclaredProjects is { Count: > 0 })
-        {
-            foreach (var missingName in missingDeclaredProjects)
-            {
-                if (selectedNames.Contains(missingName)) continue;
-                missingCount++;
-                if (degradedSet.Add(missingName))
-                {
-                    degradedDetails.Add(new DegradedProjectInfo(
-                        missingName,
-                        "MISSING_PROJECT",
-                        $"Project '{missingName}' declared in solution file was not found on disk."));
-                }
-            }
-        }
-
-        var selectedCsprojFileNames = selectedProjects
-            .Select(s => string.IsNullOrWhiteSpace(s.Project.FilePath) ? null : Path.GetFileName(s.Project.FilePath))
-            .Where(n => !string.IsNullOrWhiteSpace(n))
-            .Select(n => n!)
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
-
-        // Also catch general MSBuild workspace failures that did not match a specific loaded project name,
-        // excluding unsupported non-C# companion projects (e.g. docker-compose.dcproj, .sqlproj, .esproj)
-        // and diagnostics targeting excluded (e.g. test) .csproj files.
-        var hasUnattributedFailure = degradedSet.Count == 0 && diagnostics.Any(d =>
-            d.Source == "MSBuildWorkspace" &&
-            d.Severity >= ExtractionDiagnosticSeverity.Warning &&
-            !nonFatalWorkspaceDiagnostics.Contains(d) &&
-            !IsNuGetAuditDiagnostic(d.Message) &&
-            !IsUnsupportedNonLanguageProjectDiagnostic(d.Message) &&
-            !IsUnselectedTfmCompileTargetDiagnostic(d.Message) &&
-            !IsNonFatalBuildTaskDiagnostic(d.Message) &&
-            !ReferencesExcludedCsproj(d.Message, selectedCsprojFileNames));
+        var missingCount = AddMissingDeclaredProjects(missingDeclaredProjects, selectedNames, degradedSet, degradedDetails);
+        var selectedCsprojFileNames = GetSelectedCsprojFileNames(selectedProjects);
+        var hasUnattributedFailure = HasUnattributedWorkspaceFailure(
+            degradedSet, diagnostics, nonFatalWorkspaceDiagnostics, selectedCsprojFileNames);
 
         var expected = selectedProjects.Count + missingCount;
         var degradedCount = degradedSet.Count;
         var loadedClean = Math.Max(0, compiledProjects.Count - degradedSet.Count(compiledNames.Contains));
         var isDegraded = degradedCount > 0 || loadedClean < expected || hasUnattributedFailure;
         var degradedList = degradedSet.Count > 0 ? degradedSet.OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToList() : null;
-
-        string? note = null;
-        if (isDegraded)
-        {
-            if (degradedList is { Count: > 0 })
-            {
-                var allCompileOrSyntax = degradedDetails.Count > 0 &&
-                                         degradedDetails.All(d => d.ErrorCode is "SYNTAX_ERROR" or "COMPILE_ERROR");
-                var hasRestoreOrMissingRef = degradedDetails.Any(d =>
-                    d.ErrorCode is "RESTORE_REQUIRED" or "MISSING_ASSEMBLY" or "NETSDK1004" or "NETSDK1064" ||
-                    (d.ErrorCode is not null && d.ErrorCode.StartsWith("NU11", StringComparison.OrdinalIgnoreCase)));
-                note = allCompileOrSyntax
-                    ? $"{degradedList.Count} of {expected} project(s) had C# syntax/compile errors ({string.Join(", ", degradedList)}); type and edge counts may be incomplete. Fix the compilation errors shown in diagnostics."
-                    : hasRestoreOrMissingRef
-                        ? $"{degradedList.Count} of {expected} project(s) had MSBuild load failures ({string.Join(", ", degradedList)}); type and edge counts may be incomplete. Run 'dotnet restore' to resolve missing packages."
-                        : $"{degradedList.Count} of {expected} project(s) had MSBuild load/evaluation errors ({string.Join(", ", degradedList)}); type and edge counts may be incomplete. Inspect the MSBuild diagnostics and fix project evaluation errors.";
-            }
-            else
-            {
-                note = "MSBuild reported workspace load warnings; type and edge counts may be incomplete.";
-            }
-        }
+        var note = BuildLoadStatusNote(
+            isDegraded,
+            degradedList,
+            degradedDetails,
+            expected,
+            "MSBuild reported workspace load warnings; type and edge counts may be incomplete.");
 
         return new GraphLoadStatus(
             Backend: "roslyn",
@@ -239,6 +97,276 @@ internal static class RoslynProjectDiagnostics
             DegradedDetails: degradedDetails.Count > 0 ? degradedDetails : null,
             RazorComponentCount: razorComponentCount > 0 ? razorComponentCount : null);
     }
+
+    private static void ProcessSelectedProject(
+        SelectedProject sel,
+        HashSet<string> compiledNames,
+        List<ExtractionDiagnostic> diagnostics,
+        Dictionary<string, CsprojMetadata>? projectMetaByPath,
+        HashSet<string> degradedSet,
+        List<DegradedProjectInfo> degradedDetails,
+        HashSet<ExtractionDiagnostic> nonFatalWorkspaceDiagnostics)
+    {
+        if (!compiledNames.Contains(sel.NormalizedName))
+        {
+            degradedSet.Add(sel.NormalizedName);
+            degradedDetails.Add(new DegradedProjectInfo(sel.NormalizedName, "COMPILATION_FAILED", $"Could not obtain Roslyn compilation for '{sel.NormalizedName}'."));
+            return;
+        }
+
+        var projPath = sel.Project.FilePath;
+        if (TryAddMalformedMsBuildDegradation(sel, projPath, diagnostics, degradedSet, degradedDetails))
+        {
+            return;
+        }
+
+        var projFileName = string.IsNullOrWhiteSpace(projPath) ? null : Path.GetFileName(projPath);
+        var syntaxFailure = FindProjectFailure(diagnostics, "RoslynSyntax", sel.NormalizedName);
+        var compilerFailure = FindProjectFailure(diagnostics, "RoslynCompiler", sel.NormalizedName);
+        var assetsState = !string.IsNullOrWhiteSpace(projPath)
+            ? InspectProjectRestoreAssets(projPath)
+            : RestoreAssetsState.Unknown;
+        var hasPackageRefs = HasPackageReferences(sel, projPath, projectMetaByPath);
+        var matchingMsBuildDiags = FindMatchingMsBuildDiagnostics(diagnostics, projPath, projFileName);
+
+        if (syntaxFailure is not null)
+        {
+            degradedSet.Add(sel.NormalizedName);
+            degradedDetails.Add(new DegradedProjectInfo(sel.NormalizedName, "SYNTAX_ERROR", syntaxFailure.Message));
+            return;
+        }
+
+        if (TryAddRestoreDegradation(sel, assetsState, hasPackageRefs, diagnostics, degradedSet, degradedDetails))
+        {
+            return;
+        }
+
+        var compiledCleanly = compiledNames.Contains(sel.NormalizedName);
+        var workspaceFailure = ResolveWorkspaceFailure(
+            compilerFailure, matchingMsBuildDiags, assetsState, compiledCleanly, nonFatalWorkspaceDiagnostics);
+        if (workspaceFailure is null)
+        {
+            return;
+        }
+
+        degradedSet.Add(sel.NormalizedName);
+        degradedDetails.Add(workspaceFailure.Source switch
+        {
+            "RoslynCompiler" => new DegradedProjectInfo(sel.NormalizedName, "COMPILE_ERROR", workspaceFailure.Message),
+            _ => ParseDegradedProjectInfo(sel.NormalizedName, workspaceFailure.Message, projPath)
+        });
+    }
+
+    private static bool TryAddMalformedMsBuildDegradation(
+        SelectedProject sel,
+        string? projPath,
+        List<ExtractionDiagnostic> diagnostics,
+        HashSet<string> degradedSet,
+        List<DegradedProjectInfo> degradedDetails)
+    {
+        var msbuildErrorMsg = string.Empty;
+        var hasExplicitXmlOrImportError = !string.IsNullOrWhiteSpace(projPath) &&
+            TryFindMissingUnconditionalImportOrMalformedXml(projPath, out msbuildErrorMsg);
+        if (!hasExplicitXmlOrImportError)
+        {
+            return false;
+        }
+
+        diagnostics.Add(new ExtractionDiagnostic(ExtractionDiagnosticSeverity.Warning, msbuildErrorMsg, "MSBuildWorkspace"));
+        degradedSet.Add(sel.NormalizedName);
+        degradedDetails.Add(ParseDegradedProjectInfo(sel.NormalizedName, msbuildErrorMsg, projPath));
+        return true;
+    }
+
+    private static ExtractionDiagnostic? FindProjectFailure(
+        List<ExtractionDiagnostic> diagnostics,
+        string source,
+        string normalizedName)
+    {
+        return diagnostics.FirstOrDefault(d =>
+            d.Source == source &&
+            d.Severity >= ExtractionDiagnosticSeverity.Error &&
+            d.Message.StartsWith($"[{normalizedName}]", StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static bool HasPackageReferences(
+        SelectedProject sel,
+        string? projPath,
+        Dictionary<string, CsprojMetadata>? projectMetaByPath)
+    {
+        if (string.IsNullOrWhiteSpace(projPath))
+        {
+            return false;
+        }
+        if (!string.IsNullOrWhiteSpace(sel.TargetFramework))
+        {
+            return CsprojMetadataReader.Read(projPath, sel.TargetFramework).PackageReferences.Count > 0;
+        }
+        return projectMetaByPath is not null &&
+               projectMetaByPath.TryGetValue(projPath, out var meta) &&
+               meta.PackageReferences.Count > 0;
+    }
+
+    private static List<ExtractionDiagnostic> FindMatchingMsBuildDiagnostics(
+        List<ExtractionDiagnostic> diagnostics,
+        string? projPath,
+        string? projFileName)
+    {
+        return diagnostics.Where(d =>
+            d.Source == "MSBuildWorkspace" &&
+            d.Severity >= ExtractionDiagnosticSeverity.Warning &&
+            ((!string.IsNullOrWhiteSpace(projPath) && d.Message.Contains(projPath, StringComparison.OrdinalIgnoreCase)) ||
+             (!string.IsNullOrWhiteSpace(projFileName) && d.Message.Contains(projFileName, StringComparison.OrdinalIgnoreCase))))
+            .ToList();
+    }
+
+    private static bool TryAddRestoreDegradation(
+        SelectedProject sel,
+        RestoreAssetsState assetsState,
+        bool hasPackageRefs,
+        List<ExtractionDiagnostic> diagnostics,
+        HashSet<string> degradedSet,
+        List<DegradedProjectInfo> degradedDetails)
+    {
+        // Check restore state before attributing RoslynCompiler errors (CS0234/CS0246 from missing NuGet refs) as COMPILE_ERROR.
+        if (assetsState == RestoreAssetsState.Failed || (hasPackageRefs && assetsState == RestoreAssetsState.Missing))
+        {
+            degradedSet.Add(sel.NormalizedName);
+            var msg = assetsState == RestoreAssetsState.Failed
+                ? $"NuGet restore failed for '{sel.NormalizedName}' (obj/project.assets.json contains restore errors)."
+                : $"NuGet restore required for '{sel.NormalizedName}': project declares PackageReference entries but obj/project.assets.json was not found.";
+            diagnostics.Add(new ExtractionDiagnostic(ExtractionDiagnosticSeverity.Warning, msg, "MSBuildWorkspace"));
+            degradedDetails.Add(new DegradedProjectInfo(sel.NormalizedName, "RESTORE_REQUIRED", msg));
+            return true;
+        }
+        return false;
+    }
+
+    private static ExtractionDiagnostic? ResolveWorkspaceFailure(
+        ExtractionDiagnostic? compilerFailure,
+        List<ExtractionDiagnostic> matchingMsBuildDiags,
+        RestoreAssetsState assetsState,
+        bool compiledCleanly,
+        HashSet<ExtractionDiagnostic> nonFatalWorkspaceDiagnostics)
+    {
+        if (compilerFailure is not null)
+        {
+            return compilerFailure;
+        }
+
+        foreach (var msbDiag in matchingMsBuildDiags)
+        {
+            if (IsNonFatalWorkspaceDiagnostic(msbDiag.Message, assetsState, compiledCleanly))
+            {
+                nonFatalWorkspaceDiagnostics.Add(msbDiag);
+                continue;
+            }
+            return msbDiag;
+        }
+        return null;
+    }
+
+    private static bool IsNonFatalWorkspaceDiagnostic(string message, RestoreAssetsState assetsState, bool compiledCleanly) =>
+        IsNuGetAuditDiagnostic(message) ||
+        IsNonFatalNuGetWarningDiagnostic(message, assetsState) ||
+        (compiledCleanly && (IsUnselectedTfmCompileTargetDiagnostic(message) ||
+                             IsNonFatalBuildTaskDiagnostic(message)));
+
+    private static int AddMissingDeclaredProjects(
+        IReadOnlyList<string>? missingDeclaredProjects,
+        HashSet<string> selectedNames,
+        HashSet<string> degradedSet,
+        List<DegradedProjectInfo> degradedDetails)
+    {
+        var missingCount = 0;
+        if (missingDeclaredProjects is not { Count: > 0 })
+        {
+            return 0;
+        }
+
+        foreach (var missingName in missingDeclaredProjects)
+        {
+            if (selectedNames.Contains(missingName)) continue;
+            missingCount++;
+            if (degradedSet.Add(missingName))
+            {
+                degradedDetails.Add(new DegradedProjectInfo(
+                    missingName,
+                    "MISSING_PROJECT",
+                    $"Project '{missingName}' declared in solution file was not found on disk."));
+            }
+        }
+        return missingCount;
+    }
+
+    private static HashSet<string> GetSelectedCsprojFileNames(List<SelectedProject> selectedProjects)
+    {
+        return selectedProjects
+            .Select(s => string.IsNullOrWhiteSpace(s.Project.FilePath) ? null : Path.GetFileName(s.Project.FilePath))
+            .Where(n => !string.IsNullOrWhiteSpace(n))
+            .Select(n => n!)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+    }
+
+    private static bool HasUnattributedWorkspaceFailure(
+        HashSet<string> degradedSet,
+        List<ExtractionDiagnostic> diagnostics,
+        HashSet<ExtractionDiagnostic> nonFatalWorkspaceDiagnostics,
+        HashSet<string> selectedCsprojFileNames)
+    {
+        // Catch general MSBuild workspace failures not matched to a specific loaded project name,
+        // excluding non-C# companion projects and excluded (e.g. test) .csproj files.
+        return degradedSet.Count == 0 && diagnostics.Any(d =>
+            d.Source == "MSBuildWorkspace" &&
+            d.Severity >= ExtractionDiagnosticSeverity.Warning &&
+            !nonFatalWorkspaceDiagnostics.Contains(d) &&
+            !IsNuGetAuditDiagnostic(d.Message) &&
+            !IsUnsupportedNonLanguageProjectDiagnostic(d.Message) &&
+            !IsUnselectedTfmCompileTargetDiagnostic(d.Message) &&
+            !IsNonFatalBuildTaskDiagnostic(d.Message) &&
+            !ReferencesExcludedCsproj(d.Message, selectedCsprojFileNames));
+    }
+
+    private static string? BuildLoadStatusNote(
+        bool isDegraded,
+        List<string>? degradedList,
+        List<DegradedProjectInfo> degradedDetails,
+        int expected,
+        string? fallbackNote)
+    {
+        if (!isDegraded)
+        {
+            return null;
+        }
+        if (degradedList is { Count: > 0 })
+        {
+            return BuildDegradedDetailsNote(degradedList, degradedDetails, expected);
+        }
+        return fallbackNote;
+    }
+
+    private static string BuildDegradedDetailsNote(
+        List<string> degradedList,
+        List<DegradedProjectInfo> degradedDetails,
+        int expected)
+    {
+        var allCompileOrSyntax = degradedDetails.Count > 0 &&
+                                 degradedDetails.All(d => d.ErrorCode is "SYNTAX_ERROR" or "COMPILE_ERROR");
+        if (allCompileOrSyntax)
+        {
+            return $"{degradedList.Count} of {expected} project(s) had C# syntax/compile errors ({string.Join(", ", degradedList)}); type and edge counts may be incomplete. Fix the compilation errors shown in diagnostics.";
+        }
+        if (HasRestoreOrMissingRef(degradedDetails))
+        {
+            return $"{degradedList.Count} of {expected} project(s) had MSBuild load failures ({string.Join(", ", degradedList)}); type and edge counts may be incomplete. Run 'dotnet restore' to resolve missing packages.";
+        }
+        return $"{degradedList.Count} of {expected} project(s) had MSBuild load/evaluation errors ({string.Join(", ", degradedList)}); type and edge counts may be incomplete. Inspect the MSBuild diagnostics and fix project evaluation errors.";
+    }
+
+    private static bool HasRestoreOrMissingRef(List<DegradedProjectInfo> degradedDetails) =>
+        degradedDetails.Any(d =>
+            d.ErrorCode is "RESTORE_REQUIRED" or "MISSING_ASSEMBLY" or "NETSDK1004" or "NETSDK1064" ||
+            (d.ErrorCode is not null && d.ErrorCode.StartsWith("NU11", StringComparison.OrdinalIgnoreCase)));
 
     internal static List<ExtractionDiagnostic> MergeIncrementalDiagnostics(
         IReadOnlyList<ExtractionDiagnostic> previousDiagnostics,
@@ -278,55 +406,8 @@ internal static class RoslynProjectDiagnostics
         var degradedSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var degradedDetailsByProj = new Dictionary<string, DegradedProjectInfo>(StringComparer.OrdinalIgnoreCase);
 
-        // Preserve degradation state for unaffected projects, and preserve non-compile MSBuild errors on dirty projects.
-        if (previousStatus?.DegradedDetails is { Count: > 0 } prevDetails)
-        {
-            foreach (var detail in prevDetails)
-            {
-                var isCompileOnly = detail.ErrorCode is "SYNTAX_ERROR" or "COMPILE_ERROR" or "COMPILATION_FAILED";
-                if (!dirtyNames.Contains(detail.Project) || !isCompileOnly)
-                {
-                    degradedSet.Add(detail.Project);
-                    degradedDetailsByProj[detail.Project] = detail;
-                }
-            }
-        }
-        if (previousStatus?.DegradedProjects is { Count: > 0 } prevProjs)
-        {
-            foreach (var p in prevProjs)
-            {
-                if (!dirtyNames.Contains(p))
-                {
-                    degradedSet.Add(p);
-                }
-            }
-        }
-
-        // Re-evaluate compile/syntax health for every recompiled dirty project.
-        foreach (var sel in dirtyProjects)
-        {
-            if (!compiledDirtyNames.Contains(sel.NormalizedName))
-            {
-                degradedSet.Add(sel.NormalizedName);
-                degradedDetailsByProj[sel.NormalizedName] = new DegradedProjectInfo(
-                    sel.NormalizedName, "COMPILATION_FAILED", $"Could not obtain Roslyn compilation for '{sel.NormalizedName}'.");
-                continue;
-            }
-
-            var compilerFailure = dirtyDiagnostics.FirstOrDefault(d =>
-                (d.Source is "RoslynSyntax" or "RoslynCompiler") &&
-                d.Severity >= ExtractionDiagnosticSeverity.Error &&
-                d.Message.StartsWith($"[{sel.NormalizedName}]", StringComparison.OrdinalIgnoreCase));
-
-            if (compilerFailure is not null)
-            {
-                degradedSet.Add(sel.NormalizedName);
-                degradedDetailsByProj[sel.NormalizedName] = new DegradedProjectInfo(
-                    sel.NormalizedName,
-                    compilerFailure.Source == "RoslynSyntax" ? "SYNTAX_ERROR" : "COMPILE_ERROR",
-                    compilerFailure.Message);
-            }
-        }
+        PreservePreviousDegradations(previousStatus, dirtyNames, degradedSet, degradedDetailsByProj);
+        EvaluateDirtyProjects(dirtyProjects, compiledDirtyNames, dirtyDiagnostics, degradedSet, degradedDetailsByProj);
 
         var expected = Math.Max(previousStatus?.ProjectsExpected ?? allProjects.Count, allProjects.Count);
         var degradedCount = degradedSet.Count;
@@ -336,28 +417,8 @@ internal static class RoslynProjectDiagnostics
         var degradedDetails = degradedDetailsByProj.Values
             .OrderBy(d => d.Project, StringComparer.OrdinalIgnoreCase)
             .ToList();
-
-        string? note = null;
-        if (isDegraded)
-        {
-            if (degradedList is { Count: > 0 })
-            {
-                var allCompileOrSyntax = degradedDetails.Count > 0 &&
-                                         degradedDetails.All(d => d.ErrorCode is "SYNTAX_ERROR" or "COMPILE_ERROR");
-                var hasRestoreOrMissingRef = degradedDetails.Any(d =>
-                    d.ErrorCode is "RESTORE_REQUIRED" or "MISSING_ASSEMBLY" or "NETSDK1004" or "NETSDK1064" ||
-                    (d.ErrorCode is not null && d.ErrorCode.StartsWith("NU11", StringComparison.OrdinalIgnoreCase)));
-                note = allCompileOrSyntax
-                    ? $"{degradedList.Count} of {expected} project(s) had C# syntax/compile errors ({string.Join(", ", degradedList)}); type and edge counts may be incomplete. Fix the compilation errors shown in diagnostics."
-                    : hasRestoreOrMissingRef
-                        ? $"{degradedList.Count} of {expected} project(s) had MSBuild load failures ({string.Join(", ", degradedList)}); type and edge counts may be incomplete. Run 'dotnet restore' to resolve missing packages."
-                        : $"{degradedList.Count} of {expected} project(s) had MSBuild load/evaluation errors ({string.Join(", ", degradedList)}); type and edge counts may be incomplete. Inspect the MSBuild diagnostics and fix project evaluation errors.";
-            }
-            else
-            {
-                note = previousStatus?.Note ?? "MSBuild reported workspace load warnings; type and edge counts may be incomplete.";
-            }
-        }
+        var fallbackNote = previousStatus?.Note ?? "MSBuild reported workspace load warnings; type and edge counts may be incomplete.";
+        var note = BuildLoadStatusNote(isDegraded, degradedList, degradedDetails, expected, fallbackNote);
 
         return new GraphLoadStatus(
             Backend: "roslyn",
@@ -372,6 +433,100 @@ internal static class RoslynProjectDiagnostics
             RazorComponentCount: previousStatus?.RazorComponentCount);
     }
 
+    private static void PreservePreviousDegradations(
+        GraphLoadStatus? previousStatus,
+        HashSet<string> dirtyNames,
+        HashSet<string> degradedSet,
+        Dictionary<string, DegradedProjectInfo> degradedDetailsByProj)
+    {
+        if (previousStatus is null)
+        {
+            return;
+        }
+        // Preserve degradation state for unaffected projects, and preserve non-compile MSBuild errors on dirty projects.
+        PreservePreviousDegradedDetails(previousStatus.DegradedDetails, dirtyNames, degradedSet, degradedDetailsByProj);
+        PreservePreviousDegradedProjects(previousStatus.DegradedProjects, dirtyNames, degradedSet);
+    }
+
+    private static void PreservePreviousDegradedDetails(
+        IReadOnlyList<DegradedProjectInfo>? previousDetails,
+        HashSet<string> dirtyNames,
+        HashSet<string> degradedSet,
+        Dictionary<string, DegradedProjectInfo> degradedDetailsByProj)
+    {
+        if (previousDetails is not { Count: > 0 })
+        {
+            return;
+        }
+        foreach (var detail in previousDetails)
+        {
+            var isCompileOnly = detail.ErrorCode is "SYNTAX_ERROR" or "COMPILE_ERROR" or "COMPILATION_FAILED";
+            if (!dirtyNames.Contains(detail.Project) || !isCompileOnly)
+            {
+                degradedSet.Add(detail.Project);
+                degradedDetailsByProj[detail.Project] = detail;
+            }
+        }
+    }
+
+    private static void PreservePreviousDegradedProjects(
+        IReadOnlyList<string>? previousProjects,
+        HashSet<string> dirtyNames,
+        HashSet<string> degradedSet)
+    {
+        if (previousProjects is not { Count: > 0 })
+        {
+            return;
+        }
+        foreach (var project in previousProjects)
+        {
+            if (!dirtyNames.Contains(project))
+            {
+                degradedSet.Add(project);
+            }
+        }
+    }
+
+    private static void EvaluateDirtyProjects(
+        IReadOnlyList<SelectedProject> dirtyProjects,
+        HashSet<string> compiledDirtyNames,
+        List<ExtractionDiagnostic> dirtyDiagnostics,
+        HashSet<string> degradedSet,
+        Dictionary<string, DegradedProjectInfo> degradedDetailsByProj)
+    {
+        // Re-evaluate compile/syntax health for every recompiled dirty project.
+        foreach (var sel in dirtyProjects)
+        {
+            if (!compiledDirtyNames.Contains(sel.NormalizedName))
+            {
+                degradedSet.Add(sel.NormalizedName);
+                degradedDetailsByProj[sel.NormalizedName] = new DegradedProjectInfo(
+                    sel.NormalizedName, "COMPILATION_FAILED", $"Could not obtain Roslyn compilation for '{sel.NormalizedName}'.");
+                continue;
+            }
+
+            var compilerFailure = FindDirtyCompilerFailure(dirtyDiagnostics, sel.NormalizedName);
+            if (compilerFailure is not null)
+            {
+                degradedSet.Add(sel.NormalizedName);
+                degradedDetailsByProj[sel.NormalizedName] = new DegradedProjectInfo(
+                    sel.NormalizedName,
+                    compilerFailure.Source == "RoslynSyntax" ? "SYNTAX_ERROR" : "COMPILE_ERROR",
+                    compilerFailure.Message);
+            }
+        }
+    }
+
+    private static ExtractionDiagnostic? FindDirtyCompilerFailure(
+        List<ExtractionDiagnostic> dirtyDiagnostics,
+        string normalizedName)
+    {
+        return dirtyDiagnostics.FirstOrDefault(d =>
+            (d.Source is "RoslynSyntax" or "RoslynCompiler") &&
+            d.Severity >= ExtractionDiagnosticSeverity.Error &&
+            d.Message.StartsWith($"[{normalizedName}]", StringComparison.OrdinalIgnoreCase));
+    }
+
     internal static List<string> FindMissingDeclaredSolutionProjects(string resolvedTarget, ExtractionOptions options)
     {
         var missing = new List<string>();
@@ -379,8 +534,19 @@ internal static class RoslynProjectDiagnostics
 
         var ext = Path.GetExtension(resolvedTarget);
         var baseDir = Path.GetDirectoryName(resolvedTarget) ?? Directory.GetCurrentDirectory();
-        var declaredPaths = new List<string>();
+        var declaredPaths = ReadDeclaredProjectPaths(resolvedTarget, ext);
 
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var rawPath in declaredPaths)
+        {
+            AddMissingSolutionProject(rawPath, baseDir, options, seen, missing);
+        }
+        return missing;
+    }
+
+    private static List<string> ReadDeclaredProjectPaths(string resolvedTarget, string ext)
+    {
+        var declaredPaths = new List<string>();
         try
         {
             if (ext.Equals(".slnx", StringComparison.OrdinalIgnoreCase))
@@ -404,30 +570,33 @@ internal static class RoslynProjectDiagnostics
         }
         catch
         {
-            return missing;
+            return [];
         }
+        return declaredPaths;
+    }
 
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var rawPath in declaredPaths)
+    private static void AddMissingSolutionProject(
+        string rawPath,
+        string baseDir,
+        ExtractionOptions options,
+        HashSet<string> seen,
+        List<string> missing)
+    {
+        var full = Path.GetFullPath(Path.Combine(baseDir, rawPath.Replace('\\', Path.DirectorySeparatorChar)));
+        if (File.Exists(full)) return;
+        var name = Path.GetFileNameWithoutExtension(full);
+        if (string.IsNullOrWhiteSpace(name)) return;
+        if (!options.IncludeTestProjects &&
+            (CsprojMetadataReader.IsTestProjectName(name) ||
+             CsprojMetadataReader.IsTestSupportProjectName(name) ||
+             CsprojMetadataReader.IsAuxiliaryProject(name, full, baseDir)))
         {
-            var full = Path.GetFullPath(Path.Combine(baseDir, rawPath.Replace('\\', Path.DirectorySeparatorChar)));
-            if (File.Exists(full)) continue;
-            var name = Path.GetFileNameWithoutExtension(full);
-            if (string.IsNullOrWhiteSpace(name)) continue;
-            if (!options.IncludeTestProjects &&
-                (CsprojMetadataReader.IsTestProjectName(name) ||
-                 CsprojMetadataReader.IsTestSupportProjectName(name) ||
-                 CsprojMetadataReader.IsAuxiliaryProject(name, full, baseDir)))
-            {
-                continue;
-            }
-            if (seen.Add(name))
-            {
-                missing.Add(name);
-            }
+            return;
         }
-
-        return missing;
+        if (seen.Add(name))
+        {
+            missing.Add(name);
+        }
     }
 
     internal static bool TryFindMissingUnconditionalImportOrMalformedXml(string csprojPath, out string errorMessage)
@@ -439,9 +608,17 @@ internal static class RoslynProjectDiagnostics
         {
             return true;
         }
+        return ScanAncestorDirectoryBuildFiles(csprojPath, visited, out errorMessage);
+    }
 
+    private static bool ScanAncestorDirectoryBuildFiles(
+        string csprojPath,
+        HashSet<string> visited,
+        out string errorMessage)
+    {
         // Also check automatic upward-imported Directory.Build.props / Directory.Build.targets
         // (MSBuildWorkspace can silently swallow MSB4019/MSB4024 failures originating from ancestor props/targets).
+        errorMessage = string.Empty;
         var dir = Path.GetDirectoryName(Path.GetFullPath(csprojPath));
         var foundProps = false;
         var foundTargets = false;
@@ -490,52 +667,80 @@ internal static class RoslynProjectDiagnostics
             return false;
         }
 
-        System.Xml.Linq.XDocument doc;
-        try
+        if (!TryLoadMsBuildDocument(fullFile, owningCsprojPath, out var doc, out errorMessage, out var malformed))
         {
-            doc = System.Xml.Linq.XDocument.Load(fullFile);
+            return malformed;
         }
-        catch (System.Xml.XmlException ex)
-        {
-            errorMessage = $"MSB4024: The imported project file \"{fullFile}\" could not be loaded. {ex.Message} [{owningCsprojPath}]";
-            return true;
-        }
-        catch
-        {
-            return false;
-        }
-
-        if (doc.Root is null) return false;
+        if (doc is null || doc.Root is null) return false;
         var fileDir = Path.GetDirectoryName(fullFile) ?? string.Empty;
         foreach (var imp in doc.Root.Descendants().Where(e => e.Name.LocalName == "Import"))
         {
-            if (imp.Attribute("Condition") is not null || imp.Attribute("Sdk") is not null)
-            {
-                continue;
-            }
-            var projAttr = imp.Attribute("Project")?.Value?.Trim();
-            if (string.IsNullOrWhiteSpace(projAttr) ||
-                projAttr.Contains('$', StringComparison.Ordinal) ||
-                projAttr.Contains('*', StringComparison.Ordinal))
-            {
-                continue;
-            }
-            var normProjAttr = projAttr.Replace('\\', Path.DirectorySeparatorChar);
-            var resolved = Path.IsPathRooted(normProjAttr)
-                ? normProjAttr
-                : Path.GetFullPath(Path.Combine(fileDir, normProjAttr));
-            if (!File.Exists(resolved))
-            {
-                errorMessage = $"MSB4019: The imported project \"{resolved}\" was not found. Confirm that the expression in the Import declaration is correct, and that the file exists on disk. [{owningCsprojPath}]";
-                return true;
-            }
-            if (ScanMsBuildFileForErrors(resolved, owningCsprojPath, visited, depth + 1, out errorMessage))
+            if (TryProcessUnconditionalImport(imp, fileDir, owningCsprojPath, visited, depth, out errorMessage))
             {
                 return true;
             }
         }
-
         return false;
+    }
+
+    private static bool TryLoadMsBuildDocument(
+        string fullFile,
+        string owningCsprojPath,
+        out System.Xml.Linq.XDocument? doc,
+        out string errorMessage,
+        out bool malformed)
+    {
+        errorMessage = string.Empty;
+        malformed = false;
+        try
+        {
+            doc = System.Xml.Linq.XDocument.Load(fullFile);
+            return true;
+        }
+        catch (System.Xml.XmlException ex)
+        {
+            doc = null;
+            malformed = true;
+            errorMessage = $"MSB4024: The imported project file \"{fullFile}\" could not be loaded. {ex.Message} [{owningCsprojPath}]";
+            return false;
+        }
+        catch
+        {
+            doc = null;
+            return false;
+        }
+    }
+
+    private static bool TryProcessUnconditionalImport(
+        System.Xml.Linq.XElement imp,
+        string fileDir,
+        string owningCsprojPath,
+        HashSet<string> visited,
+        int depth,
+        out string errorMessage)
+    {
+        errorMessage = string.Empty;
+        if (imp.Attribute("Condition") is not null || imp.Attribute("Sdk") is not null)
+        {
+            return false;
+        }
+        var projAttr = imp.Attribute("Project")?.Value?.Trim();
+        if (string.IsNullOrWhiteSpace(projAttr) ||
+            projAttr.Contains('$', StringComparison.Ordinal) ||
+            projAttr.Contains('*', StringComparison.Ordinal))
+        {
+            return false;
+        }
+        var normProjAttr = projAttr.Replace('\\', Path.DirectorySeparatorChar);
+        var resolved = Path.IsPathRooted(normProjAttr)
+            ? normProjAttr
+            : Path.GetFullPath(Path.Combine(fileDir, normProjAttr));
+        if (!File.Exists(resolved))
+        {
+            errorMessage = $"MSB4019: The imported project \"{resolved}\" was not found. Confirm that the expression in the Import declaration is correct, and that the file exists on disk. [{owningCsprojPath}]";
+            return true;
+        }
+        return ScanMsBuildFileForErrors(resolved, owningCsprojPath, visited, depth + 1, out errorMessage);
     }
 
     internal static bool IsUnselectedTfmCompileTargetDiagnostic(string message) =>
@@ -644,56 +849,102 @@ internal static class RoslynProjectDiagnostics
         }
 
         var projName = Path.GetFileNameWithoutExtension(fullProjPath);
+        var customPath = ResolveAssetsFromProjectProperties(fullProjPath, projDir, projName);
+        if (customPath is not null)
+        {
+            return customPath;
+        }
+        return FindArtifactsAssetsInAncestors(projDir, projName);
+    }
 
+    private static string? ResolveAssetsFromProjectProperties(string fullProjPath, string projDir, string projName)
+    {
         // Check custom BaseIntermediateOutputPath / ArtifactsPath / UseArtifactsOutput in .csproj and ancestor Directory.Build.props
         var propsToCheck = new List<string> { fullProjPath };
         propsToCheck.AddRange(CsprojMetadataReader.FindAncestorDirectoryBuildProps(projDir));
         foreach (var propsFile in propsToCheck)
         {
-            try
+            var candidate = ResolveAssetsFromPropertiesFile(propsFile, projDir, projName);
+            if (candidate is not null)
             {
-                var doc = System.Xml.Linq.XDocument.Load(propsFile);
-                var propsDir = Path.GetDirectoryName(propsFile) ?? projDir;
-
-                foreach (var el in doc.Descendants())
-                {
-                    var local = el.Name.LocalName;
-                    var val = el.Value?.Trim();
-                    if (string.IsNullOrWhiteSpace(val)) continue;
-
-                    if (local.Equals("BaseIntermediateOutputPath", StringComparison.OrdinalIgnoreCase) &&
-                        !val.Contains('$', StringComparison.Ordinal))
-                    {
-                        var rel = val.Replace('\\', Path.DirectorySeparatorChar);
-                        var baseInterm = Path.IsPathRooted(rel) ? rel : Path.GetFullPath(Path.Combine(propsDir, rel));
-                        var candidate = Path.Combine(baseInterm, "project.assets.json");
-                        if (File.Exists(candidate)) return candidate;
-                    }
-                    else if (local.Equals("ArtifactsPath", StringComparison.OrdinalIgnoreCase))
-                    {
-                        var expanded = val.Replace("$(MSBuildThisFileDirectory)", propsDir + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
-                                          .Replace('\\', Path.DirectorySeparatorChar);
-                        if (!expanded.Contains('$', StringComparison.Ordinal))
-                        {
-                            var artRoot = Path.IsPathRooted(expanded) ? expanded : Path.GetFullPath(Path.Combine(propsDir, expanded));
-                            var candidate = Path.Combine(artRoot, "obj", projName, "project.assets.json");
-                            if (File.Exists(candidate)) return candidate;
-                        }
-                    }
-                    else if (local.Equals("UseArtifactsOutput", StringComparison.OrdinalIgnoreCase) &&
-                             val.Equals("true", StringComparison.OrdinalIgnoreCase))
-                    {
-                        var candidate = Path.Combine(propsDir, "artifacts", "obj", projName, "project.assets.json");
-                        if (File.Exists(candidate)) return candidate;
-                    }
-                }
-            }
-            catch
-            {
-                // Ignore unreadable XML
+                return candidate;
             }
         }
+        return null;
+    }
 
+    private static string? ResolveAssetsFromPropertiesFile(string propsFile, string projDir, string projName)
+    {
+        try
+        {
+            var doc = System.Xml.Linq.XDocument.Load(propsFile);
+            var propsDir = Path.GetDirectoryName(propsFile) ?? projDir;
+            foreach (var el in doc.Descendants())
+            {
+                var candidate = ResolveAssetsFromPropertyElement(el, propsDir, projName);
+                if (candidate is not null)
+                {
+                    return candidate;
+                }
+            }
+        }
+        catch
+        {
+            // Ignore unreadable XML
+        }
+        return null;
+    }
+
+    private static string? ResolveAssetsFromPropertyElement(
+        System.Xml.Linq.XElement el,
+        string propsDir,
+        string projName)
+    {
+        var local = el.Name.LocalName;
+        var val = el.Value?.Trim();
+        if (string.IsNullOrWhiteSpace(val)) return null;
+
+        if (local.Equals("BaseIntermediateOutputPath", StringComparison.OrdinalIgnoreCase) &&
+            !val.Contains('$', StringComparison.Ordinal))
+        {
+            return ResolveBaseIntermediateAssets(val, propsDir);
+        }
+        if (local.Equals("ArtifactsPath", StringComparison.OrdinalIgnoreCase))
+        {
+            return ResolveArtifactsPathAssets(val, propsDir, projName);
+        }
+        if (local.Equals("UseArtifactsOutput", StringComparison.OrdinalIgnoreCase) &&
+            val.Equals("true", StringComparison.OrdinalIgnoreCase))
+        {
+            var candidate = Path.Combine(propsDir, "artifacts", "obj", projName, "project.assets.json");
+            return File.Exists(candidate) ? candidate : null;
+        }
+        return null;
+    }
+
+    private static string? ResolveBaseIntermediateAssets(string val, string propsDir)
+    {
+        var rel = val.Replace('\\', Path.DirectorySeparatorChar);
+        var baseInterm = Path.IsPathRooted(rel) ? rel : Path.GetFullPath(Path.Combine(propsDir, rel));
+        var candidate = Path.Combine(baseInterm, "project.assets.json");
+        return File.Exists(candidate) ? candidate : null;
+    }
+
+    private static string? ResolveArtifactsPathAssets(string val, string propsDir, string projName)
+    {
+        var expanded = val.Replace("$(MSBuildThisFileDirectory)", propsDir + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
+                          .Replace('\\', Path.DirectorySeparatorChar);
+        if (expanded.Contains('$', StringComparison.Ordinal))
+        {
+            return null;
+        }
+        var artRoot = Path.IsPathRooted(expanded) ? expanded : Path.GetFullPath(Path.Combine(propsDir, expanded));
+        var candidate = Path.Combine(artRoot, "obj", projName, "project.assets.json");
+        return File.Exists(candidate) ? candidate : null;
+    }
+
+    private static string? FindArtifactsAssetsInAncestors(string projDir, string projName)
+    {
         // Also walk ancestor directories up to 8 levels for standard .NET 8+ artifacts/obj/<ProjectName>/project.assets.json
         var cur = projDir;
         for (var depth = 0; depth < 8 && !string.IsNullOrEmpty(cur); depth++)
@@ -705,7 +956,6 @@ internal static class RoslynProjectDiagnostics
             }
             cur = Path.GetDirectoryName(cur);
         }
-
         return null;
     }
 
@@ -791,46 +1041,57 @@ internal static class RoslynProjectDiagnostics
                 cleaned.Add(diag);
                 continue;
             }
-
-            // Filter out non-fatal NuGet vulnerability audit advisories (NU1901-NU1904) surfaced as MSBuildWorkspace noise
-            if (IsNuGetAuditDiagnostic(diag.Message))
+            if (ShouldSkipWorkspaceDiagnostic(diag, selectedCsprojFileNames, excludedProjectMarkers))
             {
                 continue;
             }
-
-            // Filter out benign non-C# VS solution project warnings (e.g. docker-compose.dcproj, .esproj, .sqlproj)
-            if (IsUnsupportedNonLanguageProjectDiagnostic(diag.Message))
-            {
-                continue;
-            }
-
-            // Filter out MSBuild diagnostics targeting excluded test/auxiliary projects
-            if (ReferencesExcludedCsproj(diag.Message, selectedCsprojFileNames))
-            {
-                continue;
-            }
-            if (excludedProjectMarkers.Count > 0 &&
-                excludedProjectMarkers.Any(marker => diag.Message.Contains(marker, StringComparison.OrdinalIgnoreCase)) &&
-                !selectedCsprojFileNames.Any(selFn => diag.Message.Contains(selFn, StringComparison.OrdinalIgnoreCase)))
-            {
-                continue;
-            }
-
-            var truncatedMessage = TruncateWorkspaceDiagnosticMessage(diag.Message);
-            var key = (diag.Severity, diag.Source ?? string.Empty, truncatedMessage);
-            if (seenWorkspaceIndex.TryGetValue(key, out var existingIdx))
-            {
-                workspaceCounts[existingIdx] = workspaceCounts.GetValueOrDefault(existingIdx, 1) + 1;
-            }
-            else
-            {
-                var idx = cleaned.Count;
-                seenWorkspaceIndex[key] = idx;
-                workspaceCounts[idx] = 1;
-                cleaned.Add(diag with { Message = truncatedMessage });
-            }
+            AddOrMergeWorkspaceDiagnostic(diag, cleaned, seenWorkspaceIndex, workspaceCounts);
         }
 
+        AppendWorkspaceDuplicateCounts(cleaned, workspaceCounts);
+        diagnostics.Clear();
+        diagnostics.AddRange(cleaned);
+    }
+
+    private static bool ShouldSkipWorkspaceDiagnostic(
+        ExtractionDiagnostic diag,
+        HashSet<string> selectedCsprojFileNames,
+        HashSet<string> excludedProjectMarkers)
+    {
+        // Filter non-fatal NuGet vulnerability advisories and benign non-C# project warnings.
+        if (IsNuGetAuditDiagnostic(diag.Message)) return true;
+        if (IsUnsupportedNonLanguageProjectDiagnostic(diag.Message)) return true;
+        if (ReferencesExcludedCsproj(diag.Message, selectedCsprojFileNames)) return true;
+        if (excludedProjectMarkers.Count == 0) return false;
+        return excludedProjectMarkers.Any(marker => diag.Message.Contains(marker, StringComparison.OrdinalIgnoreCase)) &&
+               !selectedCsprojFileNames.Any(selFn => diag.Message.Contains(selFn, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static void AddOrMergeWorkspaceDiagnostic(
+        ExtractionDiagnostic diag,
+        List<ExtractionDiagnostic> cleaned,
+        Dictionary<(ExtractionDiagnosticSeverity Severity, string Source, string Message), int> seenWorkspaceIndex,
+        Dictionary<int, int> workspaceCounts)
+    {
+        var truncatedMessage = TruncateWorkspaceDiagnosticMessage(diag.Message);
+        var key = (diag.Severity, diag.Source ?? string.Empty, truncatedMessage);
+        if (seenWorkspaceIndex.TryGetValue(key, out var existingIdx))
+        {
+            workspaceCounts[existingIdx] = workspaceCounts.GetValueOrDefault(existingIdx, 1) + 1;
+        }
+        else
+        {
+            var idx = cleaned.Count;
+            seenWorkspaceIndex[key] = idx;
+            workspaceCounts[idx] = 1;
+            cleaned.Add(diag with { Message = truncatedMessage });
+        }
+    }
+
+    private static void AppendWorkspaceDuplicateCounts(
+        List<ExtractionDiagnostic> cleaned,
+        Dictionary<int, int> workspaceCounts)
+    {
         foreach (var (idx, count) in workspaceCounts)
         {
             if (count > 1)
@@ -839,9 +1100,6 @@ internal static class RoslynProjectDiagnostics
                 cleaned[idx] = d with { Message = $"{d.Message} (x{count})" };
             }
         }
-
-        diagnostics.Clear();
-        diagnostics.AddRange(cleaned);
     }
 
     internal static bool IsNuGetAuditDiagnostic(string message)

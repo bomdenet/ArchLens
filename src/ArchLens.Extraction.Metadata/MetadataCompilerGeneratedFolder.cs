@@ -68,16 +68,10 @@ internal static class MetadataCompilerGeneratedFolder
 
             // Only fold compiler-generated local functions / lambdas (names like "<Origin>g__Local|0_0", "<<Main>$>g__Foo|0_0", "<Origin>b__0_0")
             var originName = MetadataTypeClassifier.TryExtractOriginMethodName(mName);
-            if (string.IsNullOrEmpty(originName))
-            {
-                continue;
-            }
+            if (string.IsNullOrEmpty(originName)) continue;
 
             var rawDocPath = MetadataTypeClassifier.TryGetMethodRawPdbDocumentPath(asm.PdbReader, mh);
-            if (MetadataTypeClassifier.IsGeneratedPdbDocumentPath(rawDocPath, ctx.RootDir, ctx.GeneratedPathCache))
-            {
-                continue;
-            }
+            if (MetadataTypeClassifier.IsGeneratedPdbDocumentPath(rawDocPath, ctx.RootDir, ctx.GeneratedPathCache)) continue;
 
             var (loc, lines) = MetadataTypeClassifier.TryGetMethodSourceLocation(asm.PdbReader, mh, ctx.RootDir);
             if (loc is not null)
@@ -86,52 +80,79 @@ internal static class MetadataCompilerGeneratedFolder
                 stats.RecordLocation(loc, lines);
             }
 
-            if (!foldedHelpers.TryGetValue(originName, out var contrib))
-            {
-                contrib = new FoldedMethodContribution();
-                foldedHelpers[originName] = contrib;
-            }
-
+            var contrib = GetOrCreateContribution(foldedHelpers, originName);
             if (loc is not null)
             {
                 contrib.Locations.Add((loc, lines));
             }
 
             // If this local function itself is async/iterator, fold its state machine into the outer origin method
-            if (stateMachineTypeByMethod.TryGetValue(mh, out var ownSmType) &&
-                foldedByStateMachineType.TryGetValue(ownSmType, out var smContrib))
-            {
-                contrib.ExtraComplexity += smContrib.ExtraComplexity;
-                contrib.Locations.AddRange(smContrib.Locations);
-                contrib.IlReferences.AddRange(smContrib.IlReferences);
-                contrib.LocalFields.UnionWith(smContrib.LocalFields);
-                contrib.LocalMethods.UnionWith(smContrib.LocalMethods);
-            }
+            MergeOwnStateMachineContribution(stateMachineTypeByMethod, foldedByStateMachineType, mh, contrib);
 
-            if (md.RelativeVirtualAddress == 0)
-            {
-                continue;
-            }
+            if (md.RelativeVirtualAddress == 0) continue;
 
-            try
-            {
-                var body = asm.PeReader.GetMethodBody(md.RelativeVirtualAddress);
-                var ilResult = IlBodyAnalyzer.Analyze(body, asm.Reader, ownerHandle, ownerStructuralKey, isStateMachine: false, baseTypeStructuralKey);
-                foreach (var (token, depKind) in ilResult.References)
-                {
-                    MetadataTokenResolver.ResolveAndRecordIlToken(asm.Reader, ownerTypeId, token, depKind, loc ?? stats.PrimaryLocation, ctx);
-                }
-
-                contrib.ExtraComplexity += Math.Max(0, ilResult.CyclomaticComplexity - 1);
-                contrib.IlReferences.AddRange(ilResult.References);
-                contrib.LocalFields.UnionWith(ilResult.AccessedLocalFields);
-                contrib.LocalMethods.UnionWith(ilResult.CalledLocalMethods);
-            }
-            catch
-            {
-                // Skip unreadable IL body
-            }
+            AnalyzeAndFoldDirectMethodBody(
+                asm, md, ownerHandle, ownerTypeId, ownerStructuralKey, baseTypeStructuralKey,
+                ctx, stats, contrib, loc);
         }
+    }
+
+    private static FoldedMethodContribution GetOrCreateContribution(
+        Dictionary<string, FoldedMethodContribution> contributions,
+        string key)
+    {
+        if (!contributions.TryGetValue(key, out var contribution))
+        {
+            contribution = new FoldedMethodContribution();
+            contributions[key] = contribution;
+        }
+        return contribution;
+    }
+
+    private static void MergeOwnStateMachineContribution(
+        Dictionary<MethodDefinitionHandle, string> stateMachineTypeByMethod,
+        Dictionary<string, FoldedMethodContribution> foldedByStateMachineType,
+        MethodDefinitionHandle mh,
+        FoldedMethodContribution contrib)
+    {
+        if (stateMachineTypeByMethod.TryGetValue(mh, out var ownSmType) &&
+            foldedByStateMachineType.TryGetValue(ownSmType, out var smContrib))
+        {
+            AccumulateContribution(contrib, smContrib.ExtraComplexity, smContrib.Locations, smContrib.IlReferences, smContrib.LocalFields, smContrib.LocalMethods);
+        }
+    }
+
+    private static void AnalyzeAndFoldDirectMethodBody(
+        LoadedAssembly asm,
+        MethodDefinition md,
+        TypeDefinitionHandle ownerHandle,
+        string ownerTypeId,
+        string ownerStructuralKey,
+        string? baseTypeStructuralKey,
+        ExtractionContext ctx,
+        TypeStatsAccumulator stats,
+        FoldedMethodContribution contrib,
+        SourceLocation? loc)
+    {
+        try
+        {
+            var body = asm.PeReader.GetMethodBody(md.RelativeVirtualAddress);
+            var ilResult = IlBodyAnalyzer.Analyze(body, asm.Reader, ownerHandle, ownerStructuralKey, isStateMachine: false, baseTypeStructuralKey);
+            RecordIlReferences(asm, ownerTypeId, ilResult.References, loc ?? stats.PrimaryLocation, ctx);
+            AccumulateIlContribution(contrib, ilResult);
+        }
+        catch
+        {
+            // Skip unreadable IL body
+        }
+    }
+
+    private static void AccumulateIlContribution(FoldedMethodContribution contrib, IlMethodAnalysisResult ilResult)
+    {
+        contrib.ExtraComplexity += Math.Max(0, ilResult.CyclomaticComplexity - 1);
+        contrib.IlReferences.AddRange(ilResult.References);
+        contrib.LocalFields.UnionWith(ilResult.AccessedLocalFields);
+        contrib.LocalMethods.UnionWith(ilResult.CalledLocalMethods);
     }
 
     /// <summary>
@@ -155,15 +176,7 @@ internal static class MetadataCompilerGeneratedFolder
         var byOriginMethod = new Dictionary<string, FoldedMethodContribution>(StringComparer.Ordinal);
         byStateMachineType = new Dictionary<string, FoldedMethodContribution>(StringComparer.Ordinal);
         var queue = new Queue<TypeDefinitionHandle>();
-
-        foreach (var nestedHandle in ownerTd.GetNestedTypes())
-        {
-            var nestedTd = asm.Reader.GetTypeDefinition(nestedHandle);
-            if (MetadataTypeClassifier.IsCompilerGeneratedHelperType(asm.Reader, nestedTd))
-            {
-                queue.Enqueue(nestedHandle);
-            }
-        }
+        EnqueueGeneratedNestedTypes(asm, ownerTd, queue);
 
         while (queue.Count > 0)
         {
@@ -174,110 +187,200 @@ internal static class MetadataCompilerGeneratedFolder
             var isStateMachineType = isAttributedStateMachine || helperName.Contains(">d__", StringComparison.Ordinal);
             var originMethodName = MetadataTypeClassifier.TryExtractOriginMethodName(helperName);
 
-            foreach (var deeper in helperTd.GetNestedTypes())
-            {
-                var deeperTd = asm.Reader.GetTypeDefinition(deeper);
-                if (MetadataTypeClassifier.IsCompilerGeneratedHelperType(asm.Reader, deeperTd))
-                {
-                    queue.Enqueue(deeper);
-                }
-            }
+            EnqueueGeneratedNestedTypes(asm, helperTd, queue);
 
             foreach (var mh in helperTd.GetMethods())
             {
-                var md = asm.Reader.GetMethodDefinition(mh);
-                var mName = asm.Reader.GetString(md.Name);
-                if (mName is ".ctor" or ".cctor" or "SetStateMachine")
-                {
-                    continue;
-                }
-
-                // On async/iterator/async-iterator state machines, only MoveNext contains the user's method body;
-                // compiler-synthesized plumbing (MoveNextAsync, DisposeAsync, GetAsyncEnumerator, IValueTaskSource.*, etc.)
-                // would otherwise severely inflate cyclomatic complexity.
-                var isMoveNext = mName == "MoveNext" || mName.EndsWith(".MoveNext", StringComparison.Ordinal);
-                if (isStateMachineType && !isMoveNext)
-                {
-                    continue;
-                }
-
-                var rawDocPath = MetadataTypeClassifier.TryGetMethodRawPdbDocumentPath(asm.PdbReader, mh);
-                var isGeneratedHelperDoc = !ctx.Options.IncludeGeneratedCode &&
-                    MetadataTypeClassifier.IsGeneratedPdbDocumentPath(rawDocPath, ctx.RootDir, ctx.GeneratedPathCache);
-                if (isGeneratedHelperDoc)
-                {
-                    continue;
-                }
-
-                var effectiveOrigin = originMethodName ?? MetadataTypeClassifier.TryExtractOriginMethodName(mName);
-                var (loc, lines) = MetadataTypeClassifier.TryGetMethodSourceLocation(asm.PdbReader, mh, ctx.RootDir);
-                if (loc is not null)
-                {
-                    sourceDocuments.Add(loc.FilePath);
-                    stats.RecordLocation(loc, lines);
-                }
-
-                if (md.RelativeVirtualAddress == 0)
-                {
-                    continue;
-                }
-
-                try
-                {
-                    var body = asm.PeReader.GetMethodBody(md.RelativeVirtualAddress);
-                    var isStateMachine = isStateMachineType && isMoveNext;
-                    var ilResult = IlBodyAnalyzer.Analyze(body, asm.Reader, ownerHandle, ownerStructuralKey, isStateMachine, baseTypeStructuralKey);
-
-                    foreach (var (token, depKind) in ilResult.References)
-                    {
-                        MetadataTokenResolver.ResolveAndRecordIlToken(asm.Reader, ownerTypeId, token, depKind, loc ?? stats.PrimaryLocation, ctx);
-                    }
-
-                    if (isAttributedStateMachine)
-                    {
-                        if (!byStateMachineType.TryGetValue(helperName, out var smContrib))
-                        {
-                            smContrib = new FoldedMethodContribution();
-                            byStateMachineType[helperName] = smContrib;
-                        }
-                        smContrib.ExtraComplexity += Math.Max(0, ilResult.CyclomaticComplexity - 1);
-                        smContrib.Locations.Add((loc, lines));
-                        smContrib.IlReferences.AddRange(ilResult.References);
-                        smContrib.LocalFields.UnionWith(ilResult.AccessedLocalFields);
-                        smContrib.LocalMethods.UnionWith(ilResult.CalledLocalMethods);
-                    }
-                    else if (!string.IsNullOrEmpty(effectiveOrigin))
-                    {
-                        if (!byOriginMethod.TryGetValue(effectiveOrigin, out var contrib))
-                        {
-                            contrib = new FoldedMethodContribution();
-                            byOriginMethod[effectiveOrigin] = contrib;
-                        }
-                        contrib.ExtraComplexity += Math.Max(0, ilResult.CyclomaticComplexity - 1);
-                        contrib.Locations.Add((loc, lines));
-                        contrib.IlReferences.AddRange(ilResult.References);
-                        contrib.LocalFields.UnionWith(ilResult.AccessedLocalFields);
-                        contrib.LocalMethods.UnionWith(ilResult.CalledLocalMethods);
-                    }
-                    else
-                    {
-                        // Unattributed lambda (e.g. static <>c): fold extra CC into type total
-                        var extra = Math.Max(0, ilResult.CyclomaticComplexity - 1);
-                        stats.TotalCc += extra;
-                        if (ilResult.CyclomaticComplexity > stats.MaxMethodCc)
-                        {
-                            stats.MaxMethodCc = ilResult.CyclomaticComplexity;
-                        }
-                    }
-                }
-                catch
-                {
-                    // Skip unreadable IL body
-                }
+                FoldNestedHelperMethod(
+                    asm, mh, ownerHandle, ownerTypeId, ownerStructuralKey, baseTypeStructuralKey,
+                    ctx, stats, sourceDocuments, byOriginMethod, byStateMachineType,
+                    helperName, isAttributedStateMachine, isStateMachineType, originMethodName);
             }
         }
 
         return byOriginMethod;
+    }
+
+    private static void EnqueueGeneratedNestedTypes(
+        LoadedAssembly asm,
+        TypeDefinition ownerTd,
+        Queue<TypeDefinitionHandle> queue)
+    {
+        foreach (var nestedHandle in ownerTd.GetNestedTypes())
+        {
+            var nestedTd = asm.Reader.GetTypeDefinition(nestedHandle);
+            if (MetadataTypeClassifier.IsCompilerGeneratedHelperType(asm.Reader, nestedTd))
+            {
+                queue.Enqueue(nestedHandle);
+            }
+        }
+    }
+
+    private static void FoldNestedHelperMethod(
+        LoadedAssembly asm,
+        MethodDefinitionHandle mh,
+        TypeDefinitionHandle ownerHandle,
+        string ownerTypeId,
+        string ownerStructuralKey,
+        string? baseTypeStructuralKey,
+        ExtractionContext ctx,
+        TypeStatsAccumulator stats,
+        HashSet<string> sourceDocuments,
+        Dictionary<string, FoldedMethodContribution> byOriginMethod,
+        Dictionary<string, FoldedMethodContribution> byStateMachineType,
+        string helperName,
+        bool isAttributedStateMachine,
+        bool isStateMachineType,
+        string? originMethodName)
+    {
+        var md = asm.Reader.GetMethodDefinition(mh);
+        var mName = asm.Reader.GetString(md.Name);
+        if (IsSkippedHelperMethod(mName, isStateMachineType)) return;
+
+        var rawDocPath = MetadataTypeClassifier.TryGetMethodRawPdbDocumentPath(asm.PdbReader, mh);
+        var isGeneratedHelperDoc = !ctx.Options.IncludeGeneratedCode &&
+            MetadataTypeClassifier.IsGeneratedPdbDocumentPath(rawDocPath, ctx.RootDir, ctx.GeneratedPathCache);
+        if (isGeneratedHelperDoc) return;
+
+        var effectiveOrigin = originMethodName ?? MetadataTypeClassifier.TryExtractOriginMethodName(mName);
+        var (loc, lines) = MetadataTypeClassifier.TryGetMethodSourceLocation(asm.PdbReader, mh, ctx.RootDir);
+        if (loc is not null)
+        {
+            sourceDocuments.Add(loc.FilePath);
+            stats.RecordLocation(loc, lines);
+        }
+
+        if (md.RelativeVirtualAddress == 0) return;
+
+        AnalyzeAndFoldNestedHelperBody(
+            asm, md, ownerHandle, ownerTypeId, ownerStructuralKey, baseTypeStructuralKey,
+            ctx, stats, byOriginMethod, byStateMachineType,
+            helperName, isAttributedStateMachine, isStateMachineType, effectiveOrigin, loc, lines);
+    }
+
+    private static bool IsSkippedHelperMethod(string mName, bool isStateMachineType)
+    {
+        if (mName is ".ctor" or ".cctor" or "SetStateMachine") return true;
+
+        // On async/iterator/async-iterator state machines, only MoveNext contains the user's method body;
+        // compiler-synthesized plumbing (MoveNextAsync, DisposeAsync, GetAsyncEnumerator, IValueTaskSource.*, etc.)
+        // would otherwise severely inflate cyclomatic complexity.
+        var isMoveNext = mName == "MoveNext" || mName.EndsWith(".MoveNext", StringComparison.Ordinal);
+        return isStateMachineType && !isMoveNext;
+    }
+
+    private static void AnalyzeAndFoldNestedHelperBody(
+        LoadedAssembly asm,
+        MethodDefinition md,
+        TypeDefinitionHandle ownerHandle,
+        string ownerTypeId,
+        string ownerStructuralKey,
+        string? baseTypeStructuralKey,
+        ExtractionContext ctx,
+        TypeStatsAccumulator stats,
+        Dictionary<string, FoldedMethodContribution> byOriginMethod,
+        Dictionary<string, FoldedMethodContribution> byStateMachineType,
+        string helperName,
+        bool isAttributedStateMachine,
+        bool isStateMachineType,
+        string? effectiveOrigin,
+        SourceLocation? loc,
+        int lines)
+    {
+        try
+        {
+            var body = asm.PeReader.GetMethodBody(md.RelativeVirtualAddress);
+            var isMoveNext = IsMoveNextMethod(asm.Reader.GetString(md.Name));
+            var isStateMachine = isStateMachineType && isMoveNext;
+            var ilResult = IlBodyAnalyzer.Analyze(body, asm.Reader, ownerHandle, ownerStructuralKey, isStateMachine, baseTypeStructuralKey);
+            RecordIlReferences(asm, ownerTypeId, ilResult.References, loc ?? stats.PrimaryLocation, ctx);
+            FoldNestedMethodContribution(
+                ilResult, isAttributedStateMachine, effectiveOrigin, helperName,
+                byStateMachineType, byOriginMethod, stats, loc, lines);
+        }
+        catch
+        {
+            // Skip unreadable IL body
+        }
+    }
+
+    private static bool IsMoveNextMethod(string mName) =>
+        mName == "MoveNext" || mName.EndsWith(".MoveNext", StringComparison.Ordinal);
+
+    private static void FoldNestedMethodContribution(
+        IlMethodAnalysisResult ilResult,
+        bool isAttributedStateMachine,
+        string? effectiveOrigin,
+        string helperName,
+        Dictionary<string, FoldedMethodContribution> byStateMachineType,
+        Dictionary<string, FoldedMethodContribution> byOriginMethod,
+        TypeStatsAccumulator stats,
+        SourceLocation? loc,
+        int lines)
+    {
+        var extra = Math.Max(0, ilResult.CyclomaticComplexity - 1);
+        if (isAttributedStateMachine)
+        {
+            var smContrib = GetOrCreateContribution(byStateMachineType, helperName);
+            AccumulateContribution(smContrib, extra, new (SourceLocation? Loc, int Lines)[] { (loc, lines) }, ilResult);
+        }
+        else if (!string.IsNullOrEmpty(effectiveOrigin))
+        {
+            var contrib = GetOrCreateContribution(byOriginMethod, effectiveOrigin);
+            AccumulateContribution(contrib, extra, new (SourceLocation? Loc, int Lines)[] { (loc, lines) }, ilResult);
+        }
+        else
+        {
+            // Unattributed lambda (e.g. static <>c): fold extra CC into type total
+            stats.TotalCc += extra;
+            if (ilResult.CyclomaticComplexity > stats.MaxMethodCc)
+            {
+                stats.MaxMethodCc = ilResult.CyclomaticComplexity;
+            }
+        }
+    }
+
+    private static void RecordIlReferences(
+        LoadedAssembly asm,
+        string ownerTypeId,
+        List<(EntityHandle Token, DependencyKind Kind)> references,
+        SourceLocation? location,
+        ExtractionContext ctx)
+    {
+        foreach (var (token, depKind) in references)
+        {
+            MetadataTokenResolver.ResolveAndRecordIlToken(asm.Reader, ownerTypeId, token, depKind, location, ctx);
+        }
+    }
+
+    private static void AccumulateContribution(
+        FoldedMethodContribution target,
+        int extraComplexity,
+        IEnumerable<(SourceLocation? Loc, int Lines)> locations,
+        IEnumerable<(EntityHandle Token, DependencyKind Kind)> ilReferences,
+        HashSet<string> localFields,
+        HashSet<string> localMethods)
+    {
+        target.ExtraComplexity += extraComplexity;
+        target.Locations.AddRange(locations);
+        target.IlReferences.AddRange(ilReferences);
+        target.LocalFields.UnionWith(localFields);
+        target.LocalMethods.UnionWith(localMethods);
+    }
+
+    private static void AccumulateContribution(
+        FoldedMethodContribution target,
+        int extraComplexity,
+        IEnumerable<(SourceLocation? Loc, int Lines)> locations,
+        IlMethodAnalysisResult ilResult)
+    {
+        AccumulateContribution(
+            target,
+            extraComplexity,
+            locations,
+            ilResult.References,
+            ilResult.AccessedLocalFields,
+            ilResult.CalledLocalMethods);
     }
 
 }

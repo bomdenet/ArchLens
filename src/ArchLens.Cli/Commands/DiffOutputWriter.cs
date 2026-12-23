@@ -18,17 +18,7 @@ internal static class DiffOutputWriter
         var sarifViolations = new List<RuleViolation>(diff.NewViolations);
         if (usesDefaultCycleDiff)
         {
-            foreach (var c in diff.AddedCycles)
-            {
-                var display = c.CyclePath is { Count: >= 2 } ? string.Join(" -> ", c.CyclePath) : string.Join(" -> ", c.Nodes);
-                sarifViolations.Add(new RuleViolation(
-                    RuleId: "ARCHLENS-CYCLE-DIFF",
-                    RuleName: "New dependency cycle introduced",
-                    Severity: RuleSeverity.Error,
-                    Message: $"New {c.Scope} cycle detected ({c.Nodes.Count} nodes, {c.InternalEdgeCount} edges): {display}",
-                    NodeId: c.Nodes.FirstOrDefault(),
-                    Location: c.SampleEdges?.FirstOrDefault()?.Location));
-            }
+            AddCycleViolations(sarifViolations, diff.AddedCycles);
         }
 
         if (!string.IsNullOrWhiteSpace(scopeWarning))
@@ -44,33 +34,8 @@ internal static class DiffOutputWriter
         }
 
         var configExit2 = diff.VacuousConfiguration || diff.ConfigurationError;
-        if (configExit2)
-        {
-            var cfgMsg = diff.Note;
-            if (string.IsNullOrWhiteSpace(cfgMsg))
-            {
-                var cfgMsgs = diff.NewViolations
-                    .Where(v => v.Details is not null && v.Details.TryGetValue("configError", out var flag) && flag == "true")
-                    .Select(v => v.Message)
-                    .Distinct(StringComparer.Ordinal)
-                    .ToList();
-                cfgMsg = cfgMsgs.Count > 0 ? string.Join(" ", cfgMsgs) : "Invalid or vacuous rule configuration.";
-            }
-            sarifErrors.Add(cfgMsg);
-        }
-        else if (!string.IsNullOrWhiteSpace(diff.Note))
-        {
-            sarifWarnings.Add(diff.Note);
-        }
-
-        if (baseline.Graph.LoadStatus is { Degraded: true } degBase)
-        {
-            sarifWarnings.Add($"Degraded baseline '{baseline.SnapshotId}' ({degBase.ProjectsLoaded}/{degBase.ProjectsExpected} projects loaded cleanly).");
-        }
-        if (snapshot.Graph.LoadStatus is { Degraded: true } degCur)
-        {
-            sarifWarnings.Add(degCur.Note ?? $"Degraded workspace during diff ({degCur.ProjectsLoaded}/{degCur.ProjectsExpected} projects loaded cleanly).");
-        }
+        CollectDiffNotes(diff, configExit2, sarifWarnings, sarifErrors);
+        CollectWorkspaceLoadWarnings(baseline, snapshot, sarifWarnings);
 
         ctx.WriteOutput(
             SarifExporter.Export(
@@ -80,6 +45,66 @@ internal static class DiffOutputWriter
                 executionSuccessful: !configExit2,
                 rootPath: snapshot.Graph.RootPath),
             ctx.Request.OutputFile);
+    }
+
+    private static void AddCycleViolations(List<RuleViolation> violations, IReadOnlyList<CycleInfo> cycles)
+    {
+        foreach (var c in cycles)
+        {
+            var display = c.CyclePath is { Count: >= 2 } ? string.Join(" -> ", c.CyclePath) : string.Join(" -> ", c.Nodes);
+            violations.Add(new RuleViolation(
+                RuleId: "ARCHLENS-CYCLE-DIFF",
+                RuleName: "New dependency cycle introduced",
+                Severity: RuleSeverity.Error,
+                Message: $"New {c.Scope} cycle detected ({c.Nodes.Count} nodes, {c.InternalEdgeCount} edges): {display}",
+                NodeId: c.Nodes.FirstOrDefault(),
+                Location: c.SampleEdges?.FirstOrDefault()?.Location));
+        }
+    }
+
+    private static void CollectDiffNotes(
+        SnapshotDiffResult diff,
+        bool configExit2,
+        List<string> warnings,
+        List<string> errors)
+    {
+        if (configExit2)
+        {
+            errors.Add(ResolveConfigErrorMessage(diff));
+        }
+        else if (!string.IsNullOrWhiteSpace(diff.Note))
+        {
+            warnings.Add(diff.Note);
+        }
+    }
+
+    private static string ResolveConfigErrorMessage(SnapshotDiffResult diff)
+    {
+        if (!string.IsNullOrWhiteSpace(diff.Note))
+        {
+            return diff.Note;
+        }
+        var cfgMsgs = diff.NewViolations
+            .Where(v => v.Details is not null && v.Details.TryGetValue("configError", out var flag) && flag == "true")
+            .Select(v => v.Message)
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+        return cfgMsgs.Count > 0 ? string.Join(" ", cfgMsgs) : "Invalid or vacuous rule configuration.";
+    }
+
+    private static void CollectWorkspaceLoadWarnings(
+        ArchitectureSnapshot baseline,
+        ArchitectureSnapshot snapshot,
+        List<string> warnings)
+    {
+        if (baseline.Graph.LoadStatus is { Degraded: true } degBase)
+        {
+            warnings.Add($"Degraded baseline '{baseline.SnapshotId}' ({degBase.ProjectsLoaded}/{degBase.ProjectsExpected} projects loaded cleanly).");
+        }
+        if (snapshot.Graph.LoadStatus is { Degraded: true } degCur)
+        {
+            warnings.Add(degCur.Note ?? $"Degraded workspace during diff ({degCur.ProjectsLoaded}/{degCur.ProjectsExpected} projects loaded cleanly).");
+        }
     }
 
     public static void RenderText(

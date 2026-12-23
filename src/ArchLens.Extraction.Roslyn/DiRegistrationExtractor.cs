@@ -71,161 +71,7 @@ internal static class DiRegistrationExtractor
         Func<SyntaxTree, SemanticModel> getSemanticModel,
         bool includeGenerated)
     {
-        var registrations = new List<DiRegistration>();
-        var seenRegistrations = new HashSet<(string Service, string Impl, ServiceLifetimeKind Lifetime, string? ServiceKey, string? ContainerScope, string? BranchScope, string? FilePath, int Line, int Column)>();
-        var registeredBranchesByService = new Dictionary<(string Service, string? ServiceKey, string? ContainerScope), List<string>>();
-        var registeredBranchesByServiceImpl = new Dictionary<(string Service, string Impl, string? ServiceKey, string? ContainerScope), List<string>>();
-        var minimalApiHandlers = new HashSet<string>(StringComparer.Ordinal);
-        var wiringServicesByRegistrar = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
-
-        void RecordWiringService(string? registrarTypeId, string? serviceTypeId)
-        {
-            if (string.IsNullOrWhiteSpace(registrarTypeId) || string.IsNullOrWhiteSpace(serviceTypeId))
-            {
-                return;
-            }
-            if (!wiringServicesByRegistrar.TryGetValue(registrarTypeId, out var set))
-            {
-                set = new HashSet<string>(StringComparer.Ordinal);
-                wiringServicesByRegistrar[registrarTypeId] = set;
-            }
-            set.Add(serviceTypeId);
-        }
-
-        void RecordRegistration(DiRegistration reg, string branchScope, bool isTryAdd, bool isReplace, bool isTryAddEnumerable = false)
-        {
-            var effectiveBranch = branchScope.Contains('|', StringComparison.Ordinal) ? branchScope : null;
-            var scopedReg = reg with
-            {
-                BranchScope = effectiveBranch ?? reg.BranchScope,
-                IsTryAdd = isTryAdd
-            };
-            var svcKey = (scopedReg.ServiceTypeId, scopedReg.ServiceKey, scopedReg.ContainerScope);
-            var svcImplKey = (scopedReg.ServiceTypeId, scopedReg.ImplementationTypeId, scopedReg.ServiceKey, scopedReg.ContainerScope);
-            if (isTryAdd && registeredBranchesByService.TryGetValue(svcKey, out var priorScopes) &&
-                (priorScopes.Any(prior => DiBranchScopeAnalyzer.IsSameOrEnclosingBranch(prior, branchScope)) ||
-                 DiBranchScopeAnalyzer.HasExhaustiveIfElseCoverage(priorScopes, branchScope)))
-            {
-                return;
-            }
-
-            if (isTryAddEnumerable && registeredBranchesByServiceImpl.TryGetValue(svcImplKey, out var priorImplScopes) &&
-                priorImplScopes.Any(prior => DiBranchScopeAnalyzer.IsSameOrEnclosingBranch(prior, branchScope)))
-            {
-                return;
-            }
-
-            if (isReplace)
-            {
-                var replaceIdx = registrations.FindIndex(r =>
-                    string.Equals(r.ServiceTypeId, scopedReg.ServiceTypeId, StringComparison.Ordinal) &&
-                    string.Equals(r.ServiceKey, scopedReg.ServiceKey, StringComparison.Ordinal) &&
-                    string.Equals(r.ContainerScope, scopedReg.ContainerScope, StringComparison.Ordinal) &&
-                    (effectiveBranch is null || string.Equals(r.BranchScope, effectiveBranch, StringComparison.Ordinal)));
-                if (replaceIdx >= 0)
-                {
-                    registrations.RemoveAt(replaceIdx);
-                }
-            }
-
-            var locKey = (scopedReg.ServiceTypeId, scopedReg.ImplementationTypeId, scopedReg.Lifetime, scopedReg.ServiceKey, scopedReg.ContainerScope, scopedReg.BranchScope, scopedReg.Location?.FilePath, scopedReg.Location?.Line ?? 0, scopedReg.Location?.Column ?? 0);
-            if (seenRegistrations.Add(locKey) || isReplace)
-            {
-                registrations.Add(scopedReg);
-                if (!registeredBranchesByService.TryGetValue(svcKey, out var scopes))
-                {
-                    scopes = [];
-                    registeredBranchesByService[svcKey] = scopes;
-                }
-                scopes.Add(branchScope);
-
-                if (!registeredBranchesByServiceImpl.TryGetValue(svcImplKey, out var implScopes))
-                {
-                    implScopes = [];
-                    registeredBranchesByServiceImpl[svcImplKey] = implScopes;
-                }
-                implScopes.Add(branchScope);
-            }
-        }
-
-        void RemoveMatchingRegistrations(string? removeServiceTypeId, string? removeContainerScope, string branchScope, string? removeServiceKey = null)
-        {
-            var effectiveBranch = branchScope.Contains('|', StringComparison.Ordinal) ? branchScope : null;
-            // Clear() (removeServiceTypeId == null) removes all descriptors (keyed + unkeyed) in the container;
-            // RemoveAll<T>() (removeServiceTypeId != null, removeServiceKey == null) removes ONLY unkeyed descriptors in MS.DI!
-            var matchKey = removeServiceTypeId is not null;
-            registrations.RemoveAll(r =>
-                (removeServiceTypeId is null || string.Equals(r.ServiceTypeId, removeServiceTypeId, StringComparison.Ordinal)) &&
-                (!matchKey || string.Equals(r.ServiceKey, removeServiceKey, StringComparison.Ordinal)) &&
-                string.Equals(r.ContainerScope, removeContainerScope, StringComparison.Ordinal) &&
-                (effectiveBranch is null || string.Equals(r.BranchScope, effectiveBranch, StringComparison.Ordinal)));
-
-            if (effectiveBranch is null)
-            {
-                foreach (var key in registeredBranchesByService.Keys
-                    .Where(k => (removeServiceTypeId is null || string.Equals(k.Service, removeServiceTypeId, StringComparison.Ordinal)) &&
-                                (!matchKey || string.Equals(k.ServiceKey, removeServiceKey, StringComparison.Ordinal)) &&
-                                string.Equals(k.ContainerScope, removeContainerScope, StringComparison.Ordinal))
-                    .ToList())
-                {
-                    registeredBranchesByService.Remove(key);
-                }
-                foreach (var key in registeredBranchesByServiceImpl.Keys
-                    .Where(k => (removeServiceTypeId is null || string.Equals(k.Service, removeServiceTypeId, StringComparison.Ordinal)) &&
-                                (!matchKey || string.Equals(k.ServiceKey, removeServiceKey, StringComparison.Ordinal)) &&
-                                string.Equals(k.ContainerScope, removeContainerScope, StringComparison.Ordinal))
-                    .ToList())
-                {
-                    registeredBranchesByServiceImpl.Remove(key);
-                }
-            }
-            else
-            {
-                foreach (var key in registeredBranchesByService.Keys
-                    .Where(k => (removeServiceTypeId is null || string.Equals(k.Service, removeServiceTypeId, StringComparison.Ordinal)) &&
-                                (!matchKey || string.Equals(k.ServiceKey, removeServiceKey, StringComparison.Ordinal)) &&
-                                string.Equals(k.ContainerScope, removeContainerScope, StringComparison.Ordinal))
-                    .ToList())
-                {
-                    var scopes = registeredBranchesByService[key];
-                    scopes.RemoveAll(s => DiBranchScopeAnalyzer.IsSameOrEnclosingBranch(branchScope, s));
-                    if (scopes.Count == 0)
-                    {
-                        registeredBranchesByService.Remove(key);
-                    }
-                }
-                foreach (var key in registeredBranchesByServiceImpl.Keys
-                    .Where(k => (removeServiceTypeId is null || string.Equals(k.Service, removeServiceTypeId, StringComparison.Ordinal)) &&
-                                (!matchKey || string.Equals(k.ServiceKey, removeServiceKey, StringComparison.Ordinal)) &&
-                                string.Equals(k.ContainerScope, removeContainerScope, StringComparison.Ordinal))
-                    .ToList())
-                {
-                    var scopes = registeredBranchesByServiceImpl[key];
-                    scopes.RemoveAll(s => DiBranchScopeAnalyzer.IsSameOrEnclosingBranch(branchScope, s));
-                    if (scopes.Count == 0)
-                    {
-                        registeredBranchesByServiceImpl.Remove(key);
-                    }
-                }
-            }
-        }
-
-        // Group DI registrations and in-source IServiceCollection helper invocations by enclosing method/top-level unit
-        // so interprocedural call order (e.g. Program.cs calling AddScoped then services.AddInfra()) matches runtime order.
-        var ownerOrder = new List<object>();
-        var ownerSteps = new Dictionary<object, List<DiOwnerStep>>(DiOwnerComparer.Instance);
-        var calledHelpers = new HashSet<ISymbol>(SymbolEqualityComparer.Default);
-
-        List<DiOwnerStep> GetOrCreateSteps(object owner)
-        {
-            if (!ownerSteps.TryGetValue(owner, out var list))
-            {
-                list = [];
-                ownerSteps[owner] = list;
-                ownerOrder.Add(owner);
-            }
-            return list;
-        }
+        var state = new DiExtractionState();
 
         foreach (var tree in compilation.SyntaxTrees)
         {
@@ -233,165 +79,477 @@ internal static class DiRegistrationExtractor
             {
                 continue;
             }
-
-            var root = tree.GetRoot();
-            var semanticModel = getSemanticModel(tree);
-
-            foreach (var invocation in CollectInvocationsInExecutionOrder(root))
-            {
-                var methodName = DiSyntaxHelpers.GetInvokedMethodName(invocation);
-                if (methodName is null)
-                {
-                    continue;
-                }
-
-                if (DiBranchScopeAnalyzer.IsInUnreachableConstantBranch(invocation, semanticModel))
-                {
-                    continue;
-                }
-
-                if (LifetimeByMethod.TryGetValue(methodName, out var lifetime))
-                {
-                    var extractedRegs = TryExtractDiRegistrations(invocation, methodName, lifetime, projectName, semanticModel, getSemanticModel, rootDir);
-                    if (extractedRegs.Count == 0)
-                    {
-                        continue;
-                    }
-
-                    var isTryAdd = methodName.StartsWith("TryAdd", StringComparison.Ordinal);
-                    var branchScope = DiBranchScopeAnalyzer.GetBranchScopeKey(tree.FilePath, rootDir, invocation);
-                    var owner = GetEnclosingDiOwner(invocation, tree, semanticModel);
-                    if (methodName == "AddHttpClient")
-                    {
-                        var primaryRegs = extractedRegs.Where(r => r.ServiceTypeId != "System.Net.Http.IHttpClientFactory").ToList();
-                        var factoryRegs = extractedRegs.Where(r => r.ServiceTypeId == "System.Net.Http.IHttpClientFactory").ToList();
-                        if (primaryRegs.Count > 0)
-                        {
-                            GetOrCreateSteps(owner).Add(new DiOwnerStep(primaryRegs, branchScope, isTryAdd, IsReplace: false, HelperTarget: null));
-                        }
-                        if (factoryRegs.Count > 0)
-                        {
-                            // .NET's AddHttpClient uses TryAddSingleton<IHttpClientFactory>() internally
-                            GetOrCreateSteps(owner).Add(new DiOwnerStep(factoryRegs, branchScope, IsTryAdd: true, IsReplace: false, HelperTarget: null));
-                        }
-                    }
-                    else
-                    {
-                        GetOrCreateSteps(owner).Add(new DiOwnerStep(extractedRegs, branchScope, isTryAdd, IsReplace: false, HelperTarget: null));
-                    }
-                }
-                else if (DescriptorContainerMethods.Contains(methodName))
-                {
-                    var descriptorReg = TryExtractServiceDescriptorCall(invocation, methodName, projectName, semanticModel, getSemanticModel, rootDir);
-                    if (descriptorReg is not null)
-                    {
-                        var isTryAdd = methodName.Equals("TryAdd", StringComparison.Ordinal);
-                        var isReplace = methodName.Equals("Replace", StringComparison.Ordinal);
-                        var isTryAddEnum = methodName.Equals("TryAddEnumerable", StringComparison.Ordinal);
-                        var branchScope = DiBranchScopeAnalyzer.GetBranchScopeKey(tree.FilePath, rootDir, invocation);
-                        var owner = GetEnclosingDiOwner(invocation, tree, semanticModel);
-                        GetOrCreateSteps(owner).Add(new DiOwnerStep([descriptorReg], branchScope, isTryAdd, isReplace, HelperTarget: null, IsTryAddEnumerable: isTryAddEnum));
-                    }
-                }
-                else if (methodName is "RemoveAll" or "Clear")
-                {
-                    var removeInfo = TryExtractRemoveCall(invocation, methodName, semanticModel);
-                    if (removeInfo.HasValue)
-                    {
-                        var branchScope = DiBranchScopeAnalyzer.GetBranchScopeKey(tree.FilePath, rootDir, invocation);
-                        var owner = GetEnclosingDiOwner(invocation, tree, semanticModel);
-                        if (removeInfo.Value.ServiceTypeId is not null)
-                        {
-                            var registrar = GetCanonicalRegisteredByTypeId(invocation, semanticModel, projectName);
-                            RecordWiringService(registrar, removeInfo.Value.ServiceTypeId);
-                        }
-                        GetOrCreateSteps(owner).Add(new DiOwnerStep(
-                            null, branchScope, false, false, HelperTarget: null,
-                            IsRemove: true,
-                            RemoveServiceTypeId: removeInfo.Value.ServiceTypeId,
-                            RemoveContainerScope: removeInfo.Value.ContainerScope));
-                    }
-                }
-                else if (MinimalApiMethods.Contains(methodName))
-                {
-                    CollectMinimalApiHandlers(invocation, semanticModel, minimalApiHandlers);
-                }
-                else
-                {
-                    var helperTarget = TryResolveInSourceServiceCollectionHelper(invocation, semanticModel);
-                    if (helperTarget is not null)
-                    {
-                        var owner = GetEnclosingDiOwner(invocation, tree, semanticModel);
-                        if (!Equals(owner, helperTarget))
-                        {
-                            var callSiteScope = TryExtractHelperCallContainerScope(invocation, semanticModel);
-                            GetOrCreateSteps(owner).Add(new DiOwnerStep(null, string.Empty, false, false, helperTarget, CallSiteContainerScope: callSiteScope));
-                            calledHelpers.Add(helperTarget);
-                        }
-                    }
-                }
-            }
-        }
-
-        var visitedOwners = new HashSet<(object Owner, string? Scope)>(DiOwnerScopeComparer.Instance);
-        var visitingOwners = new HashSet<object>(DiOwnerComparer.Instance);
-
-        void EmitOwner(object owner, string? inheritedScope)
-        {
-            if (!visitedOwners.Add((owner, inheritedScope)) || !visitingOwners.Add(owner))
-            {
-                return;
-            }
-            if (ownerSteps.TryGetValue(owner, out var steps))
-            {
-                foreach (var step in steps)
-                {
-                    if (step.HelperTarget is not null)
-                    {
-                        if (ownerSteps.ContainsKey(step.HelperTarget))
-                        {
-                            EmitOwner(step.HelperTarget, step.CallSiteContainerScope ?? inheritedScope);
-                        }
-                    }
-                    else if (step.IsRemove)
-                    {
-                        RemoveMatchingRegistrations(step.RemoveServiceTypeId, step.RemoveContainerScope ?? inheritedScope, step.BranchScope);
-                    }
-                    else if (step.Registrations is not null)
-                    {
-                        foreach (var reg in step.Registrations)
-                        {
-                            var scoped = reg.ContainerScope is null && inheritedScope is not null
-                                ? reg with { ContainerScope = inheritedScope }
-                                : reg;
-                            RecordRegistration(scoped, step.BranchScope, step.IsTryAdd, step.IsReplace, step.IsTryAddEnumerable);
-                        }
-                    }
-                }
-            }
-            visitingOwners.Remove(owner);
+            CollectStepsFromSyntaxTree(tree, projectName, rootDir, getSemanticModel, state);
         }
 
         // First emit root entry points/callers (inlining called DI helpers at their exact call sites),
         // then emit any uncalled helpers (e.g. library Add* extension methods).
-        foreach (var owner in ownerOrder)
+        EmitRootOwners(state);
+        EmitUnvisitedOwners(state);
+
+        return (state.Registrations, state.MinimalApiHandlers, state.WiringServicesByRegistrar);
+    }
+
+    private sealed class DiExtractionState
+    {
+        public List<DiRegistration> Registrations { get; } = [];
+        public HashSet<(string Service, string Impl, ServiceLifetimeKind Lifetime, string? ServiceKey, string? ContainerScope, string? BranchScope, string? FilePath, int Line, int Column)> SeenRegistrations { get; } = [];
+        public Dictionary<(string Service, string? ServiceKey, string? ContainerScope), List<string>> RegisteredBranchesByService { get; } = [];
+        public Dictionary<(string Service, string Impl, string? ServiceKey, string? ContainerScope), List<string>> RegisteredBranchesByServiceImpl { get; } = [];
+        public HashSet<string> MinimalApiHandlers { get; } = new(StringComparer.Ordinal);
+        public Dictionary<string, HashSet<string>> WiringServicesByRegistrar { get; } = new(StringComparer.Ordinal);
+
+        // Group DI registrations and in-source IServiceCollection helper invocations by enclosing method/top-level unit
+        // so interprocedural call order (e.g. Program.cs calling AddScoped then services.AddInfra()) matches runtime order.
+        public List<object> OwnerOrder { get; } = [];
+        public Dictionary<object, List<DiOwnerStep>> OwnerSteps { get; } = new(DiOwnerComparer.Instance);
+        public HashSet<ISymbol> CalledHelpers { get; } = new(SymbolEqualityComparer.Default);
+        public HashSet<(object Owner, string? Scope)> VisitedOwners { get; } = new(DiOwnerScopeComparer.Instance);
+        public HashSet<object> VisitingOwners { get; } = new(DiOwnerComparer.Instance);
+    }
+
+    private static void CollectStepsFromSyntaxTree(
+        SyntaxTree tree,
+        string projectName,
+        string rootDir,
+        Func<SyntaxTree, SemanticModel> getSemanticModel,
+        DiExtractionState state)
+    {
+        var root = tree.GetRoot();
+        var semanticModel = getSemanticModel(tree);
+
+        foreach (var invocation in CollectInvocationsInExecutionOrder(root))
         {
-            if (owner is ISymbol sym && calledHelpers.Contains(sym))
+            var methodName = DiSyntaxHelpers.GetInvokedMethodName(invocation);
+            if (methodName is null)
             {
                 continue;
             }
-            EmitOwner(owner, inheritedScope: null);
+
+            if (DiBranchScopeAnalyzer.IsInUnreachableConstantBranch(invocation, semanticModel))
+            {
+                continue;
+            }
+
+            CollectInvocationStep(invocation, methodName, tree, semanticModel, projectName, rootDir, getSemanticModel, state);
+        }
+    }
+
+    private static void CollectInvocationStep(
+        InvocationExpressionSyntax invocation,
+        string methodName,
+        SyntaxTree tree,
+        SemanticModel semanticModel,
+        string projectName,
+        string rootDir,
+        Func<SyntaxTree, SemanticModel> getSemanticModel,
+        DiExtractionState state)
+    {
+        if (LifetimeByMethod.TryGetValue(methodName, out var lifetime))
+        {
+            CollectDiRegistrationSteps(invocation, methodName, lifetime, tree, semanticModel, projectName, rootDir, getSemanticModel, state);
+            return;
         }
 
-        foreach (var owner in ownerOrder)
+        if (DescriptorContainerMethods.Contains(methodName))
         {
-            if (!visitedOwners.Any(v => DiOwnerComparer.Instance.Equals(v.Owner, owner)))
+            CollectServiceDescriptorStep(invocation, methodName, tree, semanticModel, projectName, rootDir, getSemanticModel, state);
+            return;
+        }
+
+        if (methodName is "RemoveAll" or "Clear")
+        {
+            CollectRemoveStep(invocation, methodName, tree, semanticModel, projectName, rootDir, state);
+            return;
+        }
+
+        if (MinimalApiMethods.Contains(methodName))
+        {
+            CollectMinimalApiHandlers(invocation, semanticModel, state.MinimalApiHandlers);
+            return;
+        }
+
+        CollectHelperCallStep(invocation, tree, semanticModel, state);
+    }
+
+    private static void CollectDiRegistrationSteps(
+        InvocationExpressionSyntax invocation,
+        string methodName,
+        ServiceLifetimeKind lifetime,
+        SyntaxTree tree,
+        SemanticModel semanticModel,
+        string projectName,
+        string rootDir,
+        Func<SyntaxTree, SemanticModel> getSemanticModel,
+        DiExtractionState state)
+    {
+        var extractedRegs = TryExtractDiRegistrations(invocation, methodName, lifetime, projectName, semanticModel, getSemanticModel, rootDir);
+        if (extractedRegs.Count == 0)
+        {
+            return;
+        }
+
+        var isTryAdd = methodName.StartsWith("TryAdd", StringComparison.Ordinal);
+        var branchScope = DiBranchScopeAnalyzer.GetBranchScopeKey(tree.FilePath, rootDir, invocation);
+        var owner = GetEnclosingDiOwner(invocation, tree, semanticModel);
+        if (methodName == "AddHttpClient")
+        {
+            AddHttpClientSteps(extractedRegs, branchScope, isTryAdd, owner, state);
+            return;
+        }
+        GetOrCreateSteps(owner, state).Add(new DiOwnerStep(extractedRegs, branchScope, isTryAdd, IsReplace: false, HelperTarget: null));
+    }
+
+    private static void AddHttpClientSteps(
+        List<DiRegistration> extractedRegs,
+        string branchScope,
+        bool isTryAdd,
+        object owner,
+        DiExtractionState state)
+    {
+        var primaryRegs = extractedRegs.Where(r => r.ServiceTypeId != "System.Net.Http.IHttpClientFactory").ToList();
+        var factoryRegs = extractedRegs.Where(r => r.ServiceTypeId == "System.Net.Http.IHttpClientFactory").ToList();
+        if (primaryRegs.Count > 0)
+        {
+            GetOrCreateSteps(owner, state).Add(new DiOwnerStep(primaryRegs, branchScope, isTryAdd, IsReplace: false, HelperTarget: null));
+        }
+        if (factoryRegs.Count > 0)
+        {
+            // .NET's AddHttpClient uses TryAddSingleton<IHttpClientFactory>() internally
+            GetOrCreateSteps(owner, state).Add(new DiOwnerStep(factoryRegs, branchScope, IsTryAdd: true, IsReplace: false, HelperTarget: null));
+        }
+    }
+
+    private static void CollectServiceDescriptorStep(
+        InvocationExpressionSyntax invocation,
+        string methodName,
+        SyntaxTree tree,
+        SemanticModel semanticModel,
+        string projectName,
+        string rootDir,
+        Func<SyntaxTree, SemanticModel> getSemanticModel,
+        DiExtractionState state)
+    {
+        var descriptorReg = TryExtractServiceDescriptorCall(invocation, methodName, projectName, semanticModel, getSemanticModel, rootDir);
+        if (descriptorReg is null)
+        {
+            return;
+        }
+        var isTryAdd = methodName.Equals("TryAdd", StringComparison.Ordinal);
+        var isReplace = methodName.Equals("Replace", StringComparison.Ordinal);
+        var isTryAddEnum = methodName.Equals("TryAddEnumerable", StringComparison.Ordinal);
+        var branchScope = DiBranchScopeAnalyzer.GetBranchScopeKey(tree.FilePath, rootDir, invocation);
+        var owner = GetEnclosingDiOwner(invocation, tree, semanticModel);
+        GetOrCreateSteps(owner, state).Add(new DiOwnerStep(
+            [descriptorReg], branchScope, isTryAdd, isReplace, HelperTarget: null, IsTryAddEnumerable: isTryAddEnum));
+    }
+
+    private static void CollectRemoveStep(
+        InvocationExpressionSyntax invocation,
+        string methodName,
+        SyntaxTree tree,
+        SemanticModel semanticModel,
+        string projectName,
+        string rootDir,
+        DiExtractionState state)
+    {
+        var removeInfo = TryExtractRemoveCall(invocation, methodName, semanticModel);
+        if (!removeInfo.HasValue)
+        {
+            return;
+        }
+        var branchScope = DiBranchScopeAnalyzer.GetBranchScopeKey(tree.FilePath, rootDir, invocation);
+        var owner = GetEnclosingDiOwner(invocation, tree, semanticModel);
+        if (removeInfo.Value.ServiceTypeId is not null)
+        {
+            var registrar = GetCanonicalRegisteredByTypeId(invocation, semanticModel, projectName);
+            RecordWiringService(registrar, removeInfo.Value.ServiceTypeId, state.WiringServicesByRegistrar);
+        }
+        GetOrCreateSteps(owner, state).Add(new DiOwnerStep(
+            null, branchScope, false, false, HelperTarget: null,
+            IsRemove: true,
+            RemoveServiceTypeId: removeInfo.Value.ServiceTypeId,
+            RemoveContainerScope: removeInfo.Value.ContainerScope));
+    }
+
+    private static void CollectHelperCallStep(
+        InvocationExpressionSyntax invocation,
+        SyntaxTree tree,
+        SemanticModel semanticModel,
+        DiExtractionState state)
+    {
+        var helperTarget = TryResolveInSourceServiceCollectionHelper(invocation, semanticModel);
+        if (helperTarget is null)
+        {
+            return;
+        }
+        var owner = GetEnclosingDiOwner(invocation, tree, semanticModel);
+        if (Equals(owner, helperTarget))
+        {
+            return;
+        }
+        var callSiteScope = TryExtractHelperCallContainerScope(invocation, semanticModel);
+        GetOrCreateSteps(owner, state).Add(new DiOwnerStep(null, string.Empty, false, false, helperTarget, CallSiteContainerScope: callSiteScope));
+        state.CalledHelpers.Add(helperTarget);
+    }
+
+    private static void RecordWiringService(
+        string? registrarTypeId,
+        string? serviceTypeId,
+        Dictionary<string, HashSet<string>> wiringServicesByRegistrar)
+    {
+        if (string.IsNullOrWhiteSpace(registrarTypeId) || string.IsNullOrWhiteSpace(serviceTypeId))
+        {
+            return;
+        }
+        if (!wiringServicesByRegistrar.TryGetValue(registrarTypeId, out var set))
+        {
+            set = new HashSet<string>(StringComparer.Ordinal);
+            wiringServicesByRegistrar[registrarTypeId] = set;
+        }
+        set.Add(serviceTypeId);
+    }
+
+    private static void RecordRegistration(
+        DiRegistration reg,
+        string branchScope,
+        bool isTryAdd,
+        bool isReplace,
+        bool isTryAddEnumerable,
+        DiExtractionState state)
+    {
+        var effectiveBranch = branchScope.Contains('|', StringComparison.Ordinal) ? branchScope : null;
+        var scopedReg = reg with
+        {
+            BranchScope = effectiveBranch ?? reg.BranchScope,
+            IsTryAdd = isTryAdd
+        };
+        var svcKey = (scopedReg.ServiceTypeId, scopedReg.ServiceKey, scopedReg.ContainerScope);
+        var svcImplKey = (scopedReg.ServiceTypeId, scopedReg.ImplementationTypeId, scopedReg.ServiceKey, scopedReg.ContainerScope);
+
+        if (IsDuplicateTryAdd(isTryAdd, svcKey, branchScope, state))
+        {
+            return;
+        }
+        if (IsDuplicateTryAddEnumerable(isTryAddEnumerable, svcImplKey, branchScope, state))
+        {
+            return;
+        }
+        if (isReplace)
+        {
+            RemoveReplacedRegistration(scopedReg, effectiveBranch, state);
+        }
+
+        var locKey = (scopedReg.ServiceTypeId, scopedReg.ImplementationTypeId, scopedReg.Lifetime, scopedReg.ServiceKey, scopedReg.ContainerScope, scopedReg.BranchScope, scopedReg.Location?.FilePath, scopedReg.Location?.Line ?? 0, scopedReg.Location?.Column ?? 0);
+        if (state.SeenRegistrations.Add(locKey) || isReplace)
+        {
+            state.Registrations.Add(scopedReg);
+            AddBranchScope(state.RegisteredBranchesByService, svcKey, branchScope);
+            AddBranchScope(state.RegisteredBranchesByServiceImpl, svcImplKey, branchScope);
+        }
+    }
+
+    private static bool IsDuplicateTryAdd(
+        bool isTryAdd,
+        (string Service, string? ServiceKey, string? ContainerScope) svcKey,
+        string branchScope,
+        DiExtractionState state)
+    {
+        if (!isTryAdd || !state.RegisteredBranchesByService.TryGetValue(svcKey, out var priorScopes))
+        {
+            return false;
+        }
+        return priorScopes.Any(prior => DiBranchScopeAnalyzer.IsSameOrEnclosingBranch(prior, branchScope)) ||
+               DiBranchScopeAnalyzer.HasExhaustiveIfElseCoverage(priorScopes, branchScope);
+    }
+
+    private static bool IsDuplicateTryAddEnumerable(
+        bool isTryAddEnumerable,
+        (string Service, string Impl, string? ServiceKey, string? ContainerScope) svcImplKey,
+        string branchScope,
+        DiExtractionState state)
+    {
+        if (!isTryAddEnumerable || !state.RegisteredBranchesByServiceImpl.TryGetValue(svcImplKey, out var priorImplScopes))
+        {
+            return false;
+        }
+        return priorImplScopes.Any(prior => DiBranchScopeAnalyzer.IsSameOrEnclosingBranch(prior, branchScope));
+    }
+
+    private static void RemoveReplacedRegistration(
+        DiRegistration scopedReg,
+        string? effectiveBranch,
+        DiExtractionState state)
+    {
+        var replaceIdx = state.Registrations.FindIndex(r =>
+            string.Equals(r.ServiceTypeId, scopedReg.ServiceTypeId, StringComparison.Ordinal) &&
+            string.Equals(r.ServiceKey, scopedReg.ServiceKey, StringComparison.Ordinal) &&
+            string.Equals(r.ContainerScope, scopedReg.ContainerScope, StringComparison.Ordinal) &&
+            (effectiveBranch is null || string.Equals(r.BranchScope, effectiveBranch, StringComparison.Ordinal)));
+        if (replaceIdx >= 0)
+        {
+            state.Registrations.RemoveAt(replaceIdx);
+        }
+    }
+
+    private static void AddBranchScope<TKey>(
+        Dictionary<TKey, List<string>> map,
+        TKey key,
+        string branchScope) where TKey : notnull
+    {
+        if (!map.TryGetValue(key, out var scopes))
+        {
+            scopes = [];
+            map[key] = scopes;
+        }
+        scopes.Add(branchScope);
+    }
+
+    private static bool MatchesRemoveTarget(
+        string serviceTypeId,
+        string? serviceKey,
+        string? containerScope,
+        string? removeServiceTypeId,
+        string? removeContainerScope,
+        string? removeServiceKey,
+        bool matchKey)
+    {
+        return (removeServiceTypeId is null || string.Equals(serviceTypeId, removeServiceTypeId, StringComparison.Ordinal)) &&
+               (!matchKey || string.Equals(serviceKey, removeServiceKey, StringComparison.Ordinal)) &&
+               string.Equals(containerScope, removeContainerScope, StringComparison.Ordinal);
+    }
+
+    private static bool MatchesRegistrationForRemoval(
+        DiRegistration r,
+        string? removeServiceTypeId,
+        string? removeContainerScope,
+        string? removeServiceKey,
+        bool matchKey,
+        string? effectiveBranch)
+    {
+        return MatchesRemoveTarget(r.ServiceTypeId, r.ServiceKey, r.ContainerScope, removeServiceTypeId, removeContainerScope, removeServiceKey, matchKey) &&
+               (effectiveBranch is null || string.Equals(r.BranchScope, effectiveBranch, StringComparison.Ordinal));
+    }
+
+    private static void RemoveBranchScopes<TKey>(
+        Dictionary<TKey, List<string>> map,
+        Func<TKey, bool> keyMatches,
+        string? effectiveBranch,
+        string branchScope) where TKey : notnull
+    {
+        foreach (var key in map.Keys.Where(keyMatches).ToList())
+        {
+            if (effectiveBranch is null)
             {
-                EmitOwner(owner, inheritedScope: null);
+                map.Remove(key);
+                continue;
+            }
+            var scopes = map[key];
+            scopes.RemoveAll(s => DiBranchScopeAnalyzer.IsSameOrEnclosingBranch(branchScope, s));
+            if (scopes.Count == 0)
+            {
+                map.Remove(key);
             }
         }
+    }
 
-        return (registrations, minimalApiHandlers, wiringServicesByRegistrar);
+    private static void RemoveMatchingRegistrations(
+        string? removeServiceTypeId,
+        string? removeContainerScope,
+        string branchScope,
+        string? removeServiceKey,
+        DiExtractionState state)
+    {
+        var effectiveBranch = branchScope.Contains('|', StringComparison.Ordinal) ? branchScope : null;
+        // Clear() (removeServiceTypeId == null) removes all descriptors (keyed + unkeyed) in the container;
+        // RemoveAll<T>() (removeServiceTypeId != null, removeServiceKey == null) removes ONLY unkeyed descriptors in MS.DI!
+        var matchKey = removeServiceTypeId is not null;
+        state.Registrations.RemoveAll(r =>
+            MatchesRegistrationForRemoval(r, removeServiceTypeId, removeContainerScope, removeServiceKey, matchKey, effectiveBranch));
+
+        RemoveBranchScopes(
+            state.RegisteredBranchesByService,
+            key => MatchesRemoveTarget(key.Service, key.ServiceKey, key.ContainerScope, removeServiceTypeId, removeContainerScope, removeServiceKey, matchKey),
+            effectiveBranch, branchScope);
+        RemoveBranchScopes(
+            state.RegisteredBranchesByServiceImpl,
+            key => MatchesRemoveTarget(key.Service, key.ServiceKey, key.ContainerScope, removeServiceTypeId, removeContainerScope, removeServiceKey, matchKey),
+            effectiveBranch, branchScope);
+    }
+
+    private static List<DiOwnerStep> GetOrCreateSteps(object owner, DiExtractionState state)
+    {
+        if (!state.OwnerSteps.TryGetValue(owner, out var list))
+        {
+            list = [];
+            state.OwnerSteps[owner] = list;
+            state.OwnerOrder.Add(owner);
+        }
+        return list;
+    }
+
+    private static void EmitRootOwners(DiExtractionState state)
+    {
+        foreach (var owner in state.OwnerOrder)
+        {
+            if (owner is ISymbol sym && state.CalledHelpers.Contains(sym))
+            {
+                continue;
+            }
+            EmitOwner(owner, inheritedScope: null, state);
+        }
+    }
+
+    private static void EmitUnvisitedOwners(DiExtractionState state)
+    {
+        foreach (var owner in state.OwnerOrder)
+        {
+            if (!state.VisitedOwners.Any(v => DiOwnerComparer.Instance.Equals(v.Owner, owner)))
+            {
+                EmitOwner(owner, inheritedScope: null, state);
+            }
+        }
+    }
+
+    private static void EmitOwner(object owner, string? inheritedScope, DiExtractionState state)
+    {
+        if (!state.VisitedOwners.Add((owner, inheritedScope)) || !state.VisitingOwners.Add(owner))
+        {
+            return;
+        }
+        if (state.OwnerSteps.TryGetValue(owner, out var steps))
+        {
+            foreach (var step in steps)
+            {
+                EmitOwnerStep(step, inheritedScope, state);
+            }
+        }
+        state.VisitingOwners.Remove(owner);
+    }
+
+    private static void EmitOwnerStep(DiOwnerStep step, string? inheritedScope, DiExtractionState state)
+    {
+        if (step.HelperTarget is not null)
+        {
+            if (state.OwnerSteps.ContainsKey(step.HelperTarget))
+            {
+                EmitOwner(step.HelperTarget, step.CallSiteContainerScope ?? inheritedScope, state);
+            }
+        }
+        else if (step.IsRemove)
+        {
+            RemoveMatchingRegistrations(step.RemoveServiceTypeId, step.RemoveContainerScope ?? inheritedScope, step.BranchScope, null, state);
+        }
+        else if (step.Registrations is not null)
+        {
+            foreach (var reg in step.Registrations)
+            {
+                var scoped = reg.ContainerScope is null && inheritedScope is not null
+                    ? reg with { ContainerScope = inheritedScope }
+                    : reg;
+                RecordRegistration(scoped, step.BranchScope, step.IsTryAdd, step.IsReplace, step.IsTryAddEnumerable, state);
+            }
+        }
     }
 
     private sealed class DiOwnerScopeComparer : IEqualityComparer<(object Owner, string? Scope)>
@@ -584,30 +742,9 @@ internal static class DiRegistrationExtractor
             return null;
         }
 
-        var lifetime = defaultLifetime;
-        if (factoryName is "Describe" or "DescribeKeyed")
-        {
-            lifetime = TryExtractLifetimeFromArguments(factoryInv.ArgumentList.Arguments, semanticModel) ?? defaultLifetime;
-        }
-
-        INamedTypeSymbol? serviceType = null;
-        INamedTypeSymbol? implType = null;
+        var lifetime = ResolveDescriptorFactoryLifetime(factoryName, defaultLifetime, factoryInv, semanticModel);
         var typeArgs = DiSyntaxHelpers.GetGenericTypeArguments(factoryInv, sym, semanticModel);
-        if (typeArgs.Count >= 2)
-        {
-            serviceType = typeArgs[0];
-            implType = typeArgs[1];
-        }
-        else if (typeArgs.Count == 1)
-        {
-            serviceType = typeArgs[0];
-            implType = TryInferImplementationFromArguments(factoryInv, factoryName, serviceType, allowTypeOf: true, semanticModel) ?? serviceType;
-        }
-        else
-        {
-            (serviceType, implType) = TryExtractNonGenericTypes(factoryInv, factoryName, semanticModel);
-        }
-
+        var (serviceType, implType) = ResolveServiceDescriptorFactoryTypes(factoryInv, factoryName, typeArgs, semanticModel);
         if (serviceType is null || implType is null)
         {
             return null;
@@ -625,27 +762,51 @@ internal static class DiRegistrationExtractor
         };
     }
 
+    private static ServiceLifetimeKind ResolveDescriptorFactoryLifetime(
+        string factoryName,
+        ServiceLifetimeKind defaultLifetime,
+        InvocationExpressionSyntax factoryInv,
+        SemanticModel semanticModel)
+    {
+        if (factoryName is "Describe" or "DescribeKeyed")
+        {
+            return TryExtractLifetimeFromArguments(factoryInv.ArgumentList.Arguments, semanticModel) ?? defaultLifetime;
+        }
+        return defaultLifetime;
+    }
+
+    private static (INamedTypeSymbol? ServiceType, INamedTypeSymbol? ImplType) ResolveServiceDescriptorFactoryTypes(
+        InvocationExpressionSyntax factoryInv,
+        string factoryName,
+        List<INamedTypeSymbol> typeArgs,
+        SemanticModel semanticModel)
+    {
+        if (typeArgs.Count >= 2)
+        {
+            return (typeArgs[0], typeArgs[1]);
+        }
+        if (typeArgs.Count == 1)
+        {
+            var serviceType = typeArgs[0];
+            var implType = TryInferImplementationFromArguments(factoryInv, factoryName, serviceType, allowTypeOf: true, semanticModel) ?? serviceType;
+            return (serviceType, implType);
+        }
+        return TryExtractNonGenericTypes(factoryInv, factoryName, semanticModel);
+    }
+
     private static bool HasFactoryOrInstanceDescriptorArgument(
         SeparatedSyntaxList<ArgumentSyntax> args,
         string factoryName,
         int genericTypeArgCount,
         SemanticModel semanticModel)
     {
-        if (args.Any(a => a.Expression is LambdaExpressionSyntax or AnonymousMethodExpressionSyntax))
-        {
-            return true;
-        }
-        if (args.Any(a => a.Expression is IdentifierNameSyntax or MemberAccessExpressionSyntax &&
-                          semanticModel.GetSymbolInfo(a.Expression).Symbol is IMethodSymbol))
+        if (HasFactoryOrInstanceLambdaOrMethodGroup(args, semanticModel))
         {
             return true;
         }
 
         var isKeyed = factoryName.Contains("Keyed", StringComparison.Ordinal);
-        var startIdx = 0;
-        if (genericTypeArgCount == 0 && args.Count > 0 && args[0].Expression is TypeOfExpressionSyntax) startIdx++;
-        if (isKeyed && startIdx < args.Count) startIdx++;
-
+        var startIdx = GetInstanceArgumentStartIndex(args, genericTypeArgCount, isKeyed);
         for (var i = startIdx; i < args.Count; i++)
         {
             var expr = args[i].Expression;
@@ -669,6 +830,31 @@ internal static class DiRegistrationExtractor
         return false;
     }
 
+    private static bool HasFactoryOrInstanceLambdaOrMethodGroup(
+        SeparatedSyntaxList<ArgumentSyntax> args,
+        SemanticModel semanticModel)
+    {
+        return args.Any(a => IsLambdaOrMethodGroupArgument(a, semanticModel));
+    }
+
+    private static bool IsLambdaOrMethodGroupArgument(ArgumentSyntax arg, SemanticModel semanticModel)
+    {
+        return (arg.Expression is LambdaExpressionSyntax or AnonymousMethodExpressionSyntax) ||
+               ((arg.Expression is IdentifierNameSyntax or MemberAccessExpressionSyntax) &&
+                semanticModel.GetSymbolInfo(arg.Expression).Symbol is IMethodSymbol);
+    }
+
+    private static int GetInstanceArgumentStartIndex(
+        SeparatedSyntaxList<ArgumentSyntax> args,
+        int genericTypeArgCount,
+        bool isKeyed)
+    {
+        var startIdx = 0;
+        if (genericTypeArgCount == 0 && args.Count > 0 && args[0].Expression is TypeOfExpressionSyntax) startIdx++;
+        if (isKeyed && startIdx < args.Count) startIdx++;
+        return startIdx;
+    }
+
     private static DiRegistration? TryExtractFromServiceDescriptorCtor(
         ExpressionSyntax creationExpr,
         InvocationExpressionSyntax outerInvocation,
@@ -677,12 +863,50 @@ internal static class DiRegistrationExtractor
         Func<SyntaxTree, SemanticModel> getSemanticModel,
         string rootDir)
     {
+        var argList = TryGetServiceDescriptorArgumentList(creationExpr, semanticModel);
+        if (argList is null)
+        {
+            return null;
+        }
+        var args = argList.Arguments;
+        var typeofArgs = CollectTypeOfArgumentTypes(args, semanticModel);
+        if (typeofArgs.Count == 0)
+        {
+            return null;
+        }
+
+        var serviceType = typeofArgs[0];
+        var explicitLifetime = TryExtractLifetimeFromArguments(args, semanticModel);
+        var isInstanceCtor = typeofArgs.Count == 1 && !explicitLifetime.HasValue && args.Count is 2 or 3;
+        var factoryDeps = DiFactoryDependencyScanner.ExtractFactoryLambdaDependenciesFromArgs(args, semanticModel, getSemanticModel);
+        var isFactoryCtor = HasFactoryOrInstanceArgument(args, semanticModel);
+        var implType = ResolveServiceDescriptorCtorImplType(args, typeofArgs, serviceType, explicitLifetime, semanticModel);
+
+        // Two-arg `new ServiceDescriptor(typeof(T), instance)` and three-arg keyed `new ServiceDescriptor(typeof(T), key, instance)`
+        // always register a Singleton instance descriptor.
+        var lifetime = explicitLifetime ?? (isInstanceCtor ? ServiceLifetimeKind.Singleton : ServiceLifetimeKind.Transient);
+        var serviceKey = TryExtractKeyedServiceDescriptorCtorKey(args, explicitLifetime, semanticModel);
+        var reg = BuildRegistration(outerInvocation, serviceType, implType, lifetime, serviceKey, projectName, semanticModel, rootDir);
+        if (!isInstanceCtor && !isFactoryCtor)
+        {
+            return reg;
+        }
+        return reg with
+        {
+            IsFactoryOrInstance = true,
+            FactoryDependencyTypeIds = factoryDeps.Count > 0 ? factoryDeps : null
+        };
+    }
+
+    private static ArgumentListSyntax? TryGetServiceDescriptorArgumentList(
+        ExpressionSyntax creationExpr,
+        SemanticModel semanticModel)
+    {
         var createdType = semanticModel.GetTypeInfo(creationExpr).Type as INamedTypeSymbol;
         if (createdType?.Name != "ServiceDescriptor")
         {
             return null;
         }
-
         var argList = creationExpr switch
         {
             ObjectCreationExpressionSyntax oc => oc.ArgumentList,
@@ -693,87 +917,97 @@ internal static class DiRegistrationExtractor
         {
             return null;
         }
+        return argList;
+    }
 
-        var typeofArgs = argList.Arguments
+    private static List<INamedTypeSymbol> CollectTypeOfArgumentTypes(
+        SeparatedSyntaxList<ArgumentSyntax> args,
+        SemanticModel semanticModel)
+    {
+        return args
             .Select(a => a.Expression as TypeOfExpressionSyntax)
             .Where(t => t is not null)
             .Select(t => semanticModel.GetTypeInfo(t!.Type).Type as INamedTypeSymbol)
             .Where(t => t is not null)
             .Cast<INamedTypeSymbol>()
             .ToList();
+    }
 
-        if (typeofArgs.Count == 0)
+    private static bool HasFactoryOrInstanceArgument(
+        SeparatedSyntaxList<ArgumentSyntax> args,
+        SemanticModel semanticModel)
+    {
+        return args.Any(a =>
+            IsLambdaOrMethodGroupArgument(a, semanticModel) ||
+            semanticModel.GetTypeInfo(a.Expression).Type?.TypeKind == Microsoft.CodeAnalysis.TypeKind.Delegate);
+    }
+
+    private static INamedTypeSymbol ResolveServiceDescriptorCtorImplType(
+        SeparatedSyntaxList<ArgumentSyntax> args,
+        List<INamedTypeSymbol> typeofArgs,
+        INamedTypeSymbol serviceType,
+        ServiceLifetimeKind? explicitLifetime,
+        SemanticModel semanticModel)
+    {
+        if (typeofArgs.Count >= 2)
+        {
+            return typeofArgs[1];
+        }
+        // Inspect ServiceDescriptor's own arguments (not outerInvocation, whose arg is ServiceDescriptor itself)
+        var isKeyedCtor = IsKeyedServiceDescriptorConstructorArguments(args, explicitLifetime);
+        var implArgIdx = isKeyedCtor ? 2 : 1;
+        var argImpl = ResolveServiceDescriptorImplArgument(args, implArgIdx, semanticModel);
+        if (argImpl is null || argImpl.SpecialType != SpecialType.None ||
+            argImpl.Name == "ServiceDescriptor" ||
+            argImpl.TypeKind == Microsoft.CodeAnalysis.TypeKind.Delegate)
+        {
+            return serviceType;
+        }
+        return argImpl;
+    }
+
+    private static INamedTypeSymbol? ResolveServiceDescriptorImplArgument(
+        SeparatedSyntaxList<ArgumentSyntax> args,
+        int implArgIdx,
+        SemanticModel semanticModel)
+    {
+        if (implArgIdx >= args.Count)
         {
             return null;
         }
-
-        var serviceType = typeofArgs[0];
-        var explicitLifetime = TryExtractLifetimeFromArguments(argList.Arguments, semanticModel);
-        var isInstanceCtor = typeofArgs.Count == 1 && !explicitLifetime.HasValue && argList.Arguments.Count is 2 or 3;
-        var factoryDeps = DiFactoryDependencyScanner.ExtractFactoryLambdaDependenciesFromArgs(argList.Arguments, semanticModel, getSemanticModel);
-        var isFactoryCtor = argList.Arguments.Any(a =>
-            a.Expression is LambdaExpressionSyntax or AnonymousMethodExpressionSyntax ||
-            (a.Expression is IdentifierNameSyntax or MemberAccessExpressionSyntax &&
-             semanticModel.GetSymbolInfo(a.Expression).Symbol is IMethodSymbol) ||
-            semanticModel.GetTypeInfo(a.Expression).Type?.TypeKind == Microsoft.CodeAnalysis.TypeKind.Delegate);
-
-        INamedTypeSymbol? implType;
-        if (typeofArgs.Count >= 2)
+        var implExpr = args[implArgIdx].Expression;
+        return implExpr switch
         {
-            implType = typeofArgs[1];
-        }
-        else
+            LambdaExpressionSyntax lam => TryGetLambdaReturnedType(lam, semanticModel),
+            IdentifierNameSyntax or MemberAccessExpressionSyntax when semanticModel.GetSymbolInfo(implExpr).Symbol is IMethodSymbol mgSym =>
+                mgSym.ReturnType as INamedTypeSymbol,
+            _ => semanticModel.GetTypeInfo(implExpr).Type as INamedTypeSymbol
+        };
+    }
+
+    private static bool IsKeyedServiceDescriptorConstructorArguments(
+        SeparatedSyntaxList<ArgumentSyntax> args,
+        ServiceLifetimeKind? explicitLifetime) =>
+        args.Count >= 4 || (args.Count == 3 && !explicitLifetime.HasValue);
+
+    private static string? TryExtractKeyedServiceDescriptorCtorKey(
+        SeparatedSyntaxList<ArgumentSyntax> args,
+        ServiceLifetimeKind? explicitLifetime,
+        SemanticModel semanticModel)
+    {
+        if (!IsKeyedServiceDescriptorConstructorArguments(args, explicitLifetime) ||
+            args[0].Expression is not TypeOfExpressionSyntax)
         {
-            // Inspect ServiceDescriptor's own arguments (not outerInvocation, whose arg is ServiceDescriptor itself)
-            var isKeyedCtor = argList.Arguments.Count >= 4 || (argList.Arguments.Count == 3 && !explicitLifetime.HasValue);
-            var implArgIdx = isKeyedCtor ? 2 : 1;
-            INamedTypeSymbol? argImpl = null;
-            if (implArgIdx < argList.Arguments.Count)
-            {
-                var implExpr = argList.Arguments[implArgIdx].Expression;
-                argImpl = implExpr switch
-                {
-                    LambdaExpressionSyntax lam => TryGetLambdaReturnedType(lam, semanticModel),
-                    IdentifierNameSyntax or MemberAccessExpressionSyntax when semanticModel.GetSymbolInfo(implExpr).Symbol is IMethodSymbol mgSym =>
-                        mgSym.ReturnType as INamedTypeSymbol,
-                    _ => semanticModel.GetTypeInfo(implExpr).Type as INamedTypeSymbol
-                };
-            }
-            implType = argImpl is not null && argImpl.SpecialType == SpecialType.None && argImpl.Name != "ServiceDescriptor" && argImpl.TypeKind != Microsoft.CodeAnalysis.TypeKind.Delegate
-                ? argImpl
-                : serviceType;
+            return null;
         }
-
-        // Two-arg `new ServiceDescriptor(typeof(T), instance)` and three-arg keyed `new ServiceDescriptor(typeof(T), key, instance)`
-        // always register a Singleton instance descriptor.
-        var lifetime = explicitLifetime ?? (isInstanceCtor ? ServiceLifetimeKind.Singleton : ServiceLifetimeKind.Transient);
-
-        // Keyed ServiceDescriptor ctors have signature (Type serviceType, object? serviceKey, Type/Func/object impl[, ServiceLifetime])
-        string? serviceKey = null;
-        if ((argList.Arguments.Count >= 4 || (argList.Arguments.Count == 3 && !explicitLifetime.HasValue)) &&
-            argList.Arguments[0].Expression is TypeOfExpressionSyntax)
+        var keyExpr = args[1].Expression;
+        if (DiSyntaxHelpers.IsKeyedServiceAnyKey(keyExpr, semanticModel))
         {
-            var keyExpr = argList.Arguments[1].Expression;
-            if (DiSyntaxHelpers.IsKeyedServiceAnyKey(keyExpr, semanticModel))
-            {
-                serviceKey = "<any-key>";
-            }
-            else
-            {
-                var c = semanticModel.GetConstantValue(keyExpr);
-                var keyType = semanticModel.GetTypeInfo(keyExpr).Type;
-                serviceKey = c.HasValue ? DiSyntaxHelpers.FormatServiceKeyConstant(c.Value, keyType) : keyExpr.ToString().Trim();
-            }
+            return "<any-key>";
         }
-
-        var reg = BuildRegistration(outerInvocation, serviceType, implType, lifetime, serviceKey, projectName, semanticModel, rootDir);
-        return (isInstanceCtor || isFactoryCtor)
-            ? reg with
-            {
-                IsFactoryOrInstance = true,
-                FactoryDependencyTypeIds = factoryDeps.Count > 0 ? factoryDeps : null
-            }
-            : reg;
+        var c = semanticModel.GetConstantValue(keyExpr);
+        var keyType = semanticModel.GetTypeInfo(keyExpr).Type;
+        return c.HasValue ? DiSyntaxHelpers.FormatServiceKeyConstant(c.Value, keyType) : keyExpr.ToString().Trim();
     }
 
     private static ServiceLifetimeKind? TryExtractLifetimeFromArguments(
@@ -827,12 +1061,7 @@ internal static class DiRegistrationExtractor
         }
 
         // Synthesized top-level Program.cs class has canonical graph node ID "{projectName}.Program".
-        if (containingType.ContainingNamespace is { IsGlobalNamespace: true } &&
-            (containingType.Name is "Program" or "<Program>$") &&
-            (containingType.IsImplicitlyDeclared ||
-             containingType.GetMembers("<Main>$").Length > 0 ||
-             containingType.DeclaringSyntaxReferences.Any(r => r.GetSyntax() is CompilationUnitSyntax)) &&
-            !string.IsNullOrWhiteSpace(projectName))
+        if (IsSynthesizedProgramType(containingType, projectName))
         {
             return $"{projectName}.Program";
         }
@@ -851,6 +1080,28 @@ internal static class DiRegistrationExtractor
         return SymbolDependencyExtractor.GetTypeId(containingType);
     }
 
+    private static bool IsSynthesizedProgramType(INamedTypeSymbol containingType, string projectName)
+    {
+        if (containingType.ContainingNamespace is not { IsGlobalNamespace: true })
+        {
+            return false;
+        }
+        if (string.IsNullOrWhiteSpace(projectName))
+        {
+            return false;
+        }
+        return (containingType.Name is "Program" or "<Program>$") &&
+               (containingType.IsImplicitlyDeclared ||
+                containingType.GetMembers("<Main>$").Length > 0 ||
+                containingType.DeclaringSyntaxReferences.Any(r => r.GetSyntax() is CompilationUnitSyntax));
+    }
+
+    private static string GetImplementationTypeId(INamedTypeSymbol implType) =>
+        implType.TypeKind == Microsoft.CodeAnalysis.TypeKind.Delegate ||
+        (implType.IsGenericType && !implType.IsUnboundGenericType && !implType.Locations.Any(l => l.IsInSource))
+            ? SymbolDependencyExtractor.GetConstructedTypeId(implType)
+            : SymbolDependencyExtractor.GetTypeId(implType);
+
     private static DiRegistration BuildRegistration(
         InvocationExpressionSyntax invocation,
         INamedTypeSymbol serviceType,
@@ -864,10 +1115,7 @@ internal static class DiRegistrationExtractor
     {
         var registeredBy = GetCanonicalRegisteredByTypeId(invocation, semanticModel, projectName);
 
-        var implTypeId = implType.TypeKind == Microsoft.CodeAnalysis.TypeKind.Delegate ||
-                         (implType.IsGenericType && !implType.IsUnboundGenericType && !implType.Locations.Any(l => l.IsInSource))
-            ? SymbolDependencyExtractor.GetConstructedTypeId(implType)
-            : SymbolDependencyExtractor.GetTypeId(implType);
+        var implTypeId = GetImplementationTypeId(implType);
 
         var serviceTypeId = methodName switch
         {
@@ -914,46 +1162,17 @@ internal static class DiRegistrationExtractor
             return [];
         }
 
-        INamedTypeSymbol? serviceType = null;
-        INamedTypeSymbol? implType = null;
-
         var typeArgs = DiSyntaxHelpers.GetGenericTypeArguments(invocation, methodSymbol, semanticModel);
-        if (typeArgs.Count >= 2)
+        // Non-generic AddHttpClient() / AddHttpClient("name", ...) registers Singleton IHttpClientFactory
+        if (typeArgs.Count == 0 && methodName == "AddHttpClient")
         {
-            serviceType = typeArgs[0];
-            implType = typeArgs[1];
-        }
-        else if (typeArgs.Count == 1)
-        {
-            serviceType = typeArgs[0];
-            implType = SelfRegisteredGenericMethods.Contains(methodName)
-                ? serviceType
-                : TryInferImplementationFromArguments(invocation, methodName, serviceType, allowTypeOf: true, semanticModel) ?? serviceType;
-        }
-        else
-        {
-            // Non-generic AddHttpClient() / AddHttpClient("name", ...) registers Singleton IHttpClientFactory
-            if (methodName == "AddHttpClient")
-            {
-                var nonGenRegisteredBy = GetCanonicalRegisteredByTypeId(invocation, semanticModel, projectName);
-                var nonGenLoc = GetInvocationLocation(invocation, rootDir);
-                var nonGenScope = TryExtractContainerScope(invocation, semanticModel);
-                return
-                [
-                    new DiRegistration(
-                        ServiceTypeId: "System.Net.Http.IHttpClientFactory",
-                        ImplementationTypeId: "System.Net.Http.IHttpClientFactory",
-                        Lifetime: ServiceLifetimeKind.Singleton,
-                        RegisteredByTypeId: nonGenRegisteredBy,
-                        Location: nonGenLoc,
-                        ProjectName: projectName,
-                        ContainerScope: nonGenScope)
-                ];
-            }
-
-            (serviceType, implType) = TryExtractNonGenericTypes(invocation, methodName, semanticModel);
+            var nonGenRegisteredBy = GetCanonicalRegisteredByTypeId(invocation, semanticModel, projectName);
+            var nonGenLoc = GetInvocationLocation(invocation, rootDir);
+            var nonGenScope = TryExtractContainerScope(invocation, semanticModel);
+            return [CreateHttpClientFactoryRegistration(nonGenRegisteredBy, nonGenLoc, projectName, nonGenScope)];
         }
 
+        var (serviceType, implType) = ResolveDiRegistrationTypes(invocation, methodName, typeArgs, semanticModel);
         if (serviceType is null || implType is null)
         {
             return [];
@@ -962,96 +1181,15 @@ internal static class DiRegistrationExtractor
         var registeredBy = GetCanonicalRegisteredByTypeId(invocation, semanticModel, projectName);
         var loc = GetInvocationLocation(invocation, rootDir);
         var containerScope = TryExtractContainerScope(invocation, semanticModel);
-
-        // EF Core AddDbContext<TContext>(optionsAction, contextLifetime, optionsLifetime) registers TContext with contextLifetime
-        // and DbContextOptions<TContext> with optionsLifetime; AddDbContextPool<TContext> always registers pooled DbContextOptions<TContext> as Singleton.
-        if (methodName is "AddDbContext" or "AddDbContextPool")
+        var dbContextRegistrations = TryBuildDbContextRegistrations(
+            invocation, methodName, serviceType, implType, registeredBy, loc, projectName, containerScope, semanticModel);
+        if (dbContextRegistrations is not null)
         {
-            var (contextLifetime, optionsLifetime) = methodName == "AddDbContextPool"
-                ? (ServiceLifetimeKind.Scoped, ServiceLifetimeKind.Singleton)
-                : TryExtractDbContextLifetimes(invocation.ArgumentList.Arguments, semanticModel);
-            var contextTypeId = SymbolDependencyExtractor.GetConstructedTypeId(serviceType);
-            var contextImplId = SymbolDependencyExtractor.GetTypeId(implType);
-            var optionsTargetId = SymbolDependencyExtractor.GetConstructedTypeId(implType);
-            var optionsTypeId = $"Microsoft.EntityFrameworkCore.DbContextOptions<{optionsTargetId}>";
-            return
-            [
-                new DiRegistration(
-                    ServiceTypeId: contextTypeId,
-                    ImplementationTypeId: contextImplId,
-                    Lifetime: contextLifetime,
-                    RegisteredByTypeId: registeredBy,
-                    Location: loc,
-                    ProjectName: projectName,
-                    ContainerScope: containerScope),
-                new DiRegistration(
-                    ServiceTypeId: optionsTypeId,
-                    ImplementationTypeId: optionsTypeId,
-                    Lifetime: optionsLifetime,
-                    RegisteredByTypeId: registeredBy,
-                    Location: loc,
-                    ProjectName: projectName,
-                    ContainerScope: containerScope)
-            ];
+            return dbContextRegistrations;
         }
 
-        // EF Core AddDbContextFactory<TContext> / AddPooledDbContextFactory<TContext> registers
-        // IDbContextFactory<TContext>, DbContextOptions<TContext>, and TContext.
-        if (methodName is "AddDbContextFactory" or "AddPooledDbContextFactory")
-        {
-            var isPooled = methodName == "AddPooledDbContextFactory";
-            var factoryLifetime = isPooled
-                ? ServiceLifetimeKind.Singleton
-                : TryExtractLifetimeFromArguments(invocation.ArgumentList.Arguments, semanticModel) ?? ServiceLifetimeKind.Singleton;
-            var contextTypeId = SymbolDependencyExtractor.GetConstructedTypeId(serviceType);
-            var contextImplId = SymbolDependencyExtractor.GetTypeId(serviceType);
-            var factoryTypeId = $"Microsoft.EntityFrameworkCore.IDbContextFactory<{contextTypeId}>";
-            var optionsTypeId = $"Microsoft.EntityFrameworkCore.DbContextOptions<{contextTypeId}>";
-            return
-            [
-                new DiRegistration(
-                    ServiceTypeId: factoryTypeId,
-                    ImplementationTypeId: factoryTypeId,
-                    Lifetime: factoryLifetime,
-                    RegisteredByTypeId: registeredBy,
-                    Location: loc,
-                    ProjectName: projectName,
-                    ContainerScope: containerScope),
-                new DiRegistration(
-                    ServiceTypeId: optionsTypeId,
-                    ImplementationTypeId: optionsTypeId,
-                    Lifetime: factoryLifetime,
-                    RegisteredByTypeId: registeredBy,
-                    Location: loc,
-                    ProjectName: projectName,
-                    ContainerScope: containerScope),
-                new DiRegistration(
-                    ServiceTypeId: contextTypeId,
-                    ImplementationTypeId: contextImplId,
-                    Lifetime: !isPooled && factoryLifetime == ServiceLifetimeKind.Transient ? ServiceLifetimeKind.Transient : ServiceLifetimeKind.Scoped,
-                    RegisteredByTypeId: registeredBy,
-                    Location: loc,
-                    ProjectName: projectName,
-                    ContainerScope: containerScope)
-            ];
-        }
-
-        var implTypeId = implType.TypeKind == Microsoft.CodeAnalysis.TypeKind.Delegate ||
-                         (implType.IsGenericType && !implType.IsUnboundGenericType && !implType.Locations.Any(l => l.IsInSource))
-            ? SymbolDependencyExtractor.GetConstructedTypeId(implType)
-            : SymbolDependencyExtractor.GetTypeId(implType);
-
-        var serviceTypeId = methodName switch
-        {
-            "AddHostedService" => "Microsoft.Extensions.Hosting.IHostedService",
-            "AddExceptionHandler" => "Microsoft.AspNetCore.Diagnostics.IExceptionHandler",
-            _ => serviceType.IsGenericType && !serviceType.IsUnboundGenericType &&
-                 serviceType.Locations.Any(l => l.IsInSource) &&
-                 serviceType.TypeArguments.Any(ta => ta is ITypeParameterSymbol)
-                ? SymbolDependencyExtractor.GetTypeId(serviceType)
-                : SymbolDependencyExtractor.GetConstructedTypeId(serviceType)
-        };
-
+        var serviceTypeId = ResolveDiRegistrationServiceTypeId(methodName, serviceType);
+        var implTypeId = GetImplementationTypeId(implType);
         var serviceKey = DiSyntaxHelpers.TryExtractServiceKey(invocation, methodName, typeArgs.Count > 0, semanticModel);
         var factoryDeps = DiFactoryDependencyScanner.ExtractFactoryLambdaDependencies(invocation, semanticModel, getSemanticModel);
         var isFactoryOrInstance = IsFactoryOrInstanceRegistration(invocation, methodName, typeArgs.Count, semanticModel);
@@ -1073,18 +1211,175 @@ internal static class DiRegistrationExtractor
 
         if (methodName == "AddHttpClient")
         {
-            results.Add(new DiRegistration(
-                ServiceTypeId: "System.Net.Http.IHttpClientFactory",
-                ImplementationTypeId: "System.Net.Http.IHttpClientFactory",
-                Lifetime: ServiceLifetimeKind.Singleton,
-                RegisteredByTypeId: registeredBy,
-                Location: loc,
-                ProjectName: projectName,
-                ContainerScope: containerScope));
+            results.Add(CreateHttpClientFactoryRegistration(registeredBy, loc, projectName, containerScope));
         }
 
         return results;
     }
+
+    private static (INamedTypeSymbol? ServiceType, INamedTypeSymbol? ImplType) ResolveDiRegistrationTypes(
+        InvocationExpressionSyntax invocation,
+        string methodName,
+        List<INamedTypeSymbol> typeArgs,
+        SemanticModel semanticModel)
+    {
+        if (typeArgs.Count >= 2)
+        {
+            return (typeArgs[0], typeArgs[1]);
+        }
+        if (typeArgs.Count == 1)
+        {
+            var serviceType = typeArgs[0];
+            var implType = SelfRegisteredGenericMethods.Contains(methodName)
+                ? serviceType
+                : TryInferImplementationFromArguments(invocation, methodName, serviceType, allowTypeOf: true, semanticModel) ?? serviceType;
+            return (serviceType, implType);
+        }
+        return TryExtractNonGenericTypes(invocation, methodName, semanticModel);
+    }
+
+    private static string ResolveDiRegistrationServiceTypeId(string methodName, INamedTypeSymbol serviceType)
+    {
+        if (methodName == "AddHostedService") return "Microsoft.Extensions.Hosting.IHostedService";
+        if (methodName == "AddExceptionHandler") return "Microsoft.AspNetCore.Diagnostics.IExceptionHandler";
+        var isInSourceOpenGeneric = serviceType.IsGenericType && !serviceType.IsUnboundGenericType &&
+                                    serviceType.Locations.Any(l => l.IsInSource) &&
+                                    serviceType.TypeArguments.Any(ta => ta is ITypeParameterSymbol);
+        return isInSourceOpenGeneric
+            ? SymbolDependencyExtractor.GetTypeId(serviceType)
+            : SymbolDependencyExtractor.GetConstructedTypeId(serviceType);
+    }
+
+    private static List<DiRegistration>? TryBuildDbContextRegistrations(
+        InvocationExpressionSyntax invocation,
+        string methodName,
+        INamedTypeSymbol serviceType,
+        INamedTypeSymbol implType,
+        string? registeredBy,
+        SourceLocation? loc,
+        string projectName,
+        string? containerScope,
+        SemanticModel semanticModel)
+    {
+        // EF Core AddDbContext<TContext>(optionsAction, contextLifetime, optionsLifetime) registers TContext with contextLifetime
+        // and DbContextOptions<TContext> with optionsLifetime; AddDbContextPool<TContext> always registers pooled DbContextOptions<TContext> as Singleton.
+        if (methodName is "AddDbContext" or "AddDbContextPool")
+        {
+            return BuildDbContextRegistrations(
+                invocation, methodName, serviceType, implType, registeredBy, loc, projectName, containerScope, semanticModel);
+        }
+        // EF Core AddDbContextFactory<TContext> / AddPooledDbContextFactory<TContext> registers
+        // IDbContextFactory<TContext>, DbContextOptions<TContext>, and TContext.
+        if (methodName is "AddDbContextFactory" or "AddPooledDbContextFactory")
+        {
+            return BuildDbContextFactoryRegistrations(
+                invocation, methodName, serviceType, registeredBy, loc, projectName, containerScope, semanticModel);
+        }
+        return null;
+    }
+
+    private static List<DiRegistration> BuildDbContextRegistrations(
+        InvocationExpressionSyntax invocation,
+        string methodName,
+        INamedTypeSymbol serviceType,
+        INamedTypeSymbol implType,
+        string? registeredBy,
+        SourceLocation? loc,
+        string projectName,
+        string? containerScope,
+        SemanticModel semanticModel)
+    {
+        var (contextLifetime, optionsLifetime) = methodName == "AddDbContextPool"
+            ? (ServiceLifetimeKind.Scoped, ServiceLifetimeKind.Singleton)
+            : TryExtractDbContextLifetimes(invocation.ArgumentList.Arguments, semanticModel);
+        var contextTypeId = SymbolDependencyExtractor.GetConstructedTypeId(serviceType);
+        var contextImplId = SymbolDependencyExtractor.GetTypeId(implType);
+        var optionsTargetId = SymbolDependencyExtractor.GetConstructedTypeId(implType);
+        var optionsTypeId = $"Microsoft.EntityFrameworkCore.DbContextOptions<{optionsTargetId}>";
+        return
+        [
+            new DiRegistration(
+                ServiceTypeId: contextTypeId,
+                ImplementationTypeId: contextImplId,
+                Lifetime: contextLifetime,
+                RegisteredByTypeId: registeredBy,
+                Location: loc,
+                ProjectName: projectName,
+                ContainerScope: containerScope),
+            new DiRegistration(
+                ServiceTypeId: optionsTypeId,
+                ImplementationTypeId: optionsTypeId,
+                Lifetime: optionsLifetime,
+                RegisteredByTypeId: registeredBy,
+                Location: loc,
+                ProjectName: projectName,
+                ContainerScope: containerScope)
+        ];
+    }
+
+    private static List<DiRegistration> BuildDbContextFactoryRegistrations(
+        InvocationExpressionSyntax invocation,
+        string methodName,
+        INamedTypeSymbol serviceType,
+        string? registeredBy,
+        SourceLocation? loc,
+        string projectName,
+        string? containerScope,
+        SemanticModel semanticModel)
+    {
+        var isPooled = methodName == "AddPooledDbContextFactory";
+        var factoryLifetime = isPooled
+            ? ServiceLifetimeKind.Singleton
+            : TryExtractLifetimeFromArguments(invocation.ArgumentList.Arguments, semanticModel) ?? ServiceLifetimeKind.Singleton;
+        var contextTypeId = SymbolDependencyExtractor.GetConstructedTypeId(serviceType);
+        var contextImplId = SymbolDependencyExtractor.GetTypeId(serviceType);
+        var factoryTypeId = $"Microsoft.EntityFrameworkCore.IDbContextFactory<{contextTypeId}>";
+        var optionsTypeId = $"Microsoft.EntityFrameworkCore.DbContextOptions<{contextTypeId}>";
+        var contextLifetime = !isPooled && factoryLifetime == ServiceLifetimeKind.Transient
+            ? ServiceLifetimeKind.Transient
+            : ServiceLifetimeKind.Scoped;
+        return
+        [
+            new DiRegistration(
+                ServiceTypeId: factoryTypeId,
+                ImplementationTypeId: factoryTypeId,
+                Lifetime: factoryLifetime,
+                RegisteredByTypeId: registeredBy,
+                Location: loc,
+                ProjectName: projectName,
+                ContainerScope: containerScope),
+            new DiRegistration(
+                ServiceTypeId: optionsTypeId,
+                ImplementationTypeId: optionsTypeId,
+                Lifetime: factoryLifetime,
+                RegisteredByTypeId: registeredBy,
+                Location: loc,
+                ProjectName: projectName,
+                ContainerScope: containerScope),
+            new DiRegistration(
+                ServiceTypeId: contextTypeId,
+                ImplementationTypeId: contextImplId,
+                Lifetime: contextLifetime,
+                RegisteredByTypeId: registeredBy,
+                Location: loc,
+                ProjectName: projectName,
+                ContainerScope: containerScope)
+        ];
+    }
+
+    private static DiRegistration CreateHttpClientFactoryRegistration(
+        string? registeredBy,
+        SourceLocation? location,
+        string projectName,
+        string? containerScope) =>
+        new(
+            ServiceTypeId: "System.Net.Http.IHttpClientFactory",
+            ImplementationTypeId: "System.Net.Http.IHttpClientFactory",
+            Lifetime: ServiceLifetimeKind.Singleton,
+            RegisteredByTypeId: registeredBy,
+            Location: location,
+            ProjectName: projectName,
+            ContainerScope: containerScope);
 
     private static (ServiceLifetimeKind ContextLifetime, ServiceLifetimeKind OptionsLifetime) TryExtractDbContextLifetimes(
         SeparatedSyntaxList<ArgumentSyntax> args,
@@ -1137,30 +1432,43 @@ internal static class DiRegistrationExtractor
     private static ServiceLifetimeKind? TryExtractSingleLifetime(ExpressionSyntax expr, SemanticModel semanticModel)
     {
         var text = expr.ToString();
+        if (TryParseLifetimeText(text) is { } namedLifetime)
+        {
+            return namedLifetime;
+        }
+
+        var exprType = semanticModel.GetTypeInfo(expr).Type;
+        if (exprType?.Name != "ServiceLifetime")
+        {
+            return null;
+        }
+
+        var c = semanticModel.GetConstantValue(expr);
+        if (c.HasValue && c.Value is int iv && iv is >= 0 and <= 2)
+        {
+            return TryMapLifetimeInt(iv);
+        }
+        return null;
+    }
+
+    private static ServiceLifetimeKind? TryParseLifetimeText(string text)
+    {
         if (text.EndsWith(".Singleton", StringComparison.Ordinal) || text.Equals("Singleton", StringComparison.Ordinal))
             return ServiceLifetimeKind.Singleton;
         if (text.EndsWith(".Scoped", StringComparison.Ordinal) || text.Equals("Scoped", StringComparison.Ordinal))
             return ServiceLifetimeKind.Scoped;
         if (text.EndsWith(".Transient", StringComparison.Ordinal) || text.Equals("Transient", StringComparison.Ordinal))
             return ServiceLifetimeKind.Transient;
-
-        var exprType = semanticModel.GetTypeInfo(expr).Type;
-        if (exprType?.Name == "ServiceLifetime")
-        {
-            var c = semanticModel.GetConstantValue(expr);
-            if (c.HasValue && c.Value is int iv && iv is >= 0 and <= 2)
-            {
-                return iv switch
-                {
-                    0 => ServiceLifetimeKind.Singleton,
-                    1 => ServiceLifetimeKind.Scoped,
-                    2 => ServiceLifetimeKind.Transient,
-                    _ => null
-                };
-            }
-        }
         return null;
     }
+
+    private static ServiceLifetimeKind? TryMapLifetimeInt(int value) => value switch
+    {
+        0 => ServiceLifetimeKind.Singleton,
+        1 => ServiceLifetimeKind.Scoped,
+        2 => ServiceLifetimeKind.Transient,
+        _ => null
+    };
 
     private static bool IsFactoryOrInstanceRegistration(
         InvocationExpressionSyntax invocation,
@@ -1180,12 +1488,7 @@ internal static class DiRegistrationExtractor
         }
 
         // Any lambda argument (e.g. sp => new Impl(...)) or method-group factory delegate is a factory registration
-        if (args.Any(a => a.Expression is LambdaExpressionSyntax or AnonymousMethodExpressionSyntax))
-        {
-            return true;
-        }
-        if (args.Any(a => a.Expression is IdentifierNameSyntax or MemberAccessExpressionSyntax &&
-                          semanticModel.GetSymbolInfo(a.Expression).Symbol is IMethodSymbol))
+        if (HasFactoryOrInstanceLambdaOrMethodGroup(args, semanticModel))
         {
             return true;
         }
@@ -1198,30 +1501,26 @@ internal static class DiRegistrationExtractor
         }
 
         var isKeyed = methodName.Contains("Keyed", StringComparison.Ordinal);
-        // Expected index of the implementation/instance argument (after optional serviceKey / typeof(ISvc))
-        var startIdx = 0;
-        if (genericTypeArgCount == 0 && args[0].Expression is TypeOfExpressionSyntax) startIdx++;
-        if (isKeyed && startIdx < args.Count) startIdx++;
-
+        var startIdx = GetInstanceArgumentStartIndex(args, genericTypeArgCount, isKeyed);
         for (var i = startIdx; i < args.Count; i++)
         {
-            var expr = args[i].Expression;
-            if (expr is TypeOfExpressionSyntax) continue;
-            var typeInfo = semanticModel.GetTypeInfo(expr).Type;
-            if (typeInfo is null) continue;
-            var fullName = typeInfo.ToDisplayString();
-            if (fullName == "System.Type" || fullName.EndsWith(".ServiceLifetime", StringComparison.Ordinal))
+            if (IsInstanceOrDelegateArgument(args[i].Expression, semanticModel))
             {
-                continue;
+                return true;
             }
-            // A delegate/Func<IServiceProvider, ...> or an actual service instance expression
-            return true;
         }
-
         return false;
     }
 
-
+    private static bool IsInstanceOrDelegateArgument(ExpressionSyntax expr, SemanticModel semanticModel)
+    {
+        if (expr is TypeOfExpressionSyntax) return false;
+        var typeInfo = semanticModel.GetTypeInfo(expr).Type;
+        if (typeInfo is null) return false;
+        var fullName = typeInfo.ToDisplayString();
+        return fullName != "System.Type" &&
+               !fullName.EndsWith(".ServiceLifetime", StringComparison.Ordinal);
+    }
 
     private static string? TryExtractHelperCallContainerScope(InvocationExpressionSyntax invocation, SemanticModel semanticModel)
     {
@@ -1280,6 +1579,27 @@ internal static class DiRegistrationExtractor
 
     private static string? TryExtractContainerScope(InvocationExpressionSyntax invocation, SemanticModel semanticModel)
     {
+        var receiver = UnwrapInvocationReceiver(invocation);
+        if (receiver is null)
+        {
+            return null;
+        }
+
+        if (receiver is ObjectCreationExpressionSyntax or ImplicitObjectCreationExpressionSyntax)
+        {
+            var createdType = semanticModel.GetTypeInfo(receiver).Type;
+            if (createdType is not null && IsServiceCollectionType(createdType))
+            {
+                return $"local:{invocation.SyntaxTree.FilePath}:{receiver.SpanStart}";
+            }
+            return null;
+        }
+
+        return TryExtractContainerScopeFromLocalIdentifier(receiver, semanticModel);
+    }
+
+    private static ExpressionSyntax? UnwrapInvocationReceiver(InvocationExpressionSyntax invocation)
+    {
         ExpressionSyntax? receiver = invocation.Expression is MemberAccessExpressionSyntax ma ? ma.Expression : null;
         while (receiver is not null)
         {
@@ -1296,17 +1616,11 @@ internal static class DiRegistrationExtractor
             }
             break;
         }
+        return receiver;
+    }
 
-        if (receiver is ObjectCreationExpressionSyntax or ImplicitObjectCreationExpressionSyntax)
-        {
-            var createdType = semanticModel.GetTypeInfo(receiver).Type;
-            if (createdType is not null && IsServiceCollectionType(createdType))
-            {
-                return $"local:{invocation.SyntaxTree.FilePath}:{receiver.SpanStart}";
-            }
-            return null;
-        }
-
+    private static string? TryExtractContainerScopeFromLocalIdentifier(ExpressionSyntax receiver, SemanticModel semanticModel)
+    {
         if (receiver is IdentifierNameSyntax ident &&
             semanticModel.GetSymbolInfo(ident).Symbol is ILocalSymbol local &&
             local.DeclaringSyntaxReferences.Length > 0 &&
@@ -1364,68 +1678,110 @@ internal static class DiRegistrationExtractor
 
         for (var i = 0; i < args.Count; i++)
         {
-            var expr = args[i].Expression;
-
-            switch (expr)
+            var inferred = TryInferImplementationFromArgument(
+                args[i].Expression, i, methodName, serviceType, allowTypeOf, isKeyed, semanticModel);
+            if (inferred is not null)
             {
-                case LambdaExpressionSyntax lambda:
-                    var returnType = TryGetLambdaReturnedType(lambda, semanticModel);
-                    if (returnType is not null &&
-                        (serviceType is null || methodName == "AddHostedService" || IsCompatibleImplementation(returnType, serviceType)))
-                    {
-                        return returnType;
-                    }
-                    break;
-
-                case ObjectCreationExpressionSyntax or ImplicitObjectCreationExpressionSyntax:
-                    if (semanticModel.GetTypeInfo(expr).Type is INamedTypeSymbol created)
-                    {
-                        return created;
-                    }
-                    break;
-
-                case TypeOfExpressionSyntax typeOfExpr when allowTypeOf:
-                    if (semanticModel.GetTypeInfo(typeOfExpr.Type).Type is INamedTypeSymbol t)
-                    {
-                        return t;
-                    }
-                    break;
-
-                case IdentifierNameSyntax or MemberAccessExpressionSyntax:
-                    // Skip the serviceKey argument in AddKeyed*(key, ...) when it's arg 0 (generic) or arg 1 (non-generic)
-                    if (isKeyed && ((allowTypeOf && i == 0) || (!allowTypeOf && i == 1)))
-                    {
-                        continue;
-                    }
-                    if (semanticModel.GetSymbolInfo(expr).Symbol is IMethodSymbol mgMethod)
-                    {
-                        var concreteFromBody = TryGetMethodReturnedConcreteType(mgMethod, semanticModel.Compilation);
-                        if (concreteFromBody is not null &&
-                            (serviceType is null || methodName == "AddHostedService" || IsCompatibleImplementation(concreteFromBody, serviceType)))
-                        {
-                            return concreteFromBody;
-                        }
-                        if (mgMethod.ReturnType is INamedTypeSymbol mgRetType &&
-                            (serviceType is null || methodName == "AddHostedService" || IsCompatibleImplementation(mgRetType, serviceType)))
-                        {
-                            return mgRetType;
-                        }
-                    }
-                    if (semanticModel.GetTypeInfo(expr).Type is INamedTypeSymbol varType &&
-                        !varType.IsAbstract &&
-                        varType.TypeKind == Microsoft.CodeAnalysis.TypeKind.Class &&
-                        varType.SpecialType == SpecialType.None &&
-                        !IsServiceCollectionType(varType) &&
-                        (serviceType is null || !SymbolEqualityComparer.Default.Equals(varType, serviceType)))
-                    {
-                        return varType;
-                    }
-                    break;
+                return inferred;
             }
         }
-
         return null;
     }
+
+    private static INamedTypeSymbol? TryInferImplementationFromArgument(
+        ExpressionSyntax expr,
+        int argIndex,
+        string methodName,
+        INamedTypeSymbol? serviceType,
+        bool allowTypeOf,
+        bool isKeyed,
+        SemanticModel semanticModel)
+    {
+        switch (expr)
+        {
+            case LambdaExpressionSyntax lambda:
+                return TryInferFromLambda(lambda, methodName, serviceType, semanticModel);
+
+            case ObjectCreationExpressionSyntax or ImplicitObjectCreationExpressionSyntax:
+                return semanticModel.GetTypeInfo(expr).Type as INamedTypeSymbol;
+
+            case TypeOfExpressionSyntax typeOfExpr when allowTypeOf:
+                return semanticModel.GetTypeInfo(typeOfExpr.Type).Type as INamedTypeSymbol;
+
+            case IdentifierNameSyntax or MemberAccessExpressionSyntax:
+                return TryInferFromIdentifierOrMemberAccess(
+                    expr, argIndex, methodName, serviceType, allowTypeOf, isKeyed, semanticModel);
+
+            default:
+                return null;
+        }
+    }
+
+    private static INamedTypeSymbol? TryInferFromLambda(
+        LambdaExpressionSyntax lambda,
+        string methodName,
+        INamedTypeSymbol? serviceType,
+        SemanticModel semanticModel)
+    {
+        var returnType = TryGetLambdaReturnedType(lambda, semanticModel);
+        if (returnType is not null && IsCompatibleServiceImpl(returnType, serviceType, methodName))
+        {
+            return returnType;
+        }
+        return null;
+    }
+
+    private static INamedTypeSymbol? TryInferFromIdentifierOrMemberAccess(
+        ExpressionSyntax expr,
+        int argIndex,
+        string methodName,
+        INamedTypeSymbol? serviceType,
+        bool allowTypeOf,
+        bool isKeyed,
+        SemanticModel semanticModel)
+    {
+        // Skip the serviceKey argument in AddKeyed*(key, ...) when it's arg 0 (generic) or arg 1 (non-generic)
+        if (IsSkippedKeyedArgument(argIndex, allowTypeOf, isKeyed))
+        {
+            return null;
+        }
+        if (semanticModel.GetSymbolInfo(expr).Symbol is IMethodSymbol mgMethod)
+        {
+            var concreteFromBody = TryGetMethodReturnedConcreteType(mgMethod, semanticModel.Compilation);
+            if (concreteFromBody is not null &&
+                IsCompatibleServiceImpl(concreteFromBody, serviceType, methodName))
+            {
+                return concreteFromBody;
+            }
+            if (mgMethod.ReturnType is INamedTypeSymbol mgRetType &&
+                IsCompatibleServiceImpl(mgRetType, serviceType, methodName))
+            {
+                return mgRetType;
+            }
+        }
+        if (semanticModel.GetTypeInfo(expr).Type is INamedTypeSymbol varType &&
+            IsCompatibleConcreteVariableType(varType, serviceType))
+        {
+            return varType;
+        }
+        return null;
+    }
+
+    private static bool IsSkippedKeyedArgument(int argIndex, bool allowTypeOf, bool isKeyed) =>
+        isKeyed && ((allowTypeOf && argIndex == 0) || (!allowTypeOf && argIndex == 1));
+
+    private static bool IsCompatibleServiceImpl(
+        INamedTypeSymbol candidate,
+        INamedTypeSymbol? serviceType,
+        string methodName) =>
+        serviceType is null || methodName == "AddHostedService" || IsCompatibleImplementation(candidate, serviceType);
+
+    private static bool IsCompatibleConcreteVariableType(INamedTypeSymbol varType, INamedTypeSymbol? serviceType) =>
+        !varType.IsAbstract &&
+        varType.TypeKind == Microsoft.CodeAnalysis.TypeKind.Class &&
+        varType.SpecialType == SpecialType.None &&
+        !IsServiceCollectionType(varType) &&
+        (serviceType is null || !SymbolEqualityComparer.Default.Equals(varType, serviceType));
 
     private static INamedTypeSymbol? TryGetMethodReturnedConcreteType(IMethodSymbol method, Compilation compilation)
     {
@@ -1442,29 +1798,40 @@ internal static class DiRegistrationExtractor
                 _ => null
             };
             if (body is null) continue;
-
-            if (body is ExpressionSyntax exprBody)
+            var concrete = TryGetConcreteReturnType(body, model);
+            if (concrete is not null)
             {
-                var t = model.GetTypeInfo(exprBody).Type as INamedTypeSymbol;
-                if (t is not null && !t.IsAbstract && t.TypeKind == Microsoft.CodeAnalysis.TypeKind.Class)
-                {
-                    return t;
-                }
-            }
-            else
-            {
-                foreach (var ret in body.DescendantNodes(n => n == body || n is not (AnonymousFunctionExpressionSyntax or LocalFunctionStatementSyntax)).OfType<ReturnStatementSyntax>())
-                {
-                    if (ret.Expression is null) continue;
-                    var t = model.GetTypeInfo(ret.Expression).Type as INamedTypeSymbol;
-                    if (t is not null && !t.IsAbstract && t.TypeKind == Microsoft.CodeAnalysis.TypeKind.Class)
-                    {
-                        return t;
-                    }
-                }
+                return concrete;
             }
         }
         return null;
+    }
+
+    private static INamedTypeSymbol? TryGetConcreteReturnType(SyntaxNode body, SemanticModel model)
+    {
+        if (body is ExpressionSyntax exprBody)
+        {
+            return GetConcreteClassType(model.GetTypeInfo(exprBody).Type as INamedTypeSymbol);
+        }
+        foreach (var ret in body.DescendantNodes(n => n == body || n is not (AnonymousFunctionExpressionSyntax or LocalFunctionStatementSyntax)).OfType<ReturnStatementSyntax>())
+        {
+            if (ret.Expression is null) continue;
+            var found = GetConcreteClassType(model.GetTypeInfo(ret.Expression).Type as INamedTypeSymbol);
+            if (found is not null)
+            {
+                return found;
+            }
+        }
+        return null;
+    }
+
+    private static INamedTypeSymbol? GetConcreteClassType(INamedTypeSymbol? type)
+    {
+        if (type is null || type.IsAbstract || type.TypeKind != Microsoft.CodeAnalysis.TypeKind.Class)
+        {
+            return null;
+        }
+        return type;
     }
 
     private static bool IsCompatibleImplementation(INamedTypeSymbol candidate, INamedTypeSymbol serviceType)
@@ -1581,71 +1948,93 @@ internal static class DiRegistrationExtractor
         SemanticModel semanticModel,
         HashSet<string> handlerIds)
     {
+        CollectMinimalApiGenericHandlerTypes(invocation, semanticModel, handlerIds);
+        foreach (var arg in invocation.ArgumentList.Arguments)
+        {
+            CollectMinimalApiArgumentHandler(arg, semanticModel, handlerIds);
+        }
+    }
+
+    private static void CollectMinimalApiGenericHandlerTypes(
+        InvocationExpressionSyntax invocation,
+        SemanticModel semanticModel,
+        HashSet<string> handlerIds)
+    {
         var genericName = invocation.Expression switch
         {
             GenericNameSyntax gn => gn,
             MemberAccessExpressionSyntax { Name: GenericNameSyntax mgn } => mgn,
             _ => null
         };
-        if (genericName is not null)
+        if (genericName is null) return;
+        foreach (var ta in genericName.TypeArgumentList.Arguments)
         {
-            foreach (var ta in genericName.TypeArgumentList.Arguments)
+            if (semanticModel.GetTypeInfo(ta).Type is INamedTypeSymbol named)
             {
-                if (semanticModel.GetTypeInfo(ta).Type is INamedTypeSymbol named)
-                {
-                    handlerIds.Add(SymbolDependencyExtractor.GetTypeId(named));
-                }
+                handlerIds.Add(SymbolDependencyExtractor.GetTypeId(named));
             }
         }
+    }
 
-        foreach (var arg in invocation.ArgumentList.Arguments)
+    private static void CollectMinimalApiArgumentHandler(
+        ArgumentSyntax arg,
+        SemanticModel semanticModel,
+        HashSet<string> handlerIds)
+    {
+        var symInfo = semanticModel.GetSymbolInfo(arg.Expression);
+        var sym = symInfo.Symbol ?? symInfo.CandidateSymbols.FirstOrDefault();
+        if (sym is IMethodSymbol handlerMethod)
         {
-            var symInfo = semanticModel.GetSymbolInfo(arg.Expression);
-            var sym = symInfo.Symbol ?? symInfo.CandidateSymbols.FirstOrDefault();
-            if (sym is IMethodSymbol handlerMethod)
+            AddMinimalApiMethodHandler(handlerMethod, handlerIds);
+        }
+        else if (arg.Expression is LambdaExpressionSyntax lambda)
+        {
+            foreach (var node in lambda.DescendantNodes())
             {
-                handlerIds.Add(SymbolDependencyExtractor.GetMethodId(handlerMethod));
-                if (handlerMethod.ContainingType is not null)
-                {
-                    handlerIds.Add(SymbolDependencyExtractor.GetTypeId(handlerMethod.ContainingType));
-                }
+                CollectMinimalApiLambdaNode(node, semanticModel, handlerIds);
             }
-            else if (arg.Expression is LambdaExpressionSyntax lambda)
-            {
-                foreach (var node in lambda.DescendantNodes())
+        }
+    }
+
+    private static void AddMinimalApiMethodHandler(IMethodSymbol handlerMethod, HashSet<string> handlerIds)
+    {
+        handlerIds.Add(SymbolDependencyExtractor.GetMethodId(handlerMethod));
+        if (handlerMethod.ContainingType is not null)
+        {
+            handlerIds.Add(SymbolDependencyExtractor.GetTypeId(handlerMethod.ContainingType));
+        }
+    }
+
+    private static void CollectMinimalApiLambdaNode(
+        SyntaxNode node,
+        SemanticModel semanticModel,
+        HashSet<string> handlerIds)
+    {
+        switch (node)
+        {
+            case InvocationExpressionSyntax innerInv:
+                var innerInfo = semanticModel.GetSymbolInfo(innerInv);
+                var m = innerInfo.Symbol as IMethodSymbol
+                    ?? innerInfo.CandidateSymbols.OfType<IMethodSymbol>().FirstOrDefault();
+                if (m is not null)
                 {
-                    switch (node)
-                    {
-                        case InvocationExpressionSyntax innerInv:
-                            var innerInfo = semanticModel.GetSymbolInfo(innerInv);
-                            var m = innerInfo.Symbol as IMethodSymbol
-                                ?? innerInfo.CandidateSymbols.OfType<IMethodSymbol>().FirstOrDefault();
-                            if (m is not null)
-                            {
-                                handlerIds.Add(SymbolDependencyExtractor.GetMethodId(m));
-                                if (m.ContainingType is not null)
-                                {
-                                    handlerIds.Add(SymbolDependencyExtractor.GetTypeId(m.ContainingType));
-                                }
-                            }
-                            break;
-
-                        case ObjectCreationExpressionSyntax or ImplicitObjectCreationExpressionSyntax:
-                            if (semanticModel.GetTypeInfo(node).Type is INamedTypeSymbol created)
-                            {
-                                handlerIds.Add(SymbolDependencyExtractor.GetTypeId(created));
-                            }
-                            break;
-
-                        case ParameterSyntax paramSyntax when paramSyntax.Type is not null:
-                            if (semanticModel.GetTypeInfo(paramSyntax.Type).Type is INamedTypeSymbol paramType)
-                            {
-                                handlerIds.Add(SymbolDependencyExtractor.GetTypeId(paramType));
-                            }
-                            break;
-                    }
+                    AddMinimalApiMethodHandler(m, handlerIds);
                 }
-            }
+                break;
+
+            case ObjectCreationExpressionSyntax or ImplicitObjectCreationExpressionSyntax:
+                if (semanticModel.GetTypeInfo(node).Type is INamedTypeSymbol created)
+                {
+                    handlerIds.Add(SymbolDependencyExtractor.GetTypeId(created));
+                }
+                break;
+
+            case ParameterSyntax paramSyntax when paramSyntax.Type is not null:
+                if (semanticModel.GetTypeInfo(paramSyntax.Type).Type is INamedTypeSymbol paramType)
+                {
+                    handlerIds.Add(SymbolDependencyExtractor.GetTypeId(paramType));
+                }
+                break;
         }
     }
 

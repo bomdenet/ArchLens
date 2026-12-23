@@ -41,6 +41,24 @@ public static class EntryPointDetectors
     }
 
     internal static bool HasMetadataFlag(CodeNode node, string key) =>
+        EntryPointDetectorHelpers.HasMetadataFlag(node, key);
+
+    internal static IEnumerable<string> SplitMetadataList(CodeNode node, string key) =>
+        EntryPointDetectorHelpers.SplitMetadataList(node, key);
+
+    internal static bool HasAnyAttribute(CodeNode node, IReadOnlySet<string> attributeNames) =>
+        EntryPointDetectorHelpers.HasAnyAttribute(node, attributeNames);
+
+    internal static bool HasAnyBaseTypeContaining(CodeNode node, IReadOnlyList<string> patterns) =>
+        EntryPointDetectorHelpers.HasAnyBaseTypeContaining(node, patterns);
+
+    internal static bool HasAnyBaseTypeOrEdgeContaining(CodeNode node, CodeGraph graph, IReadOnlyList<string> patterns) =>
+        EntryPointDetectorHelpers.HasAnyBaseTypeOrEdgeContaining(node, graph, patterns);
+}
+
+internal static class EntryPointDetectorHelpers
+{
+    internal static bool HasMetadataFlag(CodeNode node, string key) =>
         node.Metadata is not null &&
         node.Metadata.TryGetValue(key, out var val) &&
         val.Equals("true", StringComparison.OrdinalIgnoreCase);
@@ -115,28 +133,14 @@ public sealed class ProgramMainEntryPointDetector : IEntryPointDetector
 
     public bool IsEntryPoint(CodeNode node, CodeGraph graph)
     {
-        if (EntryPointDetectors.HasMetadataFlag(node, MetadataKeys.IsEntryPointMain))
+        if (EntryPointDetectorHelpers.HasMetadataFlag(node, MetadataKeys.IsEntryPointMain))
         {
             return true;
         }
 
         if (node.Kind == NodeKind.Method)
         {
-            var outputKind = node.Metadata?.GetValueOrDefault(MetadataKeys.OutputKind);
-            var isLibrary = string.Equals(outputKind, "DynamicallyLinkedLibrary", StringComparison.OrdinalIgnoreCase);
-            if (!isLibrary && node.IsStatic && (node.Name.Equals("Main", StringComparison.Ordinal) || node.Name.Equals("<Main>$", StringComparison.Ordinal)))
-            {
-                return true;
-            }
-
-            if (node.ContainingTypeId is not null &&
-                graph.FindNode(node.ContainingTypeId) is { Name: "Startup" } &&
-                (node.Name is "Configure" or "ConfigureServices" || node.Metadata?.GetValueOrDefault(MetadataKeys.MethodKind) == "Constructor"))
-            {
-                return true;
-            }
-
-            return false;
+            return IsEntryPointMethod(node, graph);
         }
 
         if (node.Kind == NodeKind.Type)
@@ -145,6 +149,33 @@ public sealed class ProgramMainEntryPointDetector : IEntryPointDetector
         }
 
         return false;
+    }
+
+    private static bool IsEntryPointMethod(CodeNode node, CodeGraph graph)
+    {
+        if (IsMainMethod(node))
+        {
+            return true;
+        }
+
+        if (node.ContainingTypeId is not null &&
+            graph.FindNode(node.ContainingTypeId) is { Name: "Startup" } &&
+            (node.Name is "Configure" or "ConfigureServices" ||
+             node.Metadata?.GetValueOrDefault(MetadataKeys.MethodKind) == "Constructor"))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsMainMethod(CodeNode node)
+    {
+        var outputKind = node.Metadata?.GetValueOrDefault(MetadataKeys.OutputKind);
+        var isLibrary = string.Equals(outputKind, "DynamicallyLinkedLibrary", StringComparison.OrdinalIgnoreCase);
+        return !isLibrary &&
+               node.IsStatic &&
+               (node.Name.Equals("Main", StringComparison.Ordinal) || node.Name.Equals("<Main>$", StringComparison.Ordinal));
     }
 }
 
@@ -179,14 +210,14 @@ public sealed class UiFrameworkEntryPointDetector : IEntryPointDetector
 
     public bool IsEntryPoint(CodeNode node, CodeGraph graph)
     {
-        if (EntryPointDetectors.HasMetadataFlag(node, MetadataKeys.IsUiEntryPoint))
+        if (EntryPointDetectorHelpers.HasMetadataFlag(node, MetadataKeys.IsUiEntryPoint))
         {
             return true;
         }
 
         if (node.Kind == NodeKind.Type)
         {
-            if (EntryPointDetectors.HasAnyBaseTypeContaining(node, UiApplicationBaseTypes))
+            if (EntryPointDetectorHelpers.HasAnyBaseTypeContaining(node, UiApplicationBaseTypes))
             {
                 return true;
             }
@@ -194,7 +225,7 @@ public sealed class UiFrameworkEntryPointDetector : IEntryPointDetector
             // Fallback when XAML StartupUri wasn't scanned (e.g. IL backend or synthetic graph):
             // MainWindow / AppShell in a WindowsApplication / UI app is a standard startup entry point.
             if (node.Name is "MainWindow" or "AppShell" &&
-                EntryPointDetectors.HasAnyBaseTypeContaining(node, UiWindowBaseTypes))
+                EntryPointDetectorHelpers.HasAnyBaseTypeContaining(node, UiWindowBaseTypes))
             {
                 return true;
             }
@@ -274,7 +305,7 @@ public sealed class AspNetEntryPointDetector : IEntryPointDetector
 
     public bool IsEntryPoint(CodeNode node, CodeGraph graph)
     {
-        if (EntryPointDetectors.HasMetadataFlag(node, MetadataKeys.IsMinimalApiHandler))
+        if (EntryPointDetectorHelpers.HasMetadataFlag(node, MetadataKeys.IsMinimalApiHandler))
         {
             return true;
         }
@@ -282,66 +313,72 @@ public sealed class AspNetEntryPointDetector : IEntryPointDetector
         if (node.Kind == NodeKind.Type)
         {
             return IsWebFrameworkType(node, graph) ||
-                   EntryPointDetectors.HasAnyAttribute(node, McpTypeAttributes) ||
+                   EntryPointDetectorHelpers.HasAnyAttribute(node, McpTypeAttributes) ||
                    IsConventionMiddleware(node, graph);
         }
 
         if (node.Kind == NodeKind.Method)
         {
-            if (EntryPointDetectors.HasAnyAttribute(node, NonActionAttributes))
-            {
-                return false;
-            }
-
-            if (EntryPointDetectors.HasAnyAttribute(node, EndpointMethodAttributes))
-            {
-                return true;
-            }
-
-            if (node.ContainingTypeId is not null &&
-                graph.FindNode(node.ContainingTypeId) is { } parent)
-            {
-                if (IsWebFrameworkType(parent, graph))
-                {
-                    if (node.Accessibility == AccessibilityKind.Public ||
-                        node.Metadata?.GetValueOrDefault(MetadataKeys.MethodKind) == "Constructor" ||
-                        FrameworkLifecycleMethods.Contains(node.Name))
-                    {
-                        return true;
-                    }
-                }
-                else if (IsConventionMiddleware(parent, graph))
-                {
-                    if (node.Metadata?.GetValueOrDefault(MetadataKeys.MethodKind) == "Constructor" ||
-                        node.Name is "Invoke" or "InvokeAsync")
-                    {
-                        return true;
-                    }
-                }
-                else if (EntryPointDetectors.HasAnyAttribute(parent, McpTypeAttributes) &&
-                         node.Metadata?.GetValueOrDefault(MetadataKeys.MethodKind) == "Constructor")
-                {
-                    return true;
-                }
-                else if (EntryPointDetectors.HasMetadataFlag(parent, MetadataKeys.IsMinimalApiHandler) &&
-                         (node.Metadata?.GetValueOrDefault(MetadataKeys.MethodKind) == "Constructor" ||
-                          FrameworkLifecycleMethods.Contains(node.Name)))
-                {
-                    // Convention-based middleware / hubs / gRPC services registered via UseMiddleware<T>() / MapHub<T>()
-                    return true;
-                }
-            }
+            return IsEntryPointMethod(node, graph);
         }
 
         return false;
     }
 
+    private static bool IsEntryPointMethod(CodeNode node, CodeGraph graph)
+    {
+        if (EntryPointDetectorHelpers.HasAnyAttribute(node, NonActionAttributes))
+        {
+            return false;
+        }
+
+        if (EntryPointDetectorHelpers.HasAnyAttribute(node, EndpointMethodAttributes))
+        {
+            return true;
+        }
+
+        if (node.ContainingTypeId is null ||
+            graph.FindNode(node.ContainingTypeId) is not { } parent)
+        {
+            return false;
+        }
+
+        return IsEntryPointMethodOfType(node, parent, graph);
+    }
+
+    private static bool IsEntryPointMethodOfType(CodeNode node, CodeNode parent, CodeGraph graph)
+    {
+        if (IsWebFrameworkType(parent, graph))
+        {
+            return node.Accessibility == AccessibilityKind.Public ||
+                   IsConstructor(node) ||
+                   FrameworkLifecycleMethods.Contains(node.Name);
+        }
+
+        if (IsConventionMiddleware(parent, graph))
+        {
+            return IsConstructor(node) ||
+                   node.Name is "Invoke" or "InvokeAsync";
+        }
+
+        if (EntryPointDetectorHelpers.HasAnyAttribute(parent, McpTypeAttributes) && IsConstructor(node))
+        {
+            return true;
+        }
+
+        return EntryPointDetectorHelpers.HasMetadataFlag(parent, MetadataKeys.IsMinimalApiHandler) &&
+               (IsConstructor(node) || FrameworkLifecycleMethods.Contains(node.Name));
+    }
+
+    private static bool IsConstructor(CodeNode node) =>
+        node.Metadata?.GetValueOrDefault(MetadataKeys.MethodKind) == "Constructor";
+
     private static bool IsWebFrameworkType(CodeNode node, CodeGraph graph) =>
         node.Kind == NodeKind.Type &&
-        (EntryPointDetectors.HasMetadataFlag(node, MetadataKeys.HasEndpointMethods) ||
-         EntryPointDetectors.HasAnyAttribute(node, ControllerTypeAttributes) ||
-         EntryPointDetectors.HasAnyAttribute(node, TagHelperTypeAttributes) ||
-         EntryPointDetectors.HasAnyBaseTypeOrEdgeContaining(node, graph, WebBaseTypes) ||
+        (EntryPointDetectorHelpers.HasMetadataFlag(node, MetadataKeys.HasEndpointMethods) ||
+         EntryPointDetectorHelpers.HasAnyAttribute(node, ControllerTypeAttributes) ||
+         EntryPointDetectorHelpers.HasAnyAttribute(node, TagHelperTypeAttributes) ||
+         EntryPointDetectorHelpers.HasAnyBaseTypeOrEdgeContaining(node, graph, WebBaseTypes) ||
          (node.TypeKind == TypeKind.Class && node.Name.EndsWith("Controller", StringComparison.Ordinal) && node.Accessibility == AccessibilityKind.Public));
 
     private static bool IsConventionMiddleware(CodeNode node, CodeGraph graph)
@@ -351,18 +388,9 @@ public sealed class AspNetEntryPointDetector : IEntryPointDetector
             return false;
         }
 
-        if (node.Metadata is not null)
+        if (HasRequestDelegateConstructorParameter(node))
         {
-            if (node.Metadata.TryGetValue(MetadataKeys.CtorParamTypes, out var ctorParams) &&
-                ctorParams.Contains("RequestDelegate", StringComparison.Ordinal))
-            {
-                return true;
-            }
-            if (node.Metadata.TryGetValue(MetadataKeys.CtorParamSets, out var ctorSets) &&
-                ctorSets.Contains("RequestDelegate", StringComparison.Ordinal))
-            {
-                return true;
-            }
+            return true;
         }
 
         foreach (var edge in graph.GetOutgoing(node.Id))
@@ -374,16 +402,31 @@ public sealed class AspNetEntryPointDetector : IEntryPointDetector
             }
         }
 
-        if (node.Name.EndsWith("Middleware", StringComparison.Ordinal) &&
-            graph.GetNodes(NodeKind.Method).Any(m =>
-                string.Equals(m.ContainingTypeId, node.Id, StringComparison.Ordinal) &&
-                m.Name is "Invoke" or "InvokeAsync"))
+        return HasMiddlewareInvokeMethod(node, graph);
+    }
+
+    private static bool HasRequestDelegateConstructorParameter(CodeNode node)
+    {
+        if (node.Metadata is null)
+        {
+            return false;
+        }
+
+        if (node.Metadata.TryGetValue(MetadataKeys.CtorParamTypes, out var ctorParams) &&
+            ctorParams.Contains("RequestDelegate", StringComparison.Ordinal))
         {
             return true;
         }
 
-        return false;
+        return node.Metadata.TryGetValue(MetadataKeys.CtorParamSets, out var ctorSets) &&
+               ctorSets.Contains("RequestDelegate", StringComparison.Ordinal);
     }
+
+    private static bool HasMiddlewareInvokeMethod(CodeNode node, CodeGraph graph) =>
+        node.Name.EndsWith("Middleware", StringComparison.Ordinal) &&
+        graph.GetNodes(NodeKind.Method).Any(m =>
+            string.Equals(m.ContainingTypeId, node.Id, StringComparison.Ordinal) &&
+            m.Name is "Invoke" or "InvokeAsync");
 }
 
 public sealed class EfCoreAndFrameworkEntryPointDetector : IEntryPointDetector
@@ -486,56 +529,72 @@ public sealed class EfCoreAndFrameworkEntryPointDetector : IEntryPointDetector
     {
         if (node.Kind == NodeKind.Type)
         {
-            if (IsCompilerPolyfillType(node) ||
-                EntryPointDetectors.HasMetadataFlag(node, MetadataKeys.IsMigration) ||
-                EntryPointDetectors.HasMetadataFlag(node, MetadataKeys.IsJsonSerializerContext) ||
-                EntryPointDetectors.HasMetadataFlag(node, MetadataKeys.ReferencedByAssemblyAttribute) ||
-                EntryPointDetectors.HasMetadataFlag(node, "referencedByRazorView") ||
-                EntryPointDetectors.HasMetadataFlag(node, "calledByGeneratedCode") ||
-                EntryPointDetectors.HasMetadataFlag(node, MetadataKeys.HasRuntimeEntryMethods) ||
-                EntryPointDetectors.HasAnyAttribute(node, FrameworkTypeAttributes) ||
-                EntryPointDetectors.HasAnyBaseTypeOrEdgeContaining(node, graph, FrameworkBaseTypes) ||
-                IsAutoMapperProfile(node, graph))
-            {
-                return true;
-            }
-
-            return graph.GetNodes(NodeKind.Method)
-                .Any(m => string.Equals(m.ContainingTypeId, node.Id, StringComparison.Ordinal) &&
-                          EntryPointDetectors.HasAnyAttribute(m, RuntimeEntryMethodAttributes));
+            return IsTypeEntryPoint(node, graph);
         }
 
         if (node.Kind == NodeKind.Method)
         {
-            if (EntryPointDetectors.HasMetadataFlag(node, "referencedByRazorView") ||
-                EntryPointDetectors.HasMetadataFlag(node, "calledByGeneratedCode") ||
-                EntryPointDetectors.HasAnyAttribute(node, RuntimeEntryMethodAttributes))
-            {
-                return true;
-            }
-
-            if (node.Metadata?.GetValueOrDefault(MetadataKeys.MethodKind) == "Constructor" &&
-                EntryPointDetectors.HasAnyAttribute(node, SerializerConstructorAttributes))
-            {
-                return true;
-            }
-
-            if (node.ContainingTypeId is not null &&
-                graph.FindNode(node.ContainingTypeId) is { } parent &&
-                IsEntryPoint(parent, graph))
-            {
-                if (IsCompilerPolyfillType(parent))
-                {
-                    return true;
-                }
-
-                return node.Metadata?.GetValueOrDefault(MetadataKeys.MethodKind) == "Constructor" ||
-                       FrameworkMethods.Contains(node.Name);
-            }
+            return IsMethodEntryPoint(node, graph);
         }
 
         return false;
     }
+
+    private bool IsTypeEntryPoint(CodeNode node, CodeGraph graph)
+    {
+        if (IsCompilerPolyfillType(node) ||
+            EntryPointDetectorHelpers.HasMetadataFlag(node, MetadataKeys.IsMigration) ||
+            EntryPointDetectorHelpers.HasMetadataFlag(node, MetadataKeys.IsJsonSerializerContext) ||
+            EntryPointDetectorHelpers.HasMetadataFlag(node, MetadataKeys.ReferencedByAssemblyAttribute) ||
+            EntryPointDetectorHelpers.HasMetadataFlag(node, "referencedByRazorView") ||
+            EntryPointDetectorHelpers.HasMetadataFlag(node, "calledByGeneratedCode") ||
+            EntryPointDetectorHelpers.HasMetadataFlag(node, MetadataKeys.HasRuntimeEntryMethods) ||
+            EntryPointDetectorHelpers.HasAnyAttribute(node, FrameworkTypeAttributes) ||
+            EntryPointDetectorHelpers.HasAnyBaseTypeOrEdgeContaining(node, graph, FrameworkBaseTypes) ||
+            IsAutoMapperProfile(node, graph))
+        {
+            return true;
+        }
+
+        return HasRuntimeEntryMethod(node, graph);
+    }
+
+    private static bool HasRuntimeEntryMethod(CodeNode typeNode, CodeGraph graph) =>
+        graph.GetNodes(NodeKind.Method)
+            .Any(m => string.Equals(m.ContainingTypeId, typeNode.Id, StringComparison.Ordinal) &&
+                      EntryPointDetectorHelpers.HasAnyAttribute(m, RuntimeEntryMethodAttributes));
+
+    private bool IsMethodEntryPoint(CodeNode node, CodeGraph graph)
+    {
+        if (IsDirectRuntimeEntryMethod(node) || IsSerializerConstructor(node))
+        {
+            return true;
+        }
+
+        if (node.ContainingTypeId is null ||
+            graph.FindNode(node.ContainingTypeId) is not { } parent ||
+            !IsEntryPoint(parent, graph))
+        {
+            return false;
+        }
+
+        if (IsCompilerPolyfillType(parent))
+        {
+            return true;
+        }
+
+        return node.Metadata?.GetValueOrDefault(MetadataKeys.MethodKind) == "Constructor" ||
+               FrameworkMethods.Contains(node.Name);
+    }
+
+    private static bool IsDirectRuntimeEntryMethod(CodeNode node) =>
+        EntryPointDetectorHelpers.HasMetadataFlag(node, "referencedByRazorView") ||
+        EntryPointDetectorHelpers.HasMetadataFlag(node, "calledByGeneratedCode") ||
+        EntryPointDetectorHelpers.HasAnyAttribute(node, RuntimeEntryMethodAttributes);
+
+    private static bool IsSerializerConstructor(CodeNode node) =>
+        node.Metadata?.GetValueOrDefault(MetadataKeys.MethodKind) == "Constructor" &&
+        EntryPointDetectorHelpers.HasAnyAttribute(node, SerializerConstructorAttributes);
 
     private static bool IsCompilerPolyfillType(CodeNode node)
     {
@@ -559,7 +618,7 @@ public sealed class EfCoreAndFrameworkEntryPointDetector : IEntryPointDetector
             typeName.Equals("Profile", StringComparison.Ordinal) ||
             typeName.EndsWith(".AutoMapper.Profile", StringComparison.OrdinalIgnoreCase);
 
-        if (EntryPointDetectors.SplitMetadataList(node, MetadataKeys.BaseTypes).Any(MatchesProfile))
+        if (EntryPointDetectorHelpers.SplitMetadataList(node, MetadataKeys.BaseTypes).Any(MatchesProfile))
         {
             return true;
         }
@@ -594,7 +653,7 @@ public sealed class MessagingHandlerEntryPointDetector : IEntryPointDetector
     {
         if (node.Kind == NodeKind.Type)
         {
-            return EntryPointDetectors.HasAnyBaseTypeContaining(node, HandlerInterfaces);
+            return EntryPointDetectorHelpers.HasAnyBaseTypeContaining(node, HandlerInterfaces);
         }
 
         if (node.Kind == NodeKind.Method &&
@@ -636,7 +695,7 @@ public sealed class TestFrameworkEntryPointDetector : IEntryPointDetector
     {
         if (node.Kind == NodeKind.Method)
         {
-            if (EntryPointDetectors.HasAnyAttribute(node, TestMethodAttributes))
+            if (EntryPointDetectorHelpers.HasAnyAttribute(node, TestMethodAttributes))
             {
                 return true;
             }
@@ -654,9 +713,9 @@ public sealed class TestFrameworkEntryPointDetector : IEntryPointDetector
 
         if (node.Kind == NodeKind.Type)
         {
-            if (EntryPointDetectors.HasMetadataFlag(node, MetadataKeys.HasTestMethods) ||
-                EntryPointDetectors.HasMetadataFlag(node, MetadataKeys.HasBenchmarkMethods) ||
-                EntryPointDetectors.HasAnyAttribute(node, TestTypeAttributes))
+            if (EntryPointDetectorHelpers.HasMetadataFlag(node, MetadataKeys.HasTestMethods) ||
+                EntryPointDetectorHelpers.HasMetadataFlag(node, MetadataKeys.HasBenchmarkMethods) ||
+                EntryPointDetectorHelpers.HasAnyAttribute(node, TestTypeAttributes))
             {
                 return true;
             }
@@ -664,7 +723,7 @@ public sealed class TestFrameworkEntryPointDetector : IEntryPointDetector
             // Fallback for synthetic graphs that include Method nodes without hasTestMethods metadata
             return graph.GetNodes(NodeKind.Method)
                 .Any(m => string.Equals(m.ContainingTypeId, node.Id, StringComparison.Ordinal) &&
-                          EntryPointDetectors.HasAnyAttribute(m, TestMethodAttributes));
+                          EntryPointDetectorHelpers.HasAnyAttribute(m, TestMethodAttributes));
         }
 
         return false;
@@ -719,10 +778,7 @@ public sealed class PublicApiEntryPointDetector(bool reusableLibrariesOnly = fal
             return false;
         }
 
-        var outputKind = node.Metadata?.GetValueOrDefault(MetadataKeys.OutputKind)
-            ?? FindProjectNode(node.ProjectName, graph)?.Metadata?.GetValueOrDefault(MetadataKeys.OutputKind);
-        if (string.Equals(outputKind, "ConsoleApplication", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(outputKind, "WindowsApplication", StringComparison.OrdinalIgnoreCase))
+        if (!IsLibraryOutputKind(node, graph))
         {
             return false;
         }
@@ -732,6 +788,19 @@ public sealed class PublicApiEntryPointDetector(bool reusableLibrariesOnly = fal
             return false;
         }
 
+        return AreEnclosingTypesVisible(node, graph);
+    }
+
+    private static bool IsLibraryOutputKind(CodeNode node, CodeGraph graph)
+    {
+        var outputKind = node.Metadata?.GetValueOrDefault(MetadataKeys.OutputKind)
+            ?? FindProjectNode(node.ProjectName, graph)?.Metadata?.GetValueOrDefault(MetadataKeys.OutputKind);
+        return !string.Equals(outputKind, "ConsoleApplication", StringComparison.OrdinalIgnoreCase) &&
+               !string.Equals(outputKind, "WindowsApplication", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool AreEnclosingTypesVisible(CodeNode node, CodeGraph graph)
+    {
         // Verify all enclosing types (for methods and nested types) are also externally visible
         var parentId = node.ContainingTypeId;
         var guard = 0;
@@ -756,13 +825,13 @@ public sealed class PublicApiEntryPointDetector(bool reusableLibrariesOnly = fal
 
     private static bool IsInReusableLibrary(CodeNode node, CodeGraph graph)
     {
-        if (EntryPointDetectors.HasMetadataFlag(node, MetadataKeys.IsReusableLibrary))
+        if (EntryPointDetectorHelpers.HasMetadataFlag(node, MetadataKeys.IsReusableLibrary))
         {
             return true;
         }
 
         var projNode = FindProjectNode(node.ProjectName, graph);
-        if (projNode is not null && EntryPointDetectors.HasMetadataFlag(projNode, MetadataKeys.IsReusableLibrary))
+        if (projNode is not null && EntryPointDetectorHelpers.HasMetadataFlag(projNode, MetadataKeys.IsReusableLibrary))
         {
             return true;
         }
@@ -777,7 +846,7 @@ public sealed class PublicApiEntryPointDetector(bool reusableLibrariesOnly = fal
                 break;
             }
 
-            if (EntryPointDetectors.HasMetadataFlag(parent, MetadataKeys.IsReusableLibrary))
+            if (EntryPointDetectorHelpers.HasMetadataFlag(parent, MetadataKeys.IsReusableLibrary))
             {
                 return true;
             }
@@ -823,7 +892,7 @@ public sealed class TestSupportProjectEntryPointDetector : IEntryPointDetector
 
     public bool IsEntryPoint(CodeNode node, CodeGraph graph)
     {
-        if (EntryPointDetectors.HasMetadataFlag(node, MetadataKeys.IsTestSupportProject))
+        if (EntryPointDetectorHelpers.HasMetadataFlag(node, MetadataKeys.IsTestSupportProject))
         {
             return true;
         }

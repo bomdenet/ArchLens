@@ -125,16 +125,6 @@ internal static class McpWorkspacePaths
             ? StringComparison.OrdinalIgnoreCase
             : StringComparison.Ordinal;
 
-        static bool IsInsideRoot(string path, string root, StringComparison cmp)
-        {
-            if (string.IsNullOrWhiteSpace(root)) return false;
-            var canonicalRoot = ResolveCanonicalPath(root);
-            var rootWithSep = canonicalRoot.EndsWith(Path.DirectorySeparatorChar)
-                ? canonicalRoot
-                : canonicalRoot + Path.DirectorySeparatorChar;
-            return path.StartsWith(rootWithSep, cmp);
-        }
-
         if (!string.IsNullOrWhiteSpace(workspaceRoot))
         {
             if (isRelative || IsInsideRoot(fullSavePath, workspaceRoot, comparison))
@@ -147,20 +137,7 @@ internal static class McpWorkspacePaths
                 return canonicalSavePath;
             }
 
-            var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-            var archLensCacheDir = !string.IsNullOrWhiteSpace(localAppData)
-                ? Path.Combine(localAppData, "ArchLens")
-                : null;
-            var archLensTempDir = Path.Combine(Path.GetTempPath(), "ArchLens");
-
-            var inAllowedExternal =
-                (archLensCacheDir is not null &&
-                 IsInsideRoot(fullSavePath, archLensCacheDir, comparison) &&
-                 IsInsideRoot(canonicalSavePath, archLensCacheDir, comparison)) ||
-                (IsInsideRoot(fullSavePath, archLensTempDir, comparison) &&
-                 IsInsideRoot(canonicalSavePath, archLensTempDir, comparison));
-
-            if (!inAllowedExternal)
+            if (!IsAllowedExternalBaselinePath(fullSavePath, canonicalSavePath, comparison))
             {
                 var canonicalRoot = ResolveCanonicalPath(workspaceRoot);
                 throw new ArgumentException($"Parameter 'baselineFile' must resolve inside the target workspace '{canonicalRoot}' or ArchLens's local cache/temp directory when saving a baseline via MCP.");
@@ -168,6 +145,35 @@ internal static class McpWorkspacePaths
         }
 
         return canonicalSavePath;
+    }
+
+    private static bool IsInsideRoot(string path, string root, StringComparison comparison)
+    {
+        if (string.IsNullOrWhiteSpace(root)) return false;
+        var canonicalRoot = ResolveCanonicalPath(root);
+        var rootWithSep = canonicalRoot.EndsWith(Path.DirectorySeparatorChar)
+            ? canonicalRoot
+            : canonicalRoot + Path.DirectorySeparatorChar;
+        return path.StartsWith(rootWithSep, comparison);
+    }
+
+    private static bool IsAllowedExternalBaselinePath(
+        string fullSavePath,
+        string canonicalSavePath,
+        StringComparison comparison)
+    {
+        var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        var archLensCacheDir = !string.IsNullOrWhiteSpace(localAppData)
+            ? Path.Combine(localAppData, "ArchLens")
+            : null;
+        var archLensTempDir = Path.Combine(Path.GetTempPath(), "ArchLens");
+
+        return
+            (archLensCacheDir is not null &&
+             IsInsideRoot(fullSavePath, archLensCacheDir, comparison) &&
+             IsInsideRoot(canonicalSavePath, archLensCacheDir, comparison)) ||
+            (IsInsideRoot(fullSavePath, archLensTempDir, comparison) &&
+             IsInsideRoot(canonicalSavePath, archLensTempDir, comparison));
     }
 
     private static string ResolveCanonicalPath(string path, int depth = 0)

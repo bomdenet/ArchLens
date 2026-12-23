@@ -62,13 +62,8 @@ internal static partial class XamlMetadataScanner
         var typeRefs = new List<(string FromTypeId, string ToTypeId, SourceLocation Location)>();
         var eventHandlersByType = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
 
-        if (string.IsNullOrWhiteSpace(projectFilePath))
-        {
-            return new XamlProjectScanResult(entryPoints, xamlClasses, typeRefs, eventHandlersByType);
-        }
-
-        var projectDir = Path.GetDirectoryName(Path.GetFullPath(projectFilePath));
-        if (string.IsNullOrWhiteSpace(projectDir) || !Directory.Exists(projectDir))
+        var projectDir = ResolveProjectDirectory(projectFilePath);
+        if (projectDir is null)
         {
             return new XamlProjectScanResult(entryPoints, xamlClasses, typeRefs, eventHandlersByType);
         }
@@ -81,8 +76,64 @@ internal static partial class XamlMetadataScanner
 
         var classByRelPath = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var relPathsSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var parsedDocs = new List<(string FullPath, string RelToProj, XDocument Doc, string? XClass)>();
+        var parsedDocs = LoadXamlDocuments(xamlFiles, projectDir, xamlClasses, classByRelPath, relPathsSet);
 
+        // Build transitive merged-dictionary ownership map so code-behindless ResourceDictionaries
+        // (e.g. Resources/Templates.xaml merged from App.xaml) link back to their merging x:Class owner(s).
+        var directMergedParents = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (_, relToProj, doc, _) in parsedDocs)
+        {
+            CollectMergedParentsForDocument(relToProj, doc, relPathsSet, directMergedParents);
+        }
+
+        var fallbackProjectNodeId = !string.IsNullOrWhiteSpace(projectName) ? $"project:{projectName}" : null;
+
+        foreach (var (fullPath, relToProj, doc, xClass) in parsedDocs)
+        {
+            var relFromRoot = SymbolDependencyExtractor.MakeRelativePath(rootDir, fullPath);
+            ProcessApplicationRoot(doc, xClass, relToProj, relFromRoot, classByRelPath, entryPoints, typeRefs);
+            ProcessResourceDictionaryReferences(doc, xClass, relToProj, relFromRoot, classByRelPath, entryPoints, typeRefs);
+            CollectEventHandlersForDocument(doc, xClass, eventHandlersByType);
+
+            var (prefixToClrNamespace, xmlNsToClrNs) = CollectNamespaceMappings(doc);
+            if (prefixToClrNamespace.Count == 0)
+            {
+                continue;
+            }
+
+            var mergingOwners = string.IsNullOrWhiteSpace(xClass)
+                ? ResolveMergingOwners(relToProj, directMergedParents, classByRelPath)
+                : null;
+            ProcessXamlElements(
+                doc, xClass, relFromRoot, prefixToClrNamespace, xmlNsToClrNs, mergingOwners, fallbackProjectNodeId,
+                entryPoints, typeRefs, eventHandlersByType);
+        }
+
+        return new XamlProjectScanResult(entryPoints, xamlClasses, typeRefs, eventHandlersByType);
+    }
+
+    private static string? ResolveProjectDirectory(string? projectFilePath)
+    {
+        if (string.IsNullOrWhiteSpace(projectFilePath))
+        {
+            return null;
+        }
+        var projectDir = Path.GetDirectoryName(Path.GetFullPath(projectFilePath));
+        if (string.IsNullOrWhiteSpace(projectDir) || !Directory.Exists(projectDir))
+        {
+            return null;
+        }
+        return projectDir;
+    }
+
+    private static List<(string FullPath, string RelToProj, XDocument Doc, string? XClass)> LoadXamlDocuments(
+        List<string> xamlFiles,
+        string projectDir,
+        HashSet<string> xamlClasses,
+        Dictionary<string, string> classByRelPath,
+        HashSet<string> relPathsSet)
+    {
+        var parsedDocs = new List<(string FullPath, string RelToProj, XDocument Doc, string? XClass)>();
         foreach (var file in xamlFiles)
         {
             try
@@ -110,371 +161,542 @@ internal static partial class XamlMetadataScanner
                 // Ignore malformed or non-standard XAML files
             }
         }
+        return parsedDocs;
+    }
 
-        // Build transitive merged-dictionary ownership map so code-behindless ResourceDictionaries
-        // (e.g. Resources/Templates.xaml merged from App.xaml) link back to their merging x:Class owner(s).
-        var directMergedParents = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
-        foreach (var (_, relToProj, doc, _) in parsedDocs)
+    private static void CollectMergedParentsForDocument(
+        string relToProj,
+        XDocument doc,
+        HashSet<string> relPathsSet,
+        Dictionary<string, HashSet<string>> directMergedParents)
+    {
+        foreach (var el in doc.Descendants())
         {
-            foreach (var el in doc.Descendants())
+            if (!IsResourceDictionaryElement(el))
             {
-                if (!el.Name.LocalName.Equals("ResourceDictionary", StringComparison.OrdinalIgnoreCase))
+                continue;
+            }
+            var srcUri = el.Attribute("Source")?.Value?.Trim();
+            if (string.IsNullOrWhiteSpace(srcUri)) continue;
+            var targetRel = ResolveRelativeXamlPath(srcUri, relToProj, relPathsSet);
+            if (targetRel is null || string.Equals(targetRel, relToProj, StringComparison.OrdinalIgnoreCase)) continue;
+            if (!directMergedParents.TryGetValue(targetRel, out var parents))
+            {
+                parents = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                directMergedParents[targetRel] = parents;
+            }
+            parents.Add(relToProj);
+        }
+    }
+
+    private static HashSet<string> ResolveMergingOwners(
+        string relToProj,
+        Dictionary<string, HashSet<string>> directMergedParents,
+        Dictionary<string, string> classByRelPath)
+    {
+        var owners = new HashSet<string>(StringComparer.Ordinal);
+        var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { relToProj };
+        var queue = new Queue<string>();
+        queue.Enqueue(relToProj);
+        while (queue.Count > 0)
+        {
+            var cur = queue.Dequeue();
+            if (!directMergedParents.TryGetValue(cur, out var parents)) continue;
+            foreach (var parentRel in parents)
+            {
+                if (!visited.Add(parentRel)) continue;
+                if (classByRelPath.TryGetValue(parentRel, out var parentClass))
                 {
-                    continue;
+                    owners.Add(parentClass);
                 }
-                var srcUri = el.Attribute("Source")?.Value?.Trim();
-                if (string.IsNullOrWhiteSpace(srcUri)) continue;
-                var targetRel = ResolveRelativeXamlPath(srcUri, relToProj, relPathsSet);
-                if (targetRel is null || string.Equals(targetRel, relToProj, StringComparison.OrdinalIgnoreCase)) continue;
-                if (!directMergedParents.TryGetValue(targetRel, out var parents))
+                else
                 {
-                    parents = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                    directMergedParents[targetRel] = parents;
+                    queue.Enqueue(parentRel);
                 }
-                parents.Add(relToProj);
             }
         }
+        return owners;
+    }
 
-        HashSet<string> ResolveMergingOwners(string relToProj)
+    private static bool IsResourceDictionaryElement(XElement element) =>
+        element.Name.LocalName.Equals("ResourceDictionary", StringComparison.OrdinalIgnoreCase);
+
+    private static int GetXmlLine(XObject node, int fallback = 1) =>
+        node is System.Xml.IXmlLineInfo li && li.HasLineInfo() ? li.LineNumber : fallback;
+
+    private static void ProcessApplicationRoot(
+        XDocument doc,
+        string? xClass,
+        string relToProj,
+        string relFromRoot,
+        Dictionary<string, string> classByRelPath,
+        HashSet<string> entryPoints,
+        List<(string FromTypeId, string ToTypeId, SourceLocation Location)> typeRefs)
+    {
+        var root = doc.Root!;
+        // <Application x:Class="..." StartupUri="MainWindow.xaml">
+        if (!root.Name.LocalName.Equals("Application", StringComparison.OrdinalIgnoreCase))
         {
-            var owners = new HashSet<string>(StringComparer.Ordinal);
-            var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { relToProj };
-            var queue = new Queue<string>();
-            queue.Enqueue(relToProj);
-            while (queue.Count > 0)
-            {
-                var cur = queue.Dequeue();
-                if (!directMergedParents.TryGetValue(cur, out var parents)) continue;
-                foreach (var parentRel in parents)
-                {
-                    if (!visited.Add(parentRel)) continue;
-                    if (classByRelPath.TryGetValue(parentRel, out var parentClass))
-                    {
-                        owners.Add(parentClass);
-                    }
-                    else
-                    {
-                        queue.Enqueue(parentRel);
-                    }
-                }
-            }
-            return owners;
+            return;
+        }
+        if (!string.IsNullOrWhiteSpace(xClass))
+        {
+            entryPoints.Add(xClass);
         }
 
-        var fallbackProjectNodeId = !string.IsNullOrWhiteSpace(projectName) ? $"project:{projectName}" : null;
-
-        foreach (var (fullPath, relToProj, doc, xClass) in parsedDocs)
+        var startupUri = root.Attribute("StartupUri")?.Value?.Trim();
+        if (string.IsNullOrWhiteSpace(startupUri))
         {
-            var root = doc.Root!;
-            var rootLocalName = root.Name.LocalName;
-            var relFromRoot = SymbolDependencyExtractor.MakeRelativePath(rootDir, fullPath);
+            return;
+        }
+        var resolvedTarget = ResolveStartupUriClass(startupUri, relToProj, classByRelPath);
+        if (string.IsNullOrWhiteSpace(resolvedTarget))
+        {
+            return;
+        }
+        entryPoints.Add(resolvedTarget);
+        if (!string.IsNullOrWhiteSpace(xClass) && !string.Equals(xClass, resolvedTarget, StringComparison.Ordinal))
+        {
+            typeRefs.Add((xClass, resolvedTarget, new SourceLocation(relFromRoot, 1, 1)));
+        }
+    }
 
-            // <Application x:Class="..." StartupUri="MainWindow.xaml">
-            if (rootLocalName.Equals("Application", StringComparison.OrdinalIgnoreCase))
-            {
-                if (!string.IsNullOrWhiteSpace(xClass))
-                {
-                    entryPoints.Add(xClass);
-                }
-
-                var startupUri = root.Attribute("StartupUri")?.Value?.Trim();
-                if (!string.IsNullOrWhiteSpace(startupUri))
-                {
-                    var resolvedTarget = ResolveStartupUriClass(startupUri, relToProj, classByRelPath);
-                    if (!string.IsNullOrWhiteSpace(resolvedTarget))
-                    {
-                        entryPoints.Add(resolvedTarget);
-                        if (!string.IsNullOrWhiteSpace(xClass) && !string.Equals(xClass, resolvedTarget, StringComparison.Ordinal))
-                        {
-                            typeRefs.Add((xClass, resolvedTarget, new SourceLocation(relFromRoot, 1, 1)));
-                        }
-                    }
-                }
-            }
-
-            // Connect merged <ResourceDictionary Source="..." /> references so referenced dictionaries with x:Class stay reachable
-            foreach (var el in doc.Descendants())
-            {
-                if (!el.Name.LocalName.Equals("ResourceDictionary", StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
-
-                var srcUri = el.Attribute("Source")?.Value?.Trim();
-                if (string.IsNullOrWhiteSpace(srcUri))
-                {
-                    continue;
-                }
-
-                var targetDictClass = ResolveStartupUriClass(srcUri, relToProj, classByRelPath);
-                if (!string.IsNullOrWhiteSpace(targetDictClass))
-                {
-                    var line = el is System.Xml.IXmlLineInfo li && li.HasLineInfo() ? li.LineNumber : 1;
-                    if (rootLocalName.Equals("Application", StringComparison.OrdinalIgnoreCase) || string.IsNullOrWhiteSpace(xClass))
-                    {
-                        entryPoints.Add(targetDictClass);
-                    }
-                    if (!string.IsNullOrWhiteSpace(xClass) && !string.Equals(xClass, targetDictClass, StringComparison.Ordinal))
-                    {
-                        typeRefs.Add((xClass, targetDictClass, new SourceLocation(relFromRoot, line, 1)));
-                    }
-                }
-            }
-
-            if (!string.IsNullOrWhiteSpace(xClass))
-            {
-                // Collect candidate event-handler method names wired from XAML attributes (e.g. Click="OnSaveClick",
-                // MouseLeftButtonDown="OnHeaderMouseDown", EventSetter Handler="OnRowClick").
-                if (!eventHandlersByType.TryGetValue(xClass, out var handlerNames))
-                {
-                    handlerNames = new HashSet<string>(StringComparer.Ordinal);
-                    eventHandlersByType[xClass] = handlerNames;
-                }
-                foreach (var el in doc.Descendants())
-                {
-                    foreach (var attr in el.Attributes())
-                    {
-                        if (attr.IsNamespaceDeclaration)
-                        {
-                            continue;
-                        }
-
-                        var attrLocal = attr.Name.LocalName;
-                        var dotPos = attrLocal.LastIndexOf('.');
-                        var leafAttr = dotPos >= 0 ? attrLocal[(dotPos + 1)..] : attrLocal;
-                        if (NonEventAttributeNames.Contains(leafAttr))
-                        {
-                            continue;
-                        }
-                        if (dotPos >= 0)
-                        {
-                            var ownerType = attrLocal[..dotPos];
-                            if (!KnownRoutedEventOwners.Contains(ownerType))
-                            {
-                                continue;
-                            }
-                        }
-
-                        var val = attr.Value.Trim();
-                        if (val.Length >= 2 && SimpleIdentifierRegex().IsMatch(val))
-                        {
-                            handlerNames.Add(val);
-                        }
-                    }
-                }
-            }
-
-            // Map xmlns:prefix="clr-namespace:Foo.Bar..." or "using:Foo.Bar"
-            var prefixToClrNamespace = new Dictionary<string, string>(StringComparer.Ordinal);
-            var xmlNsToClrNs = new Dictionary<string, string>(StringComparer.Ordinal);
-            foreach (var el in doc.Descendants())
-            {
-                foreach (var attr in el.Attributes())
-                {
-                    if (!attr.IsNamespaceDeclaration)
-                    {
-                        continue;
-                    }
-
-                    var clrNs = TryParseClrNamespace(attr.Value);
-                    if (!string.IsNullOrWhiteSpace(clrNs))
-                    {
-                        var prefix = attr.Name.NamespaceName.Length > 0 ? attr.Name.LocalName : string.Empty;
-                        prefixToClrNamespace[prefix] = clrNs;
-                        xmlNsToClrNs[attr.Value] = clrNs;
-                    }
-                }
-            }
-
-            if (prefixToClrNamespace.Count == 0)
+    private static void ProcessResourceDictionaryReferences(
+        XDocument doc,
+        string? xClass,
+        string relToProj,
+        string relFromRoot,
+        Dictionary<string, string> classByRelPath,
+        HashSet<string> entryPoints,
+        List<(string FromTypeId, string ToTypeId, SourceLocation Location)> typeRefs)
+    {
+        var rootIsApplication = doc.Root?.Name.LocalName.Equals("Application", StringComparison.OrdinalIgnoreCase) == true;
+        // Connect merged <ResourceDictionary Source="..." /> references so referenced dictionaries with x:Class stay reachable
+        foreach (var el in doc.Descendants())
+        {
+            if (!IsResourceDictionaryElement(el))
             {
                 continue;
             }
 
-            var mergingOwners = string.IsNullOrWhiteSpace(xClass)
-                ? ResolveMergingOwners(relToProj)
-                : null;
-            var seenTargets = new HashSet<(string From, string To)>();
-            void RecordTarget(string targetId, int line)
+            var srcUri = el.Attribute("Source")?.Value?.Trim();
+            if (string.IsNullOrWhiteSpace(srcUri))
             {
-                if (string.IsNullOrWhiteSpace(xClass))
-                {
-                    // ResourceDictionary / code-behindless XAML templates and styles instantiate/use these types at runtime
-                    entryPoints.Add(targetId);
-                    if (mergingOwners is { Count: > 0 })
-                    {
-                        foreach (var owner in mergingOwners)
-                        {
-                            if (!string.Equals(owner, targetId, StringComparison.Ordinal) && seenTargets.Add((owner, targetId)))
-                            {
-                                typeRefs.Add((owner, targetId, new SourceLocation(relFromRoot, line, 1)));
-                            }
-                        }
-                    }
-                    else if (fallbackProjectNodeId is not null && seenTargets.Add((fallbackProjectNodeId, targetId)))
-                    {
-                        typeRefs.Add((fallbackProjectNodeId, targetId, new SourceLocation(relFromRoot, line, 1)));
-                    }
-                    return;
-                }
-
-                if (!string.Equals(xClass, targetId, StringComparison.Ordinal) && seenTargets.Add((xClass, targetId)))
-                {
-                    typeRefs.Add((xClass, targetId, new SourceLocation(relFromRoot, line, 1)));
-                }
+                continue;
             }
 
-            void RecordAttachedPropertyAccessors(string ownerTypeId, string propName)
+            var targetDictClass = ResolveStartupUriClass(srcUri, relToProj, classByRelPath);
+            if (string.IsNullOrWhiteSpace(targetDictClass))
             {
-                if (string.IsNullOrWhiteSpace(ownerTypeId) || string.IsNullOrWhiteSpace(propName))
-                {
-                    return;
-                }
-                if (!eventHandlersByType.TryGetValue(ownerTypeId, out var set))
-                {
-                    set = new HashSet<string>(StringComparer.Ordinal);
-                    eventHandlersByType[ownerTypeId] = set;
-                }
-                set.Add("Set" + propName);
-                set.Add("Get" + propName);
+                continue;
             }
-
-            foreach (var el in doc.Descendants())
+            var line = GetXmlLine(el);
+            if (rootIsApplication || string.IsNullOrWhiteSpace(xClass))
             {
-                var line = el is System.Xml.IXmlLineInfo li && li.HasLineInfo() ? li.LineNumber : 1;
+                entryPoints.Add(targetDictClass);
+            }
+            if (!string.IsNullOrWhiteSpace(xClass) && !string.Equals(xClass, targetDictClass, StringComparison.Ordinal))
+            {
+                typeRefs.Add((xClass, targetDictClass, new SourceLocation(relFromRoot, line, 1)));
+            }
+        }
+    }
 
-                // Element tags like <views:MyControl /> or <local:MyConverter x:Key="..." />
-                if (!string.IsNullOrEmpty(el.Name.NamespaceName) &&
-                    xmlNsToClrNs.TryGetValue(el.Name.NamespaceName, out var targetNs))
+    private static void CollectEventHandlersForDocument(
+        XDocument doc,
+        string? xClass,
+        Dictionary<string, HashSet<string>> eventHandlersByType)
+    {
+        if (string.IsNullOrWhiteSpace(xClass))
+        {
+            return;
+        }
+        // Collect candidate event-handler method names wired from XAML attributes (e.g. Click="OnSaveClick",
+        // MouseLeftButtonDown="OnHeaderMouseDown", EventSetter Handler="OnRowClick").
+        if (!eventHandlersByType.TryGetValue(xClass, out var handlerNames))
+        {
+            handlerNames = new HashSet<string>(StringComparer.Ordinal);
+            eventHandlersByType[xClass] = handlerNames;
+        }
+        foreach (var el in doc.Descendants())
+        {
+            foreach (var attr in el.Attributes())
+            {
+                if (attr.IsNamespaceDeclaration)
                 {
-                    var localName = el.Name.LocalName;
-                    var dotIdx = localName.IndexOf('.');
-                    var typeName = dotIdx > 0 ? localName[..dotIdx] : localName;
-                    var targetTypeId = $"{targetNs}.{typeName}";
-                    RecordTarget(targetTypeId, line);
-                    if (dotIdx > 0 && dotIdx + 1 < localName.Length)
-                    {
-                        RecordAttachedPropertyAccessors(targetTypeId, localName[(dotIdx + 1)..]);
-                    }
+                    continue;
                 }
 
-                foreach (var attr in el.Attributes())
+                var attrLocal = attr.Name.LocalName;
+                var dotPos = attrLocal.LastIndexOf('.');
+                var leafAttr = dotPos >= 0 ? attrLocal[(dotPos + 1)..] : attrLocal;
+                if (NonEventAttributeNames.Contains(leafAttr))
                 {
-                    if (attr.IsNamespaceDeclaration)
+                    continue;
+                }
+                if (dotPos >= 0)
+                {
+                    var ownerType = attrLocal[..dotPos];
+                    if (!KnownRoutedEventOwners.Contains(ownerType))
                     {
                         continue;
                     }
-
-                    // Attached property attributes like local:AttachedProperties.Header="..."
-                    if (!string.IsNullOrEmpty(attr.Name.NamespaceName) &&
-                        xmlNsToClrNs.TryGetValue(attr.Name.NamespaceName, out var attrTargetNs))
-                    {
-                        var attrLocal = attr.Name.LocalName;
-                        var dotIdx = attrLocal.IndexOf('.');
-                        if (dotIdx > 0)
-                        {
-                            var ownerTypeId = $"{attrTargetNs}.{attrLocal[..dotIdx]}";
-                            RecordTarget(ownerTypeId, line);
-                            if (dotIdx + 1 < attrLocal.Length)
-                            {
-                                RecordAttachedPropertyAccessors(ownerTypeId, attrLocal[(dotIdx + 1)..]);
-                            }
-                        }
-                    }
-
-                    var attrVal = attr.Value;
-                    if (attrVal.Contains("x:Type", StringComparison.Ordinal))
-                    {
-                        // Attribute values like DataType="{x:Type vm:MainViewModel}" or TargetType="{x:Type local:Card}"
-                        foreach (Match match in XTypeMarkupRegex().Matches(attrVal))
-                        {
-                            var prefix = match.Groups[1].Value;
-                            var typeName = match.Groups[2].Value;
-                            if (prefixToClrNamespace.TryGetValue(prefix, out var clrNs))
-                            {
-                                RecordTarget($"{clrNs}.{typeName}", line);
-                            }
-                        }
-                    }
-                    else if (attr.Name.LocalName is "DataType" or "TargetType")
-                    {
-                        // Avalonia compiled bindings use bare `x:DataType="vm:Model"` without `{x:Type ...}`
-                        var bareMatch = BarePrefixedTypeRegex().Match(attrVal.Trim());
-                        if (bareMatch.Success &&
-                            prefixToClrNamespace.TryGetValue(bareMatch.Groups[1].Value, out var clrNs))
-                        {
-                            RecordTarget($"{clrNs}.{bareMatch.Groups[2].Value}", line);
-                        }
-                    }
-
-                    // Attached property or static member references in values like
-                    // Property="app:AttachedProperties.IconType" or {TemplateBinding app:AttachedProperties.Header}
-                    if (attrVal.Contains(':', StringComparison.Ordinal) && attrVal.Contains('.', StringComparison.Ordinal))
-                    {
-                        foreach (Match match in AttachedPropertyRefRegex().Matches(attrVal))
-                        {
-                            var prefix = match.Groups[1].Value;
-                            var typeName = match.Groups[2].Value;
-                            var propName = match.Groups[3].Value;
-                            if (prefixToClrNamespace.TryGetValue(prefix, out var clrNs))
-                            {
-                                var ownerTypeId = $"{clrNs}.{typeName}";
-                                RecordTarget(ownerTypeId, line);
-                                RecordAttachedPropertyAccessors(ownerTypeId, propName);
-                            }
-                        }
-                    }
                 }
 
-                // Inside <DataTemplate DataType="{x:Type vm:FooViewModel}"> ... <views:FooView /> ... </DataTemplate>,
-                // link View -> ViewModel (MVVM-safe direction) so template bindings appear in the dependency graph.
-                if (el.Name.LocalName is "DataTemplate" or "HierarchicalDataTemplate")
+                var val = attr.Value.Trim();
+                if (val.Length >= 2 && SimpleIdentifierRegex().IsMatch(val))
                 {
-                    var dtAttr = el.Attributes().FirstOrDefault(a => a.Name.LocalName == "DataType");
-                    if (dtAttr is not null)
-                    {
-                        string? dataTypeId = null;
-                        var dtVal = dtAttr.Value.Trim();
-                        var dtMatch = XTypeMarkupRegex().Match(dtVal);
-                        if (dtMatch.Success && prefixToClrNamespace.TryGetValue(dtMatch.Groups[1].Value, out var dtNs))
-                        {
-                            dataTypeId = $"{dtNs}.{dtMatch.Groups[2].Value}";
-                        }
-                        else
-                        {
-                            var bareDt = BarePrefixedTypeRegex().Match(dtVal);
-                            if (bareDt.Success && prefixToClrNamespace.TryGetValue(bareDt.Groups[1].Value, out var bareNs))
-                            {
-                                dataTypeId = $"{bareNs}.{bareDt.Groups[2].Value}";
-                            }
-                        }
-
-                        if (!string.IsNullOrWhiteSpace(dataTypeId))
-                        {
-                            foreach (var child in el.Descendants())
-                            {
-                                if (!string.IsNullOrEmpty(child.Name.NamespaceName) &&
-                                    xmlNsToClrNs.TryGetValue(child.Name.NamespaceName, out var viewNs))
-                                {
-                                    var childLocal = child.Name.LocalName;
-                                    var dotIdx = childLocal.IndexOf('.');
-                                    var viewTypeName = dotIdx > 0 ? childLocal[..dotIdx] : childLocal;
-                                    var viewTypeId = $"{viewNs}.{viewTypeName}";
-                                    if (!string.Equals(viewTypeId, dataTypeId, StringComparison.Ordinal) &&
-                                        seenTargets.Add((viewTypeId, dataTypeId)))
-                                    {
-                                        var childLine = child is System.Xml.IXmlLineInfo cli && cli.HasLineInfo() ? cli.LineNumber : line;
-                                        typeRefs.Add((viewTypeId, dataTypeId, new SourceLocation(relFromRoot, childLine, 1)));
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    handlerNames.Add(val);
                 }
             }
         }
+    }
 
-        return new XamlProjectScanResult(entryPoints, xamlClasses, typeRefs, eventHandlersByType);
+    private static (Dictionary<string, string> PrefixToClrNamespace, Dictionary<string, string> XmlNsToClrNs)
+        CollectNamespaceMappings(XDocument doc)
+    {
+        // Map xmlns:prefix="clr-namespace:Foo.Bar..." or "using:Foo.Bar"
+        var prefixToClrNamespace = new Dictionary<string, string>(StringComparer.Ordinal);
+        var xmlNsToClrNs = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var el in doc.Descendants())
+        {
+            foreach (var attr in el.Attributes())
+            {
+                if (!attr.IsNamespaceDeclaration)
+                {
+                    continue;
+                }
+
+                var clrNs = TryParseClrNamespace(attr.Value);
+                if (!string.IsNullOrWhiteSpace(clrNs))
+                {
+                    var prefix = attr.Name.NamespaceName.Length > 0 ? attr.Name.LocalName : string.Empty;
+                    prefixToClrNamespace[prefix] = clrNs;
+                    xmlNsToClrNs[attr.Value] = clrNs;
+                }
+            }
+        }
+        return (prefixToClrNamespace, xmlNsToClrNs);
+    }
+
+    private static void ProcessXamlElements(
+        XDocument doc,
+        string? xClass,
+        string relFromRoot,
+        Dictionary<string, string> prefixToClrNamespace,
+        Dictionary<string, string> xmlNsToClrNs,
+        HashSet<string>? mergingOwners,
+        string? fallbackProjectNodeId,
+        HashSet<string> entryPoints,
+        List<(string FromTypeId, string ToTypeId, SourceLocation Location)> typeRefs,
+        Dictionary<string, HashSet<string>> eventHandlersByType)
+    {
+        var seenTargets = new HashSet<(string From, string To)>();
+        foreach (var el in doc.Descendants())
+        {
+            var line = GetXmlLine(el);
+            ProcessElementTag(
+                el, line, xClass, relFromRoot, xmlNsToClrNs, mergingOwners, fallbackProjectNodeId,
+                entryPoints, typeRefs, eventHandlersByType, seenTargets);
+            ProcessElementAttributes(
+                el, line, xClass, relFromRoot, prefixToClrNamespace, xmlNsToClrNs, mergingOwners, fallbackProjectNodeId,
+                entryPoints, typeRefs, eventHandlersByType, seenTargets);
+
+            // Inside <DataTemplate DataType="{x:Type vm:FooViewModel}"> ... <views:FooView /> ... </DataTemplate>,
+            // link View -> ViewModel (MVVM-safe direction) so template bindings appear in the dependency graph.
+            if (el.Name.LocalName is "DataTemplate" or "HierarchicalDataTemplate")
+            {
+                ProcessDataTemplate(el, line, relFromRoot, prefixToClrNamespace, xmlNsToClrNs, typeRefs, seenTargets);
+            }
+        }
+    }
+
+    private static void ProcessElementTag(
+        XElement el,
+        int line,
+        string? xClass,
+        string relFromRoot,
+        Dictionary<string, string> xmlNsToClrNs,
+        HashSet<string>? mergingOwners,
+        string? fallbackProjectNodeId,
+        HashSet<string> entryPoints,
+        List<(string FromTypeId, string ToTypeId, SourceLocation Location)> typeRefs,
+        Dictionary<string, HashSet<string>> eventHandlersByType,
+        HashSet<(string From, string To)> seenTargets)
+    {
+        // Element tags like <views:MyControl /> or <local:MyConverter x:Key="..." />
+        if (string.IsNullOrEmpty(el.Name.NamespaceName) ||
+            !xmlNsToClrNs.TryGetValue(el.Name.NamespaceName, out var targetNs))
+        {
+            return;
+        }
+
+        var localName = el.Name.LocalName;
+        var dotIdx = localName.IndexOf('.');
+        var typeName = dotIdx > 0 ? localName[..dotIdx] : localName;
+        var targetTypeId = $"{targetNs}.{typeName}";
+        RecordXamlTarget(
+            xClass, targetTypeId, line, relFromRoot, mergingOwners, fallbackProjectNodeId, entryPoints, typeRefs, seenTargets);
+        if (dotIdx > 0 && dotIdx + 1 < localName.Length)
+        {
+            RecordAttachedPropertyAccessors(targetTypeId, localName[(dotIdx + 1)..], eventHandlersByType);
+        }
+    }
+
+    private static void ProcessElementAttributes(
+        XElement el,
+        int line,
+        string? xClass,
+        string relFromRoot,
+        Dictionary<string, string> prefixToClrNamespace,
+        Dictionary<string, string> xmlNsToClrNs,
+        HashSet<string>? mergingOwners,
+        string? fallbackProjectNodeId,
+        HashSet<string> entryPoints,
+        List<(string FromTypeId, string ToTypeId, SourceLocation Location)> typeRefs,
+        Dictionary<string, HashSet<string>> eventHandlersByType,
+        HashSet<(string From, string To)> seenTargets)
+    {
+        foreach (var attr in el.Attributes())
+        {
+            if (attr.IsNamespaceDeclaration)
+            {
+                continue;
+            }
+
+            ProcessAttachedPropertyAttribute(
+                attr, line, xClass, relFromRoot, xmlNsToClrNs, mergingOwners, fallbackProjectNodeId,
+                entryPoints, typeRefs, eventHandlersByType, seenTargets);
+            ProcessAttributeTypeReferences(
+                attr, line, xClass, relFromRoot, prefixToClrNamespace, mergingOwners, fallbackProjectNodeId,
+                entryPoints, typeRefs, seenTargets);
+            ProcessAttachedPropertyValueReferences(
+                attr, line, xClass, relFromRoot, prefixToClrNamespace, mergingOwners, fallbackProjectNodeId,
+                entryPoints, typeRefs, eventHandlersByType, seenTargets);
+        }
+    }
+
+    private static void ProcessAttachedPropertyAttribute(
+        XAttribute attr,
+        int line,
+        string? xClass,
+        string relFromRoot,
+        Dictionary<string, string> xmlNsToClrNs,
+        HashSet<string>? mergingOwners,
+        string? fallbackProjectNodeId,
+        HashSet<string> entryPoints,
+        List<(string FromTypeId, string ToTypeId, SourceLocation Location)> typeRefs,
+        Dictionary<string, HashSet<string>> eventHandlersByType,
+        HashSet<(string From, string To)> seenTargets)
+    {
+        // Attached property attributes like local:AttachedProperties.Header="..."
+        if (string.IsNullOrEmpty(attr.Name.NamespaceName) ||
+            !xmlNsToClrNs.TryGetValue(attr.Name.NamespaceName, out var attrTargetNs))
+        {
+            return;
+        }
+        var attrLocal = attr.Name.LocalName;
+        var dotIdx = attrLocal.IndexOf('.');
+        if (dotIdx <= 0)
+        {
+            return;
+        }
+        var ownerTypeId = $"{attrTargetNs}.{attrLocal[..dotIdx]}";
+        RecordXamlTarget(
+            xClass, ownerTypeId, line, relFromRoot, mergingOwners, fallbackProjectNodeId, entryPoints, typeRefs, seenTargets);
+        if (dotIdx + 1 < attrLocal.Length)
+        {
+            RecordAttachedPropertyAccessors(ownerTypeId, attrLocal[(dotIdx + 1)..], eventHandlersByType);
+        }
+    }
+
+    private static void ProcessAttributeTypeReferences(
+        XAttribute attr,
+        int line,
+        string? xClass,
+        string relFromRoot,
+        Dictionary<string, string> prefixToClrNamespace,
+        HashSet<string>? mergingOwners,
+        string? fallbackProjectNodeId,
+        HashSet<string> entryPoints,
+        List<(string FromTypeId, string ToTypeId, SourceLocation Location)> typeRefs,
+        HashSet<(string From, string To)> seenTargets)
+    {
+        var attrVal = attr.Value;
+        if (attrVal.Contains("x:Type", StringComparison.Ordinal))
+        {
+            // Attribute values like DataType="{x:Type vm:MainViewModel}" or TargetType="{x:Type local:Card}"
+            foreach (Match match in XTypeMarkupRegex().Matches(attrVal))
+            {
+                var prefix = match.Groups[1].Value;
+                var typeName = match.Groups[2].Value;
+                if (prefixToClrNamespace.TryGetValue(prefix, out var clrNs))
+                {
+                    RecordXamlTarget(
+                        xClass, $"{clrNs}.{typeName}", line, relFromRoot, mergingOwners, fallbackProjectNodeId,
+                        entryPoints, typeRefs, seenTargets);
+                }
+            }
+        }
+        else if (attr.Name.LocalName is "DataType" or "TargetType")
+        {
+            // Avalonia compiled bindings use bare `x:DataType="vm:Model"` without `{x:Type ...}`
+            var bareMatch = BarePrefixedTypeRegex().Match(attrVal.Trim());
+            if (bareMatch.Success &&
+                prefixToClrNamespace.TryGetValue(bareMatch.Groups[1].Value, out var clrNs))
+            {
+                RecordXamlTarget(
+                    xClass, $"{clrNs}.{bareMatch.Groups[2].Value}", line, relFromRoot, mergingOwners, fallbackProjectNodeId,
+                    entryPoints, typeRefs, seenTargets);
+            }
+        }
+    }
+
+    private static void ProcessAttachedPropertyValueReferences(
+        XAttribute attr,
+        int line,
+        string? xClass,
+        string relFromRoot,
+        Dictionary<string, string> prefixToClrNamespace,
+        HashSet<string>? mergingOwners,
+        string? fallbackProjectNodeId,
+        HashSet<string> entryPoints,
+        List<(string FromTypeId, string ToTypeId, SourceLocation Location)> typeRefs,
+        Dictionary<string, HashSet<string>> eventHandlersByType,
+        HashSet<(string From, string To)> seenTargets)
+    {
+        // Attached property or static member references in values like
+        // Property="app:AttachedProperties.IconType" or {TemplateBinding app:AttachedProperties.Header}
+        var attrVal = attr.Value;
+        if (!attrVal.Contains(':', StringComparison.Ordinal) || !attrVal.Contains('.', StringComparison.Ordinal))
+        {
+            return;
+        }
+        foreach (Match match in AttachedPropertyRefRegex().Matches(attrVal))
+        {
+            var prefix = match.Groups[1].Value;
+            var typeName = match.Groups[2].Value;
+            var propName = match.Groups[3].Value;
+            if (prefixToClrNamespace.TryGetValue(prefix, out var clrNs))
+            {
+                var ownerTypeId = $"{clrNs}.{typeName}";
+                RecordXamlTarget(
+                    xClass, ownerTypeId, line, relFromRoot, mergingOwners, fallbackProjectNodeId, entryPoints, typeRefs, seenTargets);
+                RecordAttachedPropertyAccessors(ownerTypeId, propName, eventHandlersByType);
+            }
+        }
+    }
+
+    private static string? ResolveTemplateDataTypeId(
+        string dtVal,
+        Dictionary<string, string> prefixToClrNamespace)
+    {
+        var dtMatch = XTypeMarkupRegex().Match(dtVal);
+        if (dtMatch.Success && prefixToClrNamespace.TryGetValue(dtMatch.Groups[1].Value, out var dtNs))
+        {
+            return $"{dtNs}.{dtMatch.Groups[2].Value}";
+        }
+        var bareDt = BarePrefixedTypeRegex().Match(dtVal);
+        if (bareDt.Success && prefixToClrNamespace.TryGetValue(bareDt.Groups[1].Value, out var bareNs))
+        {
+            return $"{bareNs}.{bareDt.Groups[2].Value}";
+        }
+        return null;
+    }
+
+    private static void ProcessDataTemplate(
+        XElement el,
+        int line,
+        string relFromRoot,
+        Dictionary<string, string> prefixToClrNamespace,
+        Dictionary<string, string> xmlNsToClrNs,
+        List<(string FromTypeId, string ToTypeId, SourceLocation Location)> typeRefs,
+        HashSet<(string From, string To)> seenTargets)
+    {
+        var dtAttr = el.Attributes().FirstOrDefault(a => a.Name.LocalName == "DataType");
+        if (dtAttr is null)
+        {
+            return;
+        }
+        var dataTypeId = ResolveTemplateDataTypeId(dtAttr.Value.Trim(), prefixToClrNamespace);
+        if (string.IsNullOrWhiteSpace(dataTypeId))
+        {
+            return;
+        }
+        foreach (var child in el.Descendants())
+        {
+            if (string.IsNullOrEmpty(child.Name.NamespaceName) ||
+                !xmlNsToClrNs.TryGetValue(child.Name.NamespaceName, out var viewNs))
+            {
+                continue;
+            }
+            var childLocal = child.Name.LocalName;
+            var dotIdx = childLocal.IndexOf('.');
+            var viewTypeName = dotIdx > 0 ? childLocal[..dotIdx] : childLocal;
+            var viewTypeId = $"{viewNs}.{viewTypeName}";
+            if (!string.Equals(viewTypeId, dataTypeId, StringComparison.Ordinal) &&
+                seenTargets.Add((viewTypeId, dataTypeId)))
+            {
+                var childLine = GetXmlLine(child, line);
+                typeRefs.Add((viewTypeId, dataTypeId, new SourceLocation(relFromRoot, childLine, 1)));
+            }
+        }
+    }
+
+    private static void RecordXamlTarget(
+        string? xClass,
+        string targetId,
+        int line,
+        string relFromRoot,
+        HashSet<string>? mergingOwners,
+        string? fallbackProjectNodeId,
+        HashSet<string> entryPoints,
+        List<(string FromTypeId, string ToTypeId, SourceLocation Location)> typeRefs,
+        HashSet<(string From, string To)> seenTargets)
+    {
+        if (string.IsNullOrWhiteSpace(xClass))
+        {
+            // ResourceDictionary / code-behindless XAML templates and styles instantiate/use these types at runtime
+            entryPoints.Add(targetId);
+            if (mergingOwners is { Count: > 0 })
+            {
+                foreach (var owner in mergingOwners)
+                {
+                    if (!string.Equals(owner, targetId, StringComparison.Ordinal) && seenTargets.Add((owner, targetId)))
+                    {
+                        typeRefs.Add((owner, targetId, new SourceLocation(relFromRoot, line, 1)));
+                    }
+                }
+            }
+            else if (fallbackProjectNodeId is not null && seenTargets.Add((fallbackProjectNodeId, targetId)))
+            {
+                typeRefs.Add((fallbackProjectNodeId, targetId, new SourceLocation(relFromRoot, line, 1)));
+            }
+            return;
+        }
+
+        if (!string.Equals(xClass, targetId, StringComparison.Ordinal) && seenTargets.Add((xClass, targetId)))
+        {
+            typeRefs.Add((xClass, targetId, new SourceLocation(relFromRoot, line, 1)));
+        }
+    }
+
+    private static void RecordAttachedPropertyAccessors(
+        string ownerTypeId,
+        string propName,
+        Dictionary<string, HashSet<string>> eventHandlersByType)
+    {
+        if (string.IsNullOrWhiteSpace(ownerTypeId) || string.IsNullOrWhiteSpace(propName))
+        {
+            return;
+        }
+        if (!eventHandlersByType.TryGetValue(ownerTypeId, out var set))
+        {
+            set = new HashSet<string>(StringComparer.Ordinal);
+            eventHandlersByType[ownerTypeId] = set;
+        }
+        set.Add("Set" + propName);
+        set.Add("Get" + propName);
     }
 
     private static string? ResolveRelativeXamlPath(

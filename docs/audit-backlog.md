@@ -10,21 +10,21 @@ This document captures the findings from a full repository and self-analysis aud
 
 Before `0.19.1`, running `archlens check .` against this repository produced **71 warnings** (58 `ARCH-005` violations where `max_method_cyclomatic_complexity > 15`, and 13 `ARCH-006` violations where `efferent_coupling > 20`). Because both rules are `warning` and CI / `RoslynSelfAnalysisTests` only fail on `errorCount > 0`, complexity warnings had been left unresolved.
 
-In `0.19.1`, the top god classes and `ARCH-006` types were decomposed into focused internal collaborators (preserving public APIs and acyclic namespaces). Remaining large methods inside those collaborators are still tracked under `ARCH-005` for follow-up simplification.
+In `0.19.1`, the top god classes and `ARCH-006` types were decomposed into focused internal collaborators (preserving public APIs and acyclic namespaces). In `0.19.2`, the remaining 4 type-level cycles were broken and method-complexity decompositions brought `ARCH-005` and `ARCH-006` warnings down from 108 to the few remaining facade/pipeline types.
 
-| File | Before (lines) | After (lines) | Notes |
+| File | Before `0.19.1` (lines) | After `0.19.2` (lines) | Notes |
 | :--- | ---: | ---: | :--- |
-| [`src/ArchLens.Extraction.Roslyn/RoslynCodeGraphExtractor.cs`](../src/ArchLens.Extraction.Roslyn/RoslynCodeGraphExtractor.cs) | 5,711 | 925 | Extracted `RoslynExtractionModels`, `RoslynTargetResolver`, `RoslynProjectDiagnostics`, `RoslynSymbolMetadataHelper`, `RoslynWorkspaceProjectLoader`, `RoslynTestReferenceScanner`, `RoslynTypeGraphExtractor`, and `RoslynGraphBuilder` (1,255 lines). |
-| [`src/ArchLens.Extraction.Metadata/MetadataCodeGraphExtractor.cs`](../src/ArchLens.Extraction.Metadata/MetadataCodeGraphExtractor.cs) | 5,388 | 814 | Extracted `MetadataExtractionModels`, `MetadataEdgeRecorder`, `MetadataAttributeReader`, `MetadataTypeClassifier`, `MetadataAssemblyDiscovery` (2,003 lines), `MetadataTokenResolver`, `MetadataTypeMemberExtractor`, and `MetadataCompilerGeneratedFolder`. |
-| [`src/ArchLens.Extraction.Roslyn/RazorMetadataScanner.cs`](../src/ArchLens.Extraction.Roslyn/RazorMetadataScanner.cs) | 2,943 | 1,668 | Extracted `RazorTextParser`, `RazorMarkupComplexityCalculator`, and `RazorCshtmlReferenceScanner`. |
-| [`src/ArchLens.Extraction.Roslyn/DiRegistrationExtractor.cs`](../src/ArchLens.Extraction.Roslyn/DiRegistrationExtractor.cs) | 2,337 | 1,682 | Extracted `DiBranchScopeAnalyzer`, `DiFactoryDependencyScanner`, and `DiSyntaxHelpers`. |
-| [`src/ArchLens.Extraction.Roslyn/SymbolDependencyExtractor.cs`](../src/ArchLens.Extraction.Roslyn/SymbolDependencyExtractor.cs) | 2,241 | 2,066 | Extracted `SymbolLocationHelper` and `SymbolReflectionResolver`. |
+| [`src/ArchLens.Extraction.Roslyn/RoslynCodeGraphExtractor.cs`](../src/ArchLens.Extraction.Roslyn/RoslynCodeGraphExtractor.cs) | 5,711 | 1,354 | Extracted `RoslynExtractionModels`, `RoslynTargetResolver`, `RoslynProjectDiagnostics`, `RoslynSymbolMetadataHelper`, `RoslynWorkspaceProjectLoader`, `RoslynTestReferenceScanner`, `RoslynTypeGraphExtractor`, and `RoslynGraphBuilder` (46 lines, decomposed into `RoslynCompilationCollector`, `RoslynGraphExtractionPipeline`, `RoslynGraphExtractionState`, and `RoslynGraph*Phase`). |
+| [`src/ArchLens.Extraction.Metadata/MetadataCodeGraphExtractor.cs`](../src/ArchLens.Extraction.Metadata/MetadataCodeGraphExtractor.cs) | 5,388 | 1,211 | Extracted `MetadataExtractionModels`, `MetadataEdgeRecorder`, `MetadataAttributeReader`, `MetadataTypeClassifier`, `MetadataAssemblyDiscovery` (2,439 lines), `MetadataTokenResolver`, `MetadataTypeMemberExtractor`, and `MetadataCompilerGeneratedFolder`. |
+| [`src/ArchLens.Extraction.Roslyn/RazorMetadataScanner.cs`](../src/ArchLens.Extraction.Roslyn/RazorMetadataScanner.cs) | 2,943 | 2,824 | Extracted `RazorTextParser`, `RazorMarkupComplexityCalculator`, `RazorCshtmlReferenceScanner`, and shared `RazorRegexes`. |
+| [`src/ArchLens.Extraction.Roslyn/DiRegistrationExtractor.cs`](../src/ArchLens.Extraction.Roslyn/DiRegistrationExtractor.cs) | 2,337 | 2,071 | Extracted `DiBranchScopeAnalyzer`, `DiFactoryDependencyScanner`, and `DiSyntaxHelpers`. |
+| [`src/ArchLens.Extraction.Roslyn/SymbolDependencyExtractor.cs`](../src/ArchLens.Extraction.Roslyn/SymbolDependencyExtractor.cs) | 2,241 | 2,610 | Extracted `SymbolLocationHelper` and `SymbolReflectionResolver`, and split high-CC methods into private helpers. |
 | [`src/ArchLens.Analysis/ArchitectureAnalyzerService.cs`](../src/ArchLens.Analysis/ArchitectureAnalyzerService.cs) | 1,842 | 245 | Thin facade over `OverviewReportBuilder`, `HotspotsReportBuilder`, `RuleCheckCoordinator`, `AnalyzerDiagnosticsReportBuilder`, `SymbolResolver`, and `SnapshotDiffer`. |
-| [`src/ArchLens.Mcp/ArchLensTools.cs`](../src/ArchLens.Mcp/ArchLensTools.cs) | 1,710 | 610 | Thin tool wiring over `McpWorkspacePaths`, `McpToolInputParser`, `McpRuleLoader`, and `McpDiffCoordinator`. |
+| [`src/ArchLens.Mcp/ArchLensTools.cs`](../src/ArchLens.Mcp/ArchLensTools.cs) | 1,710 | 686 | Thin tool wiring over `McpWorkspacePaths`, `McpToolInputParser`, `McpRuleLoader`, and `McpDiffCoordinator`. |
 | [`src/ArchLens.Mcp/McpResponseFormatter.cs`](../src/ArchLens.Mcp/McpResponseFormatter.cs) | 1,695 | 170 | Thin facade over `McpFormattingHelpers`, `McpErrorFormatter`, `McpOverviewFormatter`, `McpHotspotsFormatter`, `McpDiAndDeadCodeFormatter`, `McpRulesAndDiffFormatter`, and `McpSymbolFormatter`. |
 | [`src/ArchLens.Mcp/Program.cs`](../src/ArchLens.Mcp/Program.cs) | 311 | 32 | Bootstrapping and filters extracted to `ToolArgumentValidator` and `McpHostConfigurator`. |
 
-Other oversized single-file modules worth splitting: `MetadataAssemblyDiscovery.cs` (2,003 lines), `RoslynGraphBuilder.cs` (1,255 lines), `ArchitectureTopologyInferrer.cs` (1,336 lines), `DeadCodeAnalyzer.cs` (1,282 lines), `CsprojMetadataReader.cs` (1,246 lines), `DiGraphAnalyzer.cs` (1,111 lines), `BuiltInRules.cs` (1,065 lines), `GraphSqlQueryEngine.cs` (1,057 lines). (`YamlRuleSetProvider.cs`, `HtmlReportGenerator.cs`, `Cli.Program`, `Cli.CheckCommand`, `Cli.BatchCommand`, `Cli.ReportCommand`, and `Cli.BaselineDiffCommand` were also decomposed in `0.19.1`.)
+Other oversized single-file modules worth splitting further if desired (all now free of `CC > 15` methods after `0.19.2`): `MetadataAssemblyDiscovery.cs` (2,439 lines), `DeadCodeAnalyzer.cs` (1,943 lines), `GraphSqlQueryEngine.cs` (1,898 lines), `ArchitectureTopologyInferrer.cs` (1,661 lines), `DiGraphAnalyzer.cs` (1,575 lines), `CsprojMetadataReader.cs` (1,477 lines), `BuiltInRules.cs` (1,410 lines). (`YamlRuleSetProvider.cs`, `HtmlReportGenerator.cs`, `RoslynGraphBuilder.cs`, `Cli.Program`, `Cli.CheckCommand`, `Cli.BatchCommand`, `Cli.ReportCommand`, and `Cli.BaselineDiffCommand` were also decomposed.)
 
 ---
 
@@ -56,33 +56,24 @@ Other oversized single-file modules worth splitting: `MetadataAssemblyDiscovery.
 - `CodeNode` (19 parameters), `NodeMetrics` (19 parameters), `SnapshotDiffResult` (20 parameters), and `CodeGraph` (12 parameters) have grown unwieldy as positional records with many optional trailing arguments.
 
 ### 2.6 Incomplete Self-Check Coverage
-- `ArchLens.Rules.Yaml` layering is not enforced in [`.archlens.yaml`](../.archlens.yaml) (only noted in `docs/architecture.md`).
+- **Resolved in `5b946e5`:** `ArchLens.Rules.Yaml` layering is now enforced in [`.archlens.yaml`](../.archlens.yaml) by `ARCH-008` (namespace dependency boundary) and `ARCH-009` (project-reference boundary).
 
 ---
 
 ## 3. Performance, Memory, and Reliability Defects
 
 ### 3.1 Full-Repository SHA-256 Re-Hashing on Every MCP Call (`FileChangeTracker`)
-- `WorkspaceSessionManager.GetOrLoadAsync` calls `existing.Tracker.ConsumeChangedFiles()` on every cache lookup.
-- `FileChangeTracker.ConsumeChangedFiles()` unconditionally executes `ScanAllFiles()` → `TryRecordFileStamp()` → `ComputeFileContentHash()`, which opens and computes SHA-256 for **every tracked source file in the repository** sequentially on a single thread—even when `FileSystemWatcher` fired zero events and `LastWriteTimeUtc`/`Length` did not change.
-- On medium/large repositories (5,000–20,000 files), this turns warm in-memory cache hits into hundreds of milliseconds to seconds of disk I/O per tool call.
-- **Fix:** Short-circuit when `FileSystemWatcher` is healthy and dirty set is empty (or, during fallback scan, only compute SHA-256 when `mtime` or `Length` changed relative to `_fileSnapshot`).
+- **Partially fixed in `5b946e5`:** `FileChangeTracker.ConsumeChangedFiles()` now reuses cached content hashes when file `LastWriteTimeUtc` and `Length` are unchanged, only re-hashing watcher-dirty paths or files whose metadata changed.
+- **Still present:** each cache lookup still performs a full directory metadata scan (`ScanAllFiles()`) to compare stamps; there is no fast path that skips the scan entirely when `FileSystemWatcher` is healthy and its dirty set is empty.
 
 ### 3.2 Unbounded Memory & Handle Growth in Long-Lived MCP Processes
-- `WorkspaceSessionManager` (`_entries`, `_baselineSnapshots`, `_locks`, `_targetLocks`) and `RoslynCodeGraphExtractor._warmSessions` have **no LRU/TTL eviction or size cap**.
-- Every distinct `(path, includeTests, includeMethods, includeAnalyzers, targetFramework, backend)` tuple retains a `CacheEntry`, `FileSystemWatcher` OS handles, full `ArchitectureSnapshot`, and warm `MSBuildWorkspace` indefinitely until process exit.
-- `SemaphoreSlim` instances in `_locks` and `_targetLocks` are never disposed (only cleared from dictionaries on `Dispose()`).
+- **Fixed in `5b946e5`:** `WorkspaceSessionManager` now bounds cached sessions with LRU/TTL eviction (`DefaultMaxCachedSessions = 8`, 30-minute idle timeout), bounds implicit baseline snapshots (`MaxImplicitBaselineSnapshots = 64`), uses ref-counted per-key locks that dispose semaphores, and disposes trackers and lock containers in `Dispose()`. `RoslynCodeGraphExtractor` bounds warm sessions with LRU/TTL eviction (`DefaultMaxWarmSessions = 4`, 30-minute idle timeout) and releases them in `Dispose()`.
 
 ### 3.3 SQLite Cache Bloat & Patch-Version Baseline Invalidation (`SqliteGraphCache`)
-- `CurrentSchemaVersion` folds `Assembly.Version` (`Major/Minor/Build`) into the integer schema version.
-- Every patch release (e.g., `0.17.2` → `0.17.3`) silently invalidates **all** persisted SQLite baselines (`WHERE baseline_key = $key AND schema_version = $ver`), even when the schema and serialized DTO did not change.
-- Stale rows from older `schema_version` values are never pruned or vacuumed, causing `graph-cache.db` to grow monotonically.
-- **Fix:** Decouple `baselines` schema version from patch version bumps (use an explicit serialization format version), and add periodic pruning/LRU eviction for stale `snapshot_cache` rows.
+- **Fixed in `5b946e5`:** `SqliteGraphCache` uses an explicit serialization format version (`BaseSchemaVersion = 38`) independent of assembly/patch versions, so patch releases no longer invalidate persisted baselines. Stale-schema rows are pruned from both `snapshot_cache` and `baselines` (with a best-effort `VACUUM` on initialization when stale rows are removed), and `snapshot_cache` is capped at `DefaultMaxSnapshotRows = 64` using `last_accessed_at` LRU order.
 
 ### 3.4 `GraphSqlQueryEngine` Rebuilds In-Memory SQLite From Scratch Per Query
-- Every `GraphSqlQueryEngine.Execute` call opens a fresh `:memory:` SQLite connection, recomputes `MetricsEngine` metrics, and bulk-inserts all nodes, edges, metrics, DI registrations, and diagnostics.
-- Sequential SQL queries from an agent against the same `SnapshotId` repeat the full build every time.
-- **Fix:** Cache the read-only in-memory SQLite projection (or at least computed `NodeMetrics`) keyed by `SnapshotId` + custom metric fingerprint with a small LRU cap (e.g., 1–2 snapshots).
+- **Fixed in `5b946e5`:** `GraphSqlQueryEngine` caches in-memory SQLite projections keyed by `CodeGraph` instance reference plus custom-metric fingerprint, with an LRU cap (`DefaultMaxCachedProjections = 2`), ref-counted projection disposal, and `Dispose()` cleanup. Empty/schema-only graphs bypass the cache so cheap projections do not evict warmed workspace projections.
 
 ### 3.5 Widespread Silent Exception Swallowing
 - Over 100 broad `catch` / `catch (Exception)` blocks exist under `src/` (notably 51 in `MetadataCodeGraphExtractor.cs`, 14 in `RoslynCodeGraphExtractor.cs`, 11 in `SqliteGraphCache.cs`, 11 in `AnalyzerReferenceResolver.cs`, 10 in `FileChangeTracker.cs`).
@@ -99,11 +90,12 @@ Other oversized single-file modules worth splitting: `MetadataAssemblyDiscovery.
   - [`tests/ArchLens.Tests/EvaluationFixesTests.cs`](../tests/ArchLens.Tests/EvaluationFixesTests.cs) is **7,286 lines** in a single file.
   - Most test files are named after release versions or audits (`V016*`, `V0161*`, `V0162*`, `V0163*`, `V0164*`, `AuditV0153RegressionTests`, `DefectFixRegressionTests`, `Milestone1..4Tests`) instead of domain areas (`DeadCodeTests`, `DiAnalysisTests`, `CycleDetectorTests`, `RazorScannerTests`, `CachingTests`).
   - Many tests spin up full `MSBuildWorkspace` instances in temp directories, slowing down the test loop.
-- **Project/build configuration hygiene:**
-  - `<TargetFramework>`, `<ImplicitUsings>`, and `<Nullable>` are duplicated in every `.csproj` despite already being set in [`Directory.Build.props`](../Directory.Build.props).
-  - `<TreatWarningsAsErrors>` is `false` in `Directory.Build.props`.
-  - Targeting only `net11.0` for the global tools (`ArchLens.Cli`, `ArchLens.Mcp`) prevents `.NET 8` / `.NET 10` LTS-only environments from running the tools without installing the `.NET 11` runtime (consider multi-targeting or `<RollForward>Major</RollForward>` if targeting LTS).
-  - Fallback MCP server version string in `src/ArchLens.Mcp/Program.cs` is hardcoded to stale `"0.6.0"`.
+- **Project/build configuration hygiene (addressed in `5b946e5` except where noted):**
+  - Duplicated `<TargetFramework>`, `<ImplicitUsings>`, and `<Nullable>` properties were removed from individual `.csproj` files; they remain centralized in [`Directory.Build.props`](../Directory.Build.props).
+  - `<TreatWarningsAsErrors>` is now `true` in [`Directory.Build.props`](../Directory.Build.props).
+  - `ArchLens.Cli` and `ArchLens.Mcp` now set `<RollForward>Major</RollForward>` while continuing to target `net11.0`.
+  - The stale `"0.6.0"` fallback no longer exists in `src/ArchLens.Mcp/`; MCP server version resolution lives in `McpHostConfigurator.GetServerVersion()` (informational version, then assembly version, then `"0.0.0"`).
+  - `YamlDotNet` is upgraded to `18.1.2` (addresses `GHSA-r5w3-c3gf-w53h`; previously `18.1.0`).
 
 ---
 

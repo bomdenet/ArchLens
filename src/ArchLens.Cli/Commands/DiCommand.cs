@@ -259,6 +259,20 @@ internal static class DiCommand
 
     private static void RenderText(TextWriter w, CodeGraph graph, FilteredDiView v)
     {
+        RenderSummary(w, v);
+        CliFormatting.WriteLoadStatusTextNotice(w, graph.LoadStatus);
+        RenderCaptiveDependencies(w, v);
+
+        if (!v.OnlyCaptive && v.MatchedSingles.Count > 0)
+        {
+            RenderSingleImplementations(w, v.MatchedSingles);
+        }
+
+        RenderRegistrationList(w, v);
+    }
+
+    private static void RenderSummary(TextWriter w, FilteredDiView v)
+    {
         var regLabel = v.HasDiFilters ? $"{v.MatchedRegistrations.Count}/{v.Report.RegistrationCount}" : $"{v.Report.RegistrationCount}";
         var captiveLabel = v.HasDiFilters ? $"{v.MatchedCaptives.Count}/{v.Report.CaptiveDependencyCount}" : $"{v.Report.CaptiveDependencyCount}";
         var singleLabel = v.HasSingleFilters ? $"{v.MatchedSingles.Count}/{v.Report.SingleImplementationCount}" : $"{v.Report.SingleImplementationCount}";
@@ -269,8 +283,10 @@ internal static class DiCommand
             : string.Empty;
 
         w.WriteLine($"DI Analysis: {regLabel} registrations (Singleton: {v.MatchedRegistrations.Count(r => r.Lifetime == ServiceLifetimeKind.Singleton)}, Scoped: {v.MatchedRegistrations.Count(r => r.Lifetime == ServiceLifetimeKind.Scoped)}, Transient: {v.MatchedRegistrations.Count(r => r.Lifetime == ServiceLifetimeKind.Transient)}) | {captiveLabel} captive | {singleLabel} single-impl interfaces{singleBreakdown}");
-        CliFormatting.WriteLoadStatusTextNotice(w, graph.LoadStatus);
+    }
 
+    private static void RenderCaptiveDependencies(TextWriter w, FilteredDiView v)
+    {
         if ((!v.OnlyUnregistered || v.OnlyCaptive) && v.MatchedCaptives.Count > 0)
         {
             w.WriteLine("\nCaptive Dependencies:");
@@ -280,25 +296,21 @@ internal static class DiCommand
                 w.WriteLine($"  ! {issue.DependencyPath}{loc}");
             }
         }
+    }
 
-        if (!v.OnlyCaptive && v.MatchedSingles.Count > 0)
+    private static void RenderRegistrationList(TextWriter w, FilteredDiView v)
+    {
+        if (!v.IncludeRegistrations || v.OnlyCaptive || v.MatchedRegistrations.Count == 0) return;
+        w.WriteLine($"\nRegistrations ({v.MatchedRegistrations.Count}):");
+        foreach (var r in v.MatchedRegistrations.Take(100))
         {
-            RenderSingleImplementations(w, v.MatchedSingles);
+            var keyPart = !string.IsNullOrWhiteSpace(r.ServiceKey) ? $", key={r.ServiceKey}" : string.Empty;
+            var loc = r.Location is not null ? $" at {r.Location.ToShortString()}" : string.Empty;
+            w.WriteLine($"  - [{r.Lifetime}{keyPart}] {r.ServiceTypeId} -> {r.ImplementationTypeId}{loc}");
         }
-
-        if (v.IncludeRegistrations && !v.OnlyCaptive && v.MatchedRegistrations.Count > 0)
+        if (v.MatchedRegistrations.Count > 100)
         {
-            w.WriteLine($"\nRegistrations ({v.MatchedRegistrations.Count}):");
-            foreach (var r in v.MatchedRegistrations.Take(100))
-            {
-                var keyPart = !string.IsNullOrWhiteSpace(r.ServiceKey) ? $", key={r.ServiceKey}" : string.Empty;
-                var loc = r.Location is not null ? $" at {r.Location.ToShortString()}" : string.Empty;
-                w.WriteLine($"  - [{r.Lifetime}{keyPart}] {r.ServiceTypeId} -> {r.ImplementationTypeId}{loc}");
-            }
-            if (v.MatchedRegistrations.Count > 100)
-            {
-                w.WriteLine($"  ... ({v.MatchedRegistrations.Count - 100} more registration(s) omitted; showing 100 of {v.MatchedRegistrations.Count}; pass --json for full list)");
-            }
+            w.WriteLine($"  ... ({v.MatchedRegistrations.Count - 100} more registration(s) omitted; showing 100 of {v.MatchedRegistrations.Count}; pass --json for full list)");
         }
     }
 

@@ -56,9 +56,53 @@ public static class SarifExporter
             }
             : null;
 
-        var rulesById = new Dictionary<string, SarifReportingDescriptor>(StringComparer.Ordinal);
+        var (violationRuleIds, orderedRules, ruleIndexById) = BuildRules(violationList, diagList);
 
+        var uriBaseId = originalUriBaseIds is not null ? "SRCROOT" : null;
+        var results = new List<SarifResult>(violationList.Count + diagList.Count);
+        var seenResultKeys = new HashSet<(string RuleId, string Level, string Message, string? Uri, int Line, int Col, string? Project, string? NodeId, string? TargetNodeId)>();
+
+        AddViolationResults(results, seenResultKeys, ruleIndexById, uriBaseId, rootPath, violationList);
+        AddDiagnosticResults(results, seenResultKeys, ruleIndexById, uriBaseId, rootPath, violationRuleIds, diagList);
+
+        var notifications = BuildNotifications(toolErrors, toolWarnings);
+        List<SarifInvocation> invocations =
+        [
+            new SarifInvocation(
+                ExecutionSuccessful: executionSuccessful,
+                ToolExecutionNotifications: notifications.Count > 0 ? notifications : null)
+        ];
+
+        var log = new SarifLog(
+            Schema: SarifSchema,
+            Version: SarifVersion,
+            Runs:
+            [
+                new SarifRun(
+                    Tool: new SarifTool(
+                        new SarifToolComponent(
+                            Name: "ArchLens",
+                            Version: effectiveVersion,
+                            InformationUri: "https://github.com/bomdenet/ArchLens",
+                            Rules: orderedRules)),
+                    Results: results,
+                    Invocations: invocations,
+                    OriginalUriBaseIds: originalUriBaseIds)
+            ]);
+
+        return JsonSerializer.Serialize(log, JsonOptions);
+    }
+
+    private static (
+        HashSet<string> ViolationRuleIds,
+        List<SarifReportingDescriptor> OrderedRules,
+        Dictionary<string, int> RuleIndexById) BuildRules(
+        List<RuleViolation> violationList,
+        List<AnalyzerDiagnostic> diagList)
+    {
+        var rulesById = new Dictionary<string, SarifReportingDescriptor>(StringComparer.Ordinal);
         var violationRuleIds = new HashSet<string>(StringComparer.Ordinal);
+
         foreach (var v in violationList)
         {
             violationRuleIds.Add(v.RuleId);
@@ -93,58 +137,17 @@ public static class SarifExporter
             ruleIndexById[orderedRules[i].Id] = i;
         }
 
-        var uriBaseId = originalUriBaseIds is not null ? "SRCROOT" : null;
-        var results = new List<SarifResult>(violationList.Count + diagList.Count);
-        var seenResultKeys = new HashSet<(string RuleId, string Level, string Message, string? Uri, int Line, int Col, string? Project, string? NodeId, string? TargetNodeId)>();
+        return (violationRuleIds, orderedRules, ruleIndexById);
+    }
 
-        void TryAddResult(
-            string ruleId,
-            string level,
-            string message,
-            SourceLocation? loc,
-            string? nodeId,
-            string? targetNodeId,
-            string? projectName = null,
-            List<SarifLocation>? relatedLocations = null,
-            bool isAnalyzerDiagnostic = false,
-            string? extraDisambiguator = null)
-        {
-            var locations = BuildLocations(loc, uriBaseId, rootPath);
-            var firstLoc = locations?[0].PhysicalLocation;
-            var locationFile = firstLoc?.ArtifactLocation.Uri ?? string.Empty;
-            var startLine = firstLoc?.Region.StartLine ?? 0;
-            var startColumn = firstLoc?.Region.StartColumn ?? 0;
-            var key = (ruleId, level, message, firstLoc?.ArtifactLocation.Uri, startLine, startColumn, projectName, nodeId, targetNodeId);
-            if (seenResultKeys.Add(key))
-            {
-                var fingerprint = ComputePartialFingerprint(
-                    ruleId,
-                    nodeId,
-                    targetNodeId,
-                    projectName,
-                    locationFile,
-                    startLine,
-                    startColumn,
-                    message,
-                    isAnalyzerDiagnostic,
-                    extraDisambiguator);
-                results.Add(new SarifResult(
-                    RuleId: ruleId,
-                    RuleIndex: ruleIndexById[ruleId],
-                    Level: level,
-                    Message: new SarifMessage(message),
-                    Locations: locations,
-                    PartialFingerprints: new Dictionary<string, string>(StringComparer.Ordinal)
-                    {
-                        ["archlens/v1"] = fingerprint
-                    },
-                    RelatedLocations: relatedLocations is { Count: > 0 } ? relatedLocations : null,
-                    Properties: string.IsNullOrWhiteSpace(projectName)
-                        ? null
-                        : new Dictionary<string, string> { ["project"] = projectName }));
-            }
-        }
-
+    private static void AddViolationResults(
+        List<SarifResult> results,
+        HashSet<(string RuleId, string Level, string Message, string? Uri, int Line, int Col, string? Project, string? NodeId, string? TargetNodeId)> seenResultKeys,
+        Dictionary<string, int> ruleIndexById,
+        string? uriBaseId,
+        string? rootPath,
+        List<RuleViolation> violationList)
+    {
         foreach (var v in violationList)
         {
             var relatedLocations = BuildCycleRelatedLocations(v, uriBaseId, rootPath);
@@ -154,7 +157,12 @@ public static class SarifExporter
             var projectName = ExtractViolationProjectName(v, isAnalyzerBridge);
             var extraDisambiguator = v.Details?.GetValueOrDefault("cycleKey")
                 ?? v.Details?.GetValueOrDefault("dependencyTypeId");
-            TryAddResult(
+            TryAddSarifResult(
+                results,
+                seenResultKeys,
+                ruleIndexById,
+                uriBaseId,
+                rootPath,
                 v.RuleId,
                 MapLevel(v.Severity),
                 v.Message,
@@ -166,11 +174,26 @@ public static class SarifExporter
                 isAnalyzerDiagnostic: isAnalyzerBridge,
                 extraDisambiguator: extraDisambiguator);
         }
+    }
 
+    private static void AddDiagnosticResults(
+        List<SarifResult> results,
+        HashSet<(string RuleId, string Level, string Message, string? Uri, int Line, int Col, string? Project, string? NodeId, string? TargetNodeId)> seenResultKeys,
+        Dictionary<string, int> ruleIndexById,
+        string? uriBaseId,
+        string? rootPath,
+        HashSet<string> violationRuleIds,
+        List<AnalyzerDiagnostic> diagList)
+    {
         foreach (var d in diagList)
         {
             var effectiveRuleId = violationRuleIds.Contains(d.Id) ? $"analyzer:{d.Id}" : d.Id;
-            TryAddResult(
+            TryAddSarifResult(
+                results,
+                seenResultKeys,
+                ruleIndexById,
+                uriBaseId,
+                rootPath,
                 effectiveRuleId,
                 MapLevel(d.Severity),
                 d.Message,
@@ -180,54 +203,88 @@ public static class SarifExporter
                 projectName: d.ProjectName,
                 isAnalyzerDiagnostic: true);
         }
+    }
 
+    private static void TryAddSarifResult(
+        List<SarifResult> results,
+        HashSet<(string RuleId, string Level, string Message, string? Uri, int Line, int Col, string? Project, string? NodeId, string? TargetNodeId)> seenResultKeys,
+        Dictionary<string, int> ruleIndexById,
+        string? uriBaseId,
+        string? rootPath,
+        string ruleId,
+        string level,
+        string message,
+        SourceLocation? loc,
+        string? nodeId,
+        string? targetNodeId,
+        string? projectName = null,
+        List<SarifLocation>? relatedLocations = null,
+        bool isAnalyzerDiagnostic = false,
+        string? extraDisambiguator = null)
+    {
+        var locations = BuildLocations(loc, uriBaseId, rootPath);
+        var firstLoc = locations?[0].PhysicalLocation;
+        var locationFile = firstLoc?.ArtifactLocation.Uri ?? string.Empty;
+        var startLine = firstLoc?.Region.StartLine ?? 0;
+        var startColumn = firstLoc?.Region.StartColumn ?? 0;
+        var key = (ruleId, level, message, firstLoc?.ArtifactLocation.Uri, startLine, startColumn, projectName, nodeId, targetNodeId);
+        if (seenResultKeys.Add(key))
+        {
+            var fingerprint = ComputePartialFingerprint(
+                ruleId,
+                nodeId,
+                targetNodeId,
+                projectName,
+                locationFile,
+                startLine,
+                startColumn,
+                message,
+                isAnalyzerDiagnostic,
+                extraDisambiguator);
+            results.Add(new SarifResult(
+                RuleId: ruleId,
+                RuleIndex: ruleIndexById[ruleId],
+                Level: level,
+                Message: new SarifMessage(message),
+                Locations: locations,
+                PartialFingerprints: new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["archlens/v1"] = fingerprint
+                },
+                RelatedLocations: relatedLocations is { Count: > 0 } ? relatedLocations : null,
+                Properties: string.IsNullOrWhiteSpace(projectName)
+                    ? null
+                    : new Dictionary<string, string> { ["project"] = projectName }));
+        }
+    }
+
+    private static List<SarifNotification> BuildNotifications(
+        IEnumerable<string>? toolErrors,
+        IEnumerable<string>? toolWarnings)
+    {
         var notifications = new List<SarifNotification>();
-        if (toolErrors is not null)
+        AddNotifications(notifications, toolErrors, "error");
+        AddNotifications(notifications, toolWarnings, "warning");
+        return notifications;
+    }
+
+    private static void AddNotifications(
+        List<SarifNotification> notifications,
+        IEnumerable<string>? messages,
+        string level)
+    {
+        if (messages is null)
         {
-            foreach (var err in toolErrors
-                .Where(e => !string.IsNullOrWhiteSpace(e))
-                .Select(SanitizeNotificationMessage)
-                .Distinct(StringComparer.Ordinal))
-            {
-                notifications.Add(new SarifNotification(Level: "error", Message: new SarifMessage(err)));
-            }
-        }
-        if (toolWarnings is not null)
-        {
-            foreach (var warn in toolWarnings
-                .Where(w => !string.IsNullOrWhiteSpace(w))
-                .Select(SanitizeNotificationMessage)
-                .Distinct(StringComparer.Ordinal))
-            {
-                notifications.Add(new SarifNotification(Level: "warning", Message: new SarifMessage(warn)));
-            }
+            return;
         }
 
-        List<SarifInvocation> invocations =
-        [
-            new SarifInvocation(
-                ExecutionSuccessful: executionSuccessful,
-                ToolExecutionNotifications: notifications.Count > 0 ? notifications : null)
-        ];
-
-        var log = new SarifLog(
-            Schema: SarifSchema,
-            Version: SarifVersion,
-            Runs:
-            [
-                new SarifRun(
-                    Tool: new SarifTool(
-                        new SarifToolComponent(
-                            Name: "ArchLens",
-                            Version: effectiveVersion,
-                            InformationUri: "https://github.com/bomdenet/ArchLens",
-                            Rules: orderedRules)),
-                    Results: results,
-                    Invocations: invocations,
-                    OriginalUriBaseIds: originalUriBaseIds)
-            ]);
-
-        return JsonSerializer.Serialize(log, JsonOptions);
+        foreach (var message in messages
+            .Where(m => !string.IsNullOrWhiteSpace(m))
+            .Select(SanitizeNotificationMessage)
+            .Distinct(StringComparer.Ordinal))
+        {
+            notifications.Add(new SarifNotification(Level: level, Message: new SarifMessage(message)));
+        }
     }
 
     private static readonly Regex WindowsUserHomeWithSepRegex = new(
@@ -387,57 +444,87 @@ public static class SarifExporter
         string? uriBaseId,
         string? rootPath)
     {
+        var entries = CollectCycleRelatedEntries(violation);
+        return BuildRelatedLocations(entries, uriBaseId, rootPath);
+    }
+
+    private static List<(string Label, SourceLocation Location)> CollectCycleRelatedEntries(RuleViolation violation)
+    {
         var entries = new List<(string Label, SourceLocation Location)>();
 
         if (violation.Details is not null &&
             violation.Details.TryGetValue("sampleEdges", out var rawSampleEdges) &&
             !string.IsNullOrWhiteSpace(rawSampleEdges))
         {
-            foreach (var line in rawSampleEdges.Split('\n', StringSplitOptions.RemoveEmptyEntries))
-            {
-                var atIdx = line.LastIndexOf('@');
-                if (atIdx <= 0 || atIdx >= line.Length - 1) continue;
-                var label = line[..atIdx].Trim();
-                var locSpec = line[(atIdx + 1)..];
-                var parts = locSpec.Split('|');
-                if (parts.Length >= 2 &&
-                    !string.IsNullOrWhiteSpace(parts[0]) &&
-                    int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out var lineNum))
-                {
-                    var col = parts.Length >= 3 && int.TryParse(parts[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedCol)
-                        ? parsedCol
-                        : 1;
-                    entries.Add((label, new SourceLocation(parts[0], lineNum, col)));
-                }
-            }
+            ParseSampleEdgeEntries(rawSampleEdges, entries);
         }
         else if (violation.Details is not null &&
                  (violation.Details.ContainsKey("cycleKey") || violation.Details.ContainsKey("cyclePath")) &&
                  !string.IsNullOrWhiteSpace(violation.Message))
         {
-            var edgesIdx = violation.Message.IndexOf("| Edges:", StringComparison.Ordinal);
-            if (edgesIdx >= 0)
-            {
-                var edgesPart = violation.Message[(edgesIdx + "| Edges:".Length)..];
-                foreach (var seg in edgesPart.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-                {
-                    var openParen = seg.LastIndexOf('(');
-                    var closeParen = seg.EndsWith(')') ? seg.Length - 1 : -1;
-                    if (openParen <= 0 || closeParen <= openParen) continue;
-
-                    var label = seg[..openParen].Trim();
-                    var locText = seg[(openParen + 1)..closeParen].Trim();
-                    var lastColon = locText.LastIndexOf(':');
-                    if (lastColon <= 0 || lastColon >= locText.Length - 1) continue;
-                    var filePath = locText[..lastColon].Trim();
-                    if (int.TryParse(locText[(lastColon + 1)..], NumberStyles.Integer, CultureInfo.InvariantCulture, out var lineNum))
-                    {
-                        entries.Add((label, new SourceLocation(filePath, lineNum, 1)));
-                    }
-                }
-            }
+            ParseMessageEdgeEntries(violation.Message, entries);
         }
 
+        return entries;
+    }
+
+    private static void ParseSampleEdgeEntries(
+        string rawSampleEdges,
+        List<(string Label, SourceLocation Location)> entries)
+    {
+        foreach (var line in rawSampleEdges.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var atIdx = line.LastIndexOf('@');
+            if (atIdx <= 0 || atIdx >= line.Length - 1) continue;
+            var label = line[..atIdx].Trim();
+            var locSpec = line[(atIdx + 1)..];
+            var parts = locSpec.Split('|');
+            if (parts.Length >= 2 &&
+                !string.IsNullOrWhiteSpace(parts[0]) &&
+                int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out var lineNum))
+            {
+                var col = parts.Length >= 3 && int.TryParse(parts[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedCol)
+                    ? parsedCol
+                    : 1;
+                entries.Add((label, new SourceLocation(parts[0], lineNum, col)));
+            }
+        }
+    }
+
+    private static void ParseMessageEdgeEntries(
+        string message,
+        List<(string Label, SourceLocation Location)> entries)
+    {
+        var edgesIdx = message.IndexOf("| Edges:", StringComparison.Ordinal);
+        if (edgesIdx < 0)
+        {
+            return;
+        }
+
+        var edgesPart = message[(edgesIdx + "| Edges:".Length)..];
+        foreach (var seg in edgesPart.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var openParen = seg.LastIndexOf('(');
+            var closeParen = seg.EndsWith(')') ? seg.Length - 1 : -1;
+            if (openParen <= 0 || closeParen <= openParen) continue;
+
+            var label = seg[..openParen].Trim();
+            var locText = seg[(openParen + 1)..closeParen].Trim();
+            var lastColon = locText.LastIndexOf(':');
+            if (lastColon <= 0 || lastColon >= locText.Length - 1) continue;
+            var filePath = locText[..lastColon].Trim();
+            if (int.TryParse(locText[(lastColon + 1)..], NumberStyles.Integer, CultureInfo.InvariantCulture, out var lineNum))
+            {
+                entries.Add((label, new SourceLocation(filePath, lineNum, 1)));
+            }
+        }
+    }
+
+    private static List<SarifLocation>? BuildRelatedLocations(
+        List<(string Label, SourceLocation Location)> entries,
+        string? uriBaseId,
+        string? rootPath)
+    {
         if (entries.Count == 0)
         {
             return null;

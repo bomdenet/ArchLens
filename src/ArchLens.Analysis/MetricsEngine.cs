@@ -180,69 +180,102 @@ public sealed class MetricsEngine
             return [];
         }
 
-        var typeNode = graph.FindNode(typeNodeId);
-        if (typeNode?.Metadata is not null &&
-            typeNode.Metadata.TryGetValue(MetadataKeys.Lcom4Clusters, out var rawClusters) &&
-            !string.IsNullOrWhiteSpace(rawClusters))
+        if (TryParseMetadataLcom4Clusters(graph, typeNodeId, out var metadataClusters))
         {
-            var trimmed = rawClusters.TrimStart();
-            if (trimmed.StartsWith('['))
-            {
-                try
-                {
-                    var deserialized = JsonSerializer.Deserialize<List<List<string>>>(trimmed, MetadataJsonOptions);
-                    if (deserialized is { Count: > 0 })
-                    {
-                        var normalized = deserialized
-                            .Where(c => c is { Count: > 0 })
-                            .Select(c => (IReadOnlyList<string>)c
-                                .Where(n => !string.IsNullOrWhiteSpace(n))
-                                .Distinct(StringComparer.Ordinal)
-                                .OrderBy(n => n, StringComparer.Ordinal)
-                                .ToList())
-                            .Where(c => c.Count > 0)
-                            .OrderByDescending(c => c.Count)
-                            .ThenBy(c => c[0], StringComparer.Ordinal)
-                            .ToList();
-
-                        if (normalized.Count > 0)
-                        {
-                            return normalized;
-                        }
-                    }
-                }
-                catch (JsonException)
-                {
-                    // Fall through to graph clustering fallback on malformed JSON metadata.
-                }
-            }
-            else
-            {
-                var clusterSeparator = rawClusters.Contains("||", StringComparison.Ordinal) ? "||" : "|";
-                var parsed = rawClusters
-                    .Split(clusterSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-                    .Select(group =>
-                    {
-                        var memberDelimiter = group.Contains(';', StringComparison.Ordinal) ? ';' : ',';
-                        return (IReadOnlyList<string>)group
-                            .Split(memberDelimiter, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-                            .Distinct(StringComparer.Ordinal)
-                            .OrderBy(n => n, StringComparer.Ordinal)
-                            .ToList();
-                    })
-                    .Where(c => c.Count > 0)
-                    .OrderByDescending(c => c.Count)
-                    .ThenBy(c => c[0], StringComparer.Ordinal)
-                    .ToList();
-
-                if (parsed.Count > 0)
-                {
-                    return parsed;
-                }
-            }
+            return metadataClusters;
         }
 
-        var methods = graph.GetNodes(NodeKind.Method)
+        var methods = GetLcom4InstanceMethods(graph, typeNodeId);
+        if (methods.Count == 0)
+        {
+            return [];
+        }
+
+        var nameCounts = methods
+            .GroupBy(m => m.Name, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
+
+        if (methods.Count == 1)
+        {
+            return [[FormatMethodLabel(methods[0], typeNodeId, nameCounts)]];
+        }
+
+        var indexById = BuildMethodIndexById(methods);
+        return BuildLcom4Components(graph, typeNodeId, methods, indexById, nameCounts);
+    }
+
+    private static bool TryParseMetadataLcom4Clusters(
+        CodeGraph graph,
+        string typeNodeId,
+        out IReadOnlyList<IReadOnlyList<string>> clusters)
+    {
+        clusters = [];
+        var typeNode = graph.FindNode(typeNodeId);
+        if (typeNode?.Metadata is not { } metadata ||
+            !metadata.TryGetValue(MetadataKeys.Lcom4Clusters, out var rawClusters) ||
+            string.IsNullOrWhiteSpace(rawClusters))
+        {
+            return false;
+        }
+
+        var trimmed = rawClusters.TrimStart();
+        clusters = trimmed.StartsWith('[')
+            ? ParseJsonLcom4Clusters(trimmed)
+            : ParseDelimitedLcom4Clusters(rawClusters);
+        return clusters.Count > 0;
+    }
+
+    private static IReadOnlyList<IReadOnlyList<string>> ParseJsonLcom4Clusters(string rawClusters)
+    {
+        try
+        {
+            var deserialized = JsonSerializer.Deserialize<List<List<string>>>(rawClusters, MetadataJsonOptions);
+            if (deserialized is not { Count: > 0 })
+            {
+                return [];
+            }
+
+            return deserialized
+                .Where(c => c is { Count: > 0 })
+                .Select(c => (IReadOnlyList<string>)c
+                    .Where(n => !string.IsNullOrWhiteSpace(n))
+                    .Distinct(StringComparer.Ordinal)
+                    .OrderBy(n => n, StringComparer.Ordinal)
+                    .ToList())
+                .Where(c => c.Count > 0)
+                .OrderByDescending(c => c.Count)
+                .ThenBy(c => c[0], StringComparer.Ordinal)
+                .ToList();
+        }
+        catch (JsonException)
+        {
+            // Fall through to graph clustering fallback on malformed JSON metadata.
+            return [];
+        }
+    }
+
+    private static IReadOnlyList<IReadOnlyList<string>> ParseDelimitedLcom4Clusters(string rawClusters)
+    {
+        var clusterSeparator = rawClusters.Contains("||", StringComparison.Ordinal) ? "||" : "|";
+        return rawClusters
+            .Split(clusterSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Select(group =>
+            {
+                var memberDelimiter = group.Contains(';', StringComparison.Ordinal) ? ';' : ',';
+                return (IReadOnlyList<string>)group
+                    .Split(memberDelimiter, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                    .Distinct(StringComparer.Ordinal)
+                    .OrderBy(n => n, StringComparer.Ordinal)
+                    .ToList();
+            })
+            .Where(c => c.Count > 0)
+            .OrderByDescending(c => c.Count)
+            .ThenBy(c => c[0], StringComparer.Ordinal)
+            .ToList();
+    }
+
+    private static List<CodeNode> GetLcom4InstanceMethods(CodeGraph graph, string typeNodeId) =>
+        graph.GetNodes(NodeKind.Method)
             .Where(m => string.Equals(m.ContainingTypeId, typeNodeId, StringComparison.Ordinal) &&
                         !m.IsStatic &&
                         !EntryPointDetectors.HasMetadataFlag(m, MetadataKeys.IsCompilerSynthesizedCtor) &&
@@ -253,69 +286,74 @@ public sealed class MetricsEngine
             .ThenBy(m => m.Id, StringComparer.Ordinal)
             .ToList();
 
-        if (methods.Count == 0)
+    private static string FormatMethodLabel(
+        CodeNode method,
+        string typeNodeId,
+        Dictionary<string, int> nameCounts)
+    {
+        if (nameCounts.GetValueOrDefault(method.Name, 0) <= 1)
         {
-            return [];
+            return method.Name;
         }
-
-        var nameCounts = methods
-            .GroupBy(m => m.Name, StringComparer.Ordinal)
-            .ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
-
-        string FormatMethodLabel(CodeNode method)
+        var prefix = typeNodeId + ".";
+        if (method.FullName.StartsWith(prefix, StringComparison.Ordinal))
         {
-            if (nameCounts.GetValueOrDefault(method.Name, 0) <= 1)
-            {
-                return method.Name;
-            }
-            var prefix = typeNodeId + ".";
-            if (method.FullName.StartsWith(prefix, StringComparison.Ordinal))
-            {
-                return method.FullName[prefix.Length..];
-            }
-            return method.Id.StartsWith(prefix, StringComparison.Ordinal)
-                ? method.Id[prefix.Length..]
-                : method.Name;
+            return method.FullName[prefix.Length..];
         }
+        return method.Id.StartsWith(prefix, StringComparison.Ordinal)
+            ? method.Id[prefix.Length..]
+            : method.Name;
+    }
 
-        if (methods.Count == 1)
-        {
-            return [[FormatMethodLabel(methods[0])]];
-        }
-
+    private static Dictionary<string, int> BuildMethodIndexById(List<CodeNode> methods)
+    {
         var indexById = new Dictionary<string, int>(methods.Count, StringComparer.Ordinal);
         for (var i = 0; i < methods.Count; i++)
         {
             indexById[methods[i].Id] = i;
         }
+        return indexById;
+    }
 
+    private static int FindLcom4Root(int[] parent, int x)
+    {
+        while (parent[x] != x)
+        {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        return x;
+    }
+
+    private static void UnionLcom4(int[] parent, int a, int b)
+    {
+        var ra = FindLcom4Root(parent, a);
+        var rb = FindLcom4Root(parent, b);
+        if (ra != rb)
+        {
+            parent[ra] = rb;
+        }
+    }
+
+    private static void RecordLcom4SharedState(Dictionary<string, List<int>> methodsBySharedState, string key, int methodIdx)
+    {
+        if (!methodsBySharedState.TryGetValue(key, out var list))
+        {
+            list = [];
+            methodsBySharedState[key] = list;
+        }
+        list.Add(methodIdx);
+    }
+
+    private static List<IReadOnlyList<string>> BuildLcom4Components(
+        CodeGraph graph,
+        string typeNodeId,
+        List<CodeNode> methods,
+        Dictionary<string, int> indexById,
+        Dictionary<string, int> nameCounts)
+    {
         var parent = Enumerable.Range(0, methods.Count).ToArray();
-        int Find(int x)
-        {
-            while (parent[x] != x)
-            {
-                parent[x] = parent[parent[x]];
-                x = parent[x];
-            }
-            return x;
-        }
-        void Union(int a, int b)
-        {
-            var ra = Find(a);
-            var rb = Find(b);
-            if (ra != rb) parent[ra] = rb;
-        }
-
         var methodsBySharedState = new Dictionary<string, List<int>>(StringComparer.Ordinal);
-        void RecordSharedState(string key, int methodIdx)
-        {
-            if (!methodsBySharedState.TryGetValue(key, out var list))
-            {
-                list = [];
-                methodsBySharedState[key] = list;
-            }
-            list.Add(methodIdx);
-        }
 
         for (var i = 0; i < methods.Count; i++)
         {
@@ -324,11 +362,11 @@ public sealed class MetricsEngine
             {
                 if (indexById.TryGetValue(edge.ToId, out var targetIdx) && targetIdx != i)
                 {
-                    Union(i, targetIdx);
+                    UnionLcom4(parent, i, targetIdx);
                 }
                 else if (edge.Kind == DependencyKind.FieldOrProperty)
                 {
-                    RecordSharedState("edge:" + edge.ToId, i);
+                    RecordLcom4SharedState(methodsBySharedState, "edge:" + edge.ToId, i);
                 }
             }
 
@@ -336,7 +374,7 @@ public sealed class MetricsEngine
             {
                 foreach (var member in EntryPointDetectors.SplitMetadataList(method, stateKey))
                 {
-                    RecordSharedState("meta:" + member, i);
+                    RecordLcom4SharedState(methodsBySharedState, "meta:" + member, i);
                 }
             }
         }
@@ -345,20 +383,20 @@ public sealed class MetricsEngine
         {
             for (var i = 1; i < group.Count; i++)
             {
-                Union(group[0], group[i]);
+                UnionLcom4(parent, group[0], group[i]);
             }
         }
 
         var components = new Dictionary<int, List<string>>();
         for (var i = 0; i < methods.Count; i++)
         {
-            var root = Find(i);
+            var root = FindLcom4Root(parent, i);
             if (!components.TryGetValue(root, out var list))
             {
                 list = [];
                 components[root] = list;
             }
-            list.Add(FormatMethodLabel(methods[i]));
+            list.Add(FormatMethodLabel(methods[i], typeNodeId, nameCounts));
         }
 
         return components.Values

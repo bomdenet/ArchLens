@@ -135,9 +135,15 @@ internal static class MetadataAttributeReader
 
     internal static string? NormalizeSerializedTypeName(string assemblyQualifiedName)
     {
-        var trimmed = assemblyQualifiedName.Trim();
-        if (trimmed.Length == 0) return null;
+        var typePart = StripAssemblyQualification(assemblyQualifiedName.Trim());
+        if (typePart.Length == 0) return null;
 
+        typePart = StripTypeSuffixes(typePart);
+        return NormalizeGenericAndNestedType(typePart);
+    }
+
+    private static string StripAssemblyQualification(string trimmed)
+    {
         // Strip assembly qualification outside generic brackets (e.g. "Foo.Bar`1[[Baz.Qux, Asm]], MyAsm")
         var bracketDepth = 0;
         var commaIdx = -1;
@@ -152,9 +158,11 @@ internal static class MetadataAttributeReader
             }
         }
 
-        var typePart = (commaIdx >= 0 ? trimmed[..commaIdx] : trimmed).Trim();
-        if (typePart.Length == 0) return null;
+        return (commaIdx >= 0 ? trimmed[..commaIdx] : trimmed).Trim();
+    }
 
+    private static string StripTypeSuffixes(string typePart)
+    {
         // Strip trailing pointer / byref / array suffixes so inner type resolves cleanly
         while (typePart.EndsWith('*') || typePart.EndsWith('&'))
         {
@@ -164,10 +172,14 @@ internal static class MetadataAttributeReader
         {
             typePart = typePart[..^2].TrimEnd();
         }
+        return typePart;
+    }
 
+    private static string NormalizeGenericAndNestedType(string typePart)
+    {
         // Parse closed generic argument list (`[[Arg1, Asm1],[Arg2, Asm2]]` or `[Arg1,Arg2]`) if present
-        var genericArgListStart = FindTopLevelGenericArgListStart(typePart);
         List<string>? genericArgs = null;
+        var genericArgListStart = FindTopLevelGenericArgListStart(typePart);
         if (genericArgListStart >= 0 && typePart.EndsWith(']'))
         {
             var inner = typePart[(genericArgListStart + 1)..^1];
@@ -175,6 +187,11 @@ internal static class MetadataAttributeReader
             typePart = typePart[..genericArgListStart].Trim();
         }
 
+        return FormatNestedTypeSegments(typePart, genericArgs);
+    }
+
+    private static string FormatNestedTypeSegments(string typePart, List<string>? genericArgs)
+    {
         // Convert each '+'-separated nested segment, stripping arity backticks and distributing generic args
         var segments = typePart.Split('+');
         var sb = new System.Text.StringBuilder(typePart.Length + 16);
@@ -187,28 +204,7 @@ internal static class MetadataAttributeReader
             if (tickIdx > 0 && int.TryParse(seg[(tickIdx + 1)..], out var arity) && arity > 0)
             {
                 sb.Append(seg, 0, tickIdx);
-                if (genericArgs is not null && argCursor + arity <= genericArgs.Count)
-                {
-                    sb.Append('<');
-                    for (var a = 0; a < arity; a++)
-                    {
-                        if (a > 0) sb.Append(", ");
-                        sb.Append(genericArgs[argCursor + a]);
-                    }
-                    sb.Append('>');
-                    argCursor += arity;
-                }
-                else
-                {
-                    // Open generic definition in typeof(Foo<>) -> emit placeholders matching arity
-                    sb.Append('<');
-                    for (var a = 0; a < arity; a++)
-                    {
-                        if (a > 0) sb.Append(", ");
-                        sb.Append('T').Append(a);
-                    }
-                    sb.Append('>');
-                }
+                AppendGenericSegmentArgs(sb, genericArgs, ref argCursor, arity);
             }
             else
             {
@@ -217,6 +213,35 @@ internal static class MetadataAttributeReader
         }
 
         return sb.ToString();
+    }
+
+    private static void AppendGenericSegmentArgs(
+        System.Text.StringBuilder sb,
+        List<string>? genericArgs,
+        ref int argCursor,
+        int arity)
+    {
+        if (genericArgs is not null && argCursor + arity <= genericArgs.Count)
+        {
+            sb.Append('<');
+            for (var a = 0; a < arity; a++)
+            {
+                if (a > 0) sb.Append(", ");
+                sb.Append(genericArgs[argCursor + a]);
+            }
+            sb.Append('>');
+            argCursor += arity;
+            return;
+        }
+
+        // Open generic definition in typeof(Foo<>) -> emit placeholders matching arity
+        sb.Append('<');
+        for (var a = 0; a < arity; a++)
+        {
+            if (a > 0) sb.Append(", ");
+            sb.Append('T').Append(a);
+        }
+        sb.Append('>');
     }
 
     internal static int FindTopLevelGenericArgListStart(string typePart)
@@ -237,46 +262,73 @@ internal static class MetadataAttributeReader
         var i = 0;
         while (i < inner.Length)
         {
-            while (i < inner.Length && (inner[i] == ',' || char.IsWhiteSpace(inner[i]))) i++;
+            i = SkipArgSeparators(inner, i);
             if (i >= inner.Length) break;
 
             if (inner[i] == '[')
             {
-                var depth = 0;
-                var start = i + 1;
-                while (i < inner.Length)
-                {
-                    if (inner[i] == '[') depth++;
-                    else if (inner[i] == ']')
-                    {
-                        depth--;
-                        if (depth == 0)
-                        {
-                            var rawArg = inner[start..i];
-                            var norm = NormalizeSerializedTypeName(rawArg);
-                            if (!string.IsNullOrWhiteSpace(norm)) results.Add(norm);
-                            i++;
-                            break;
-                        }
-                    }
-                    i++;
-                }
+                var (rawArg, nextIndex) = ReadBracketedArg(inner, i);
+                AddNormalizedArg(results, rawArg);
+                i = nextIndex;
             }
             else
             {
-                var start = i;
-                var depth = 0;
-                while (i < inner.Length && (inner[i] != ',' || depth > 0))
-                {
-                    if (inner[i] == '[') depth++;
-                    else if (inner[i] == ']' && depth > 0) depth--;
-                    i++;
-                }
-                var norm = NormalizeSerializedTypeName(inner[start..i]);
-                if (!string.IsNullOrWhiteSpace(norm)) results.Add(norm);
+                var (rawArg, nextIndex) = ReadUnbracketedArg(inner, i);
+                AddNormalizedArg(results, rawArg);
+                i = nextIndex;
             }
         }
         return results;
+    }
+
+    private static int SkipArgSeparators(string inner, int index)
+    {
+        while (index < inner.Length && (inner[index] == ',' || char.IsWhiteSpace(inner[index])))
+        {
+            index++;
+        }
+        return index;
+    }
+
+    private static (string? RawArg, int NextIndex) ReadBracketedArg(string inner, int startIndex)
+    {
+        var depth = 0;
+        var contentStart = startIndex + 1;
+        var i = startIndex;
+        while (i < inner.Length)
+        {
+            if (inner[i] == '[') depth++;
+            else if (inner[i] == ']')
+            {
+                depth--;
+                if (depth == 0)
+                {
+                    return (inner[contentStart..i], i + 1);
+                }
+            }
+            i++;
+        }
+        return (null, i);
+    }
+
+    private static (string RawArg, int NextIndex) ReadUnbracketedArg(string inner, int startIndex)
+    {
+        var depth = 0;
+        var i = startIndex;
+        while (i < inner.Length && (inner[i] != ',' || depth > 0))
+        {
+            if (inner[i] == '[') depth++;
+            else if (inner[i] == ']' && depth > 0) depth--;
+            i++;
+        }
+        return (inner[startIndex..i], i);
+    }
+
+    private static void AddNormalizedArg(List<string> results, string? rawArg)
+    {
+        if (rawArg is null) return;
+        var norm = NormalizeSerializedTypeName(rawArg);
+        if (!string.IsNullOrWhiteSpace(norm)) results.Add(norm);
     }
 
     private sealed class CustomAttributeTypeNameProvider : ICustomAttributeTypeProvider<string>

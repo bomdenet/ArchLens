@@ -26,12 +26,7 @@ public sealed class CodeGraph
         IEnumerable<ExternalDependency>? externalDependencies = null)
     {
         RootPath = rootPath;
-        _nodesById = new Dictionary<string, CodeNode>(StringComparer.Ordinal);
-        foreach (var node in nodes)
-        {
-            _nodesById[node.Id] = node;
-        }
-
+        _nodesById = BuildNodeMap(nodes);
         Nodes = _nodesById.Values.ToList();
         Edges = edges.ToList();
         Projects = projects?.ToList() ?? [];
@@ -42,57 +37,82 @@ public sealed class CodeGraph
         ExcludedTestProjectCount = excludedTestProjectCount;
         MethodsIncluded = methodsIncluded || Nodes.Any(n => n.Kind == NodeKind.Method);
         AnalyzersLoadedCount = analyzersLoadedCount;
-        AvailableAnalyzerCategories = availableAnalyzerCategories?
+        AvailableAnalyzerCategories = NormalizeAnalyzerCategories(availableAnalyzerCategories);
+        ExternalDependencies = BuildExternalDependencies(externalDependencies);
+
+        _outgoing = new Dictionary<string, List<DependencyEdge>>(StringComparer.Ordinal);
+        _incoming = new Dictionary<string, List<DependencyEdge>>(StringComparer.Ordinal);
+        IndexEdges(Edges, _outgoing, _incoming);
+    }
+
+    private static Dictionary<string, CodeNode> BuildNodeMap(IEnumerable<CodeNode> nodes)
+    {
+        var nodesById = new Dictionary<string, CodeNode>(StringComparer.Ordinal);
+        foreach (var node in nodes)
+        {
+            nodesById[node.Id] = node;
+        }
+        return nodesById;
+    }
+
+    private static List<string>? NormalizeAnalyzerCategories(IEnumerable<string>? categories) =>
+        categories?
             .Where(c => !string.IsNullOrWhiteSpace(c))
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .OrderBy(c => c, StringComparer.OrdinalIgnoreCase)
             .ToList();
 
-        if (externalDependencies is not null)
+    private static List<ExternalDependency> BuildExternalDependencies(IEnumerable<ExternalDependency>? externalDependencies)
+    {
+        if (externalDependencies is null)
         {
-            var uniqueExternal = new Dictionary<(string From, string Target, DependencyKind Kind), ExternalDependency>();
-            foreach (var dependency in externalDependencies)
-            {
-                if (string.IsNullOrWhiteSpace(dependency.FromNodeId) || string.IsNullOrWhiteSpace(dependency.TargetFullName))
-                {
-                    continue;
-                }
-                var key = (dependency.FromNodeId, dependency.TargetFullName, dependency.Kind);
-                if (!uniqueExternal.TryGetValue(key, out var existing))
-                {
-                    uniqueExternal[key] = dependency;
-                }
-                else if (existing.Location is null && dependency.Location is not null)
-                {
-                    uniqueExternal[key] = dependency;
-                }
-            }
-            ExternalDependencies = uniqueExternal.Values.ToList();
-        }
-        else
-        {
-            ExternalDependencies = [];
+            return [];
         }
 
-        _outgoing = new Dictionary<string, List<DependencyEdge>>(StringComparer.Ordinal);
-        _incoming = new Dictionary<string, List<DependencyEdge>>(StringComparer.Ordinal);
-
-        foreach (var edge in Edges)
+        var uniqueExternal = new Dictionary<(string From, string Target, DependencyKind Kind), ExternalDependency>();
+        foreach (var dependency in externalDependencies)
         {
-            if (!_outgoing.TryGetValue(edge.FromId, out var outList))
+            if (string.IsNullOrWhiteSpace(dependency.FromNodeId) || string.IsNullOrWhiteSpace(dependency.TargetFullName))
             {
-                outList = [];
-                _outgoing[edge.FromId] = outList;
+                continue;
             }
-            outList.Add(edge);
 
-            if (!_incoming.TryGetValue(edge.ToId, out var inList))
+            var key = (dependency.FromNodeId, dependency.TargetFullName, dependency.Kind);
+            if (!uniqueExternal.TryGetValue(key, out var existing))
             {
-                inList = [];
-                _incoming[edge.ToId] = inList;
+                uniqueExternal[key] = dependency;
             }
-            inList.Add(edge);
+            else if (existing.Location is null && dependency.Location is not null)
+            {
+                uniqueExternal[key] = dependency;
+            }
         }
+        return uniqueExternal.Values.ToList();
+    }
+
+    private static void IndexEdges(
+        IReadOnlyList<DependencyEdge> edges,
+        Dictionary<string, List<DependencyEdge>> outgoing,
+        Dictionary<string, List<DependencyEdge>> incoming)
+    {
+        foreach (var edge in edges)
+        {
+            AddEdgeToIndex(outgoing, edge.FromId, edge);
+            AddEdgeToIndex(incoming, edge.ToId, edge);
+        }
+    }
+
+    private static void AddEdgeToIndex(
+        Dictionary<string, List<DependencyEdge>> index,
+        string key,
+        DependencyEdge edge)
+    {
+        if (!index.TryGetValue(key, out var list))
+        {
+            list = [];
+            index[key] = list;
+        }
+        list.Add(edge);
     }
 
     public string RootPath { get; }
@@ -130,61 +150,74 @@ public sealed class CodeGraph
 
         if (scope == NodeKind.Project)
         {
-            foreach (var project in Projects)
-            {
-                adjacency.TryAdd(project.Name, new HashSet<string>(StringComparer.Ordinal));
-                foreach (var reference in project.ProjectReferences)
-                {
-                    if (!string.Equals(project.Name, reference, StringComparison.Ordinal))
-                    {
-                        adjacency[project.Name].Add(reference);
-                    }
-                }
-            }
-
-            foreach (var edge in Edges)
-            {
-                if (_nodesById.TryGetValue(edge.FromId, out var from) &&
-                    _nodesById.TryGetValue(edge.ToId, out var to) &&
-                    !string.Equals(from.ProjectName, to.ProjectName, StringComparison.Ordinal))
-                {
-                    adjacency.TryAdd(from.ProjectName, new HashSet<string>(StringComparer.Ordinal));
-                    adjacency.TryAdd(to.ProjectName, new HashSet<string>(StringComparer.Ordinal));
-                    adjacency[from.ProjectName].Add(to.ProjectName);
-                }
-            }
-
-            return adjacency;
+            BuildProjectAdjacency(adjacency);
         }
-
-        if (scope == NodeKind.Namespace)
+        else if (scope == NodeKind.Namespace)
         {
-            foreach (var type in GetNodes(NodeKind.Type))
-            {
-                if (!string.IsNullOrWhiteSpace(type.Namespace))
-                {
-                    adjacency.TryAdd(type.Namespace, new HashSet<string>(StringComparer.Ordinal));
-                }
-            }
-
-            foreach (var edge in Edges)
-            {
-                if (_nodesById.TryGetValue(edge.FromId, out var from) &&
-                    _nodesById.TryGetValue(edge.ToId, out var to) &&
-                    !string.IsNullOrWhiteSpace(from.Namespace) &&
-                    !string.IsNullOrWhiteSpace(to.Namespace) &&
-                    !string.Equals(from.Namespace, to.Namespace, StringComparison.Ordinal))
-                {
-                    adjacency.TryAdd(from.Namespace, new HashSet<string>(StringComparer.Ordinal));
-                    adjacency.TryAdd(to.Namespace, new HashSet<string>(StringComparer.Ordinal));
-                    adjacency[from.Namespace].Add(to.Namespace);
-                }
-            }
-
-            return adjacency;
+            BuildNamespaceAdjacency(adjacency);
+        }
+        else
+        {
+            BuildNodeAdjacency(scope, adjacency);
         }
 
-        // Type or Method level
+        return adjacency;
+    }
+
+    private void BuildProjectAdjacency(Dictionary<string, HashSet<string>> adjacency)
+    {
+        foreach (var project in Projects)
+        {
+            adjacency.TryAdd(project.Name, new HashSet<string>(StringComparer.Ordinal));
+            foreach (var reference in project.ProjectReferences)
+            {
+                if (!string.Equals(project.Name, reference, StringComparison.Ordinal))
+                {
+                    adjacency[project.Name].Add(reference);
+                }
+            }
+        }
+
+        foreach (var edge in Edges)
+        {
+            if (_nodesById.TryGetValue(edge.FromId, out var from) &&
+                _nodesById.TryGetValue(edge.ToId, out var to) &&
+                !string.Equals(from.ProjectName, to.ProjectName, StringComparison.Ordinal))
+            {
+                adjacency.TryAdd(from.ProjectName, new HashSet<string>(StringComparer.Ordinal));
+                adjacency.TryAdd(to.ProjectName, new HashSet<string>(StringComparer.Ordinal));
+                adjacency[from.ProjectName].Add(to.ProjectName);
+            }
+        }
+    }
+
+    private void BuildNamespaceAdjacency(Dictionary<string, HashSet<string>> adjacency)
+    {
+        foreach (var type in GetNodes(NodeKind.Type))
+        {
+            if (!string.IsNullOrWhiteSpace(type.Namespace))
+            {
+                adjacency.TryAdd(type.Namespace, new HashSet<string>(StringComparer.Ordinal));
+            }
+        }
+
+        foreach (var edge in Edges)
+        {
+            if (_nodesById.TryGetValue(edge.FromId, out var from) &&
+                _nodesById.TryGetValue(edge.ToId, out var to) &&
+                !string.IsNullOrWhiteSpace(from.Namespace) &&
+                !string.IsNullOrWhiteSpace(to.Namespace) &&
+                !string.Equals(from.Namespace, to.Namespace, StringComparison.Ordinal))
+            {
+                adjacency.TryAdd(from.Namespace, new HashSet<string>(StringComparer.Ordinal));
+                adjacency.TryAdd(to.Namespace, new HashSet<string>(StringComparer.Ordinal));
+                adjacency[from.Namespace].Add(to.Namespace);
+            }
+        }
+    }
+
+    private void BuildNodeAdjacency(NodeKind scope, Dictionary<string, HashSet<string>> adjacency)
+    {
         foreach (var node in GetNodes(scope))
         {
             adjacency.TryAdd(node.Id, new HashSet<string>(StringComparer.Ordinal));
@@ -203,8 +236,6 @@ public sealed class CodeGraph
                 adjacency[from.Id].Add(to.Id);
             }
         }
-
-        return adjacency;
     }
 }
 

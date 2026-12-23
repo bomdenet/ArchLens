@@ -33,138 +33,33 @@ internal static class CsprojMetadataReader
                 return new CsprojMetadata(null, [], [], [], null, false, null);
             }
 
-            // Include effective ancestor Directory.Build.props BEFORE project documents (outermost -> nearest -> project)
-            // so MSBuild last-wins property evaluation allows .csproj to override Directory.Build.props.
-            var allDocs = new List<XDocument>();
-            var ancestorProps = FindEffectiveAncestorDirectoryBuildProps(csprojPath);
-            for (var i = ancestorProps.Count - 1; i >= 0; i--)
-            {
-                allDocs.AddRange(LoadProjectDocumentsWithImports(ancestorProps[i], selectedTargetFramework));
-            }
-            allDocs.AddRange(docs);
+            var allDocs = BuildAllDocuments(csprojPath, selectedTargetFramework, docs);
+            var tfms = CollectProjectTargetFrameworks(csprojPath, docs);
 
-            var tfms = new List<string>();
-            foreach (var doc in docs)
-            {
-                CollectTargetFrameworksFromDocument(doc, tfms);
-            }
-
-            // Inherit TargetFramework(s) from nearest ancestor Directory.Build.props / Directory.Packages.props if not declared locally
-            if (tfms.Count == 0)
-            {
-                foreach (var propsPath in FindAncestorDirectoryProps(csprojPath))
-                {
-                    try
-                    {
-                        var propsDoc = XDocument.Load(propsPath);
-                        CollectTargetFrameworksFromDocument(propsDoc, tfms);
-                        if (tfms.Count > 0)
-                        {
-                            break;
-                        }
-                    }
-                    catch
-                    {
-                        // Ignore unreadable props file
-                    }
-                }
-            }
-
-            var packages = allDocs
-                .SelectMany(d => d.Descendants())
-                .Where(e => e.Name.LocalName == "PackageReference" &&
-                            MatchesTargetFrameworkConditions(e, selectedTargetFramework))
-                .Select(e => e.Attribute("Include")?.Value)
-                .Where(v => !string.IsNullOrWhiteSpace(v))
-                .Cast<string>()
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .OrderBy(x => x, StringComparer.OrdinalIgnoreCase)
-                .ToList();
-
-            var projRefs = allDocs
-                .SelectMany(d => d.Descendants())
-                .Where(e => e.Name.LocalName == "ProjectReference" &&
-                            !IsAnalyzerOnlyProjectReference(e) &&
-                            MatchesTargetFrameworkConditions(e, selectedTargetFramework))
-                .Select(e => e.Attribute("Include")?.Value)
-                .Where(v => !string.IsNullOrWhiteSpace(v))
-                .Cast<string>()
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .ToList();
-
-            var rootNs = allDocs
-                .SelectMany(d => d.Descendants())
-                .Where(e => e.Name.LocalName == "RootNamespace" && MatchesTargetFrameworkConditions(e, selectedTargetFramework))
-                .Select(e => e.Value?.Trim())
-                .LastOrDefault(v => !string.IsNullOrWhiteSpace(v) && !v.Contains("$(", StringComparison.Ordinal));
-
-            var assemblyName = allDocs
-                .SelectMany(d => d.Descendants())
-                .Where(e => e.Name.LocalName == "AssemblyName" && MatchesTargetFrameworkConditions(e, selectedTargetFramework))
-                .Select(e => e.Value?.Trim())
-                .LastOrDefault(v => !string.IsNullOrWhiteSpace(v) && !v.Contains("$(", StringComparison.Ordinal));
-
-            var isTestProp = allDocs
-                .SelectMany(d => d.Descendants())
-                .Where(e => e.Name.LocalName == "IsTestProject" && MatchesTargetFrameworkConditions(e, selectedTargetFramework))
-                .Select(e => e.Value?.Trim())
-                .LastOrDefault(v => !string.IsNullOrWhiteSpace(v));
-            var isTestProject = string.Equals(isTestProp, "true", StringComparison.OrdinalIgnoreCase);
-
-            var isPackableProp = allDocs
-                .SelectMany(d => d.Descendants())
-                .Where(e => e.Name.LocalName == "IsPackable" && MatchesTargetFrameworkConditions(e, selectedTargetFramework))
-                .Select(e => e.Value?.Trim())
-                .LastOrDefault(v => !string.IsNullOrWhiteSpace(v));
-            bool? isPackable = string.Equals(isPackableProp, "true", StringComparison.OrdinalIgnoreCase)
-                ? true
-                : string.Equals(isPackableProp, "false", StringComparison.OrdinalIgnoreCase)
-                    ? false
-                    : null;
-
-            var localIsPackableProp = docs
-                .SelectMany(d => d.Descendants())
-                .Where(e => e.Name.LocalName == "IsPackable" && MatchesTargetFrameworkConditions(e, selectedTargetFramework))
-                .Select(e => e.Value?.Trim())
-                .LastOrDefault(v => !string.IsNullOrWhiteSpace(v));
-            bool? localIsPackable = string.Equals(localIsPackableProp, "true", StringComparison.OrdinalIgnoreCase)
-                ? true
-                : string.Equals(localIsPackableProp, "false", StringComparison.OrdinalIgnoreCase)
-                    ? false
-                    : null;
-
-            var genPkgProp = allDocs
-                .SelectMany(d => d.Descendants())
-                .Where(e => e.Name.LocalName == "GeneratePackageOnBuild" && MatchesTargetFrameworkConditions(e, selectedTargetFramework))
-                .Select(e => e.Value?.Trim())
-                .LastOrDefault(v => !string.IsNullOrWhiteSpace(v));
-            var generatePackageOnBuild = string.Equals(genPkgProp, "true", StringComparison.OrdinalIgnoreCase);
-
-            var localGenPkgProp = docs
-                .SelectMany(d => d.Descendants())
-                .Where(e => e.Name.LocalName == "GeneratePackageOnBuild" && MatchesTargetFrameworkConditions(e, selectedTargetFramework))
-                .Select(e => e.Value?.Trim())
-                .LastOrDefault(v => !string.IsNullOrWhiteSpace(v));
-            var localGeneratePackageOnBuild = string.Equals(localGenPkgProp, "true", StringComparison.OrdinalIgnoreCase);
-
-            var packAsToolProp = allDocs
-                .SelectMany(d => d.Descendants())
-                .Where(e => e.Name.LocalName == "PackAsTool" && MatchesTargetFrameworkConditions(e, selectedTargetFramework))
-                .Select(e => e.Value?.Trim())
-                .LastOrDefault(v => !string.IsNullOrWhiteSpace(v));
-            var packAsTool = string.Equals(packAsToolProp, "true", StringComparison.OrdinalIgnoreCase);
-
-            var packageId = allDocs
-                .SelectMany(d => d.Descendants())
-                .Where(e => e.Name.LocalName == "PackageId" && MatchesTargetFrameworkConditions(e, selectedTargetFramework))
-                .Select(e => e.Value?.Trim())
-                .LastOrDefault(v => !string.IsNullOrWhiteSpace(v));
-
-            var packageTags = allDocs
-                .SelectMany(d => d.Descendants())
-                .Where(e => e.Name.LocalName == "PackageTags" && MatchesTargetFrameworkConditions(e, selectedTargetFramework))
-                .Select(e => e.Value?.Trim())
-                .LastOrDefault(v => !string.IsNullOrWhiteSpace(v));
+            var packages = ReadPackageReferences(allDocs, selectedTargetFramework);
+            var projRefs = ReadProjectReferences(allDocs, selectedTargetFramework);
+            var rootNs = ReadLastProperty(allDocs, "RootNamespace", selectedTargetFramework, excludePropertyExpressions: true);
+            var assemblyName = ReadLastProperty(allDocs, "AssemblyName", selectedTargetFramework, excludePropertyExpressions: true);
+            var isTestProject = string.Equals(
+                ReadLastProperty(allDocs, "IsTestProject", selectedTargetFramework, excludePropertyExpressions: false),
+                "true",
+                StringComparison.OrdinalIgnoreCase);
+            var isPackable = ReadNullableBoolProperty(allDocs, "IsPackable", selectedTargetFramework);
+            var localIsPackable = ReadNullableBoolProperty(docs, "IsPackable", selectedTargetFramework);
+            var generatePackageOnBuild = string.Equals(
+                ReadLastProperty(allDocs, "GeneratePackageOnBuild", selectedTargetFramework, excludePropertyExpressions: false),
+                "true",
+                StringComparison.OrdinalIgnoreCase);
+            var localGeneratePackageOnBuild = string.Equals(
+                ReadLastProperty(docs, "GeneratePackageOnBuild", selectedTargetFramework, excludePropertyExpressions: false),
+                "true",
+                StringComparison.OrdinalIgnoreCase);
+            var packAsTool = string.Equals(
+                ReadLastProperty(allDocs, "PackAsTool", selectedTargetFramework, excludePropertyExpressions: false),
+                "true",
+                StringComparison.OrdinalIgnoreCase);
+            var packageId = ReadLastProperty(allDocs, "PackageId", selectedTargetFramework, excludePropertyExpressions: false);
+            var packageTags = ReadLastProperty(allDocs, "PackageTags", selectedTargetFramework, excludePropertyExpressions: false);
 
             var hasNukeRootDir = docs
                 .SelectMany(d => d.Descendants())
@@ -184,6 +79,120 @@ internal static class CsprojMetadataReader
         }
     }
 
+    // Include effective ancestor Directory.Build.props BEFORE project documents (outermost -> nearest -> project)
+    // so MSBuild last-wins property evaluation allows .csproj to override Directory.Build.props.
+    private static List<XDocument> BuildAllDocuments(
+        string csprojPath,
+        string? selectedTargetFramework,
+        List<XDocument> docs)
+    {
+        var allDocs = new List<XDocument>();
+        var ancestorProps = FindEffectiveAncestorDirectoryBuildProps(csprojPath);
+        for (var i = ancestorProps.Count - 1; i >= 0; i--)
+        {
+            allDocs.AddRange(LoadProjectDocumentsWithImports(ancestorProps[i], selectedTargetFramework));
+        }
+        allDocs.AddRange(docs);
+        return allDocs;
+    }
+
+    private static List<string> CollectProjectTargetFrameworks(string csprojPath, List<XDocument> docs)
+    {
+        var tfms = new List<string>();
+        foreach (var doc in docs)
+        {
+            CollectTargetFrameworksFromDocument(doc, tfms);
+        }
+
+        if (tfms.Count != 0)
+        {
+            return tfms;
+        }
+
+        // Inherit TargetFramework(s) from nearest ancestor Directory.Build.props / Directory.Packages.props if not declared locally
+        foreach (var propsPath in FindAncestorDirectoryProps(csprojPath))
+        {
+            try
+            {
+                var propsDoc = XDocument.Load(propsPath);
+                CollectTargetFrameworksFromDocument(propsDoc, tfms);
+                if (tfms.Count > 0)
+                {
+                    break;
+                }
+            }
+            catch
+            {
+                // Ignore unreadable props file
+            }
+        }
+        return tfms;
+    }
+
+    private static List<string> ReadPackageReferences(
+        IEnumerable<XDocument> docs,
+        string? selectedTargetFramework)
+    {
+        return docs
+            .SelectMany(d => d.Descendants())
+            .Where(e => e.Name.LocalName == "PackageReference" &&
+                        MatchesTargetFrameworkConditions(e, selectedTargetFramework))
+            .Select(e => e.Attribute("Include")?.Value)
+            .Where(v => !string.IsNullOrWhiteSpace(v))
+            .Cast<string>()
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(x => x, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
+    private static List<string> ReadProjectReferences(
+        IEnumerable<XDocument> docs,
+        string? selectedTargetFramework)
+    {
+        return docs
+            .SelectMany(d => d.Descendants())
+            .Where(e => e.Name.LocalName == "ProjectReference" &&
+                        !IsAnalyzerOnlyProjectReference(e) &&
+                        MatchesTargetFrameworkConditions(e, selectedTargetFramework))
+            .Select(e => e.Attribute("Include")?.Value)
+            .Where(v => !string.IsNullOrWhiteSpace(v))
+            .Cast<string>()
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
+    private static string? ReadLastProperty(
+        IEnumerable<XDocument> docs,
+        string propertyName,
+        string? selectedTargetFramework,
+        bool excludePropertyExpressions)
+    {
+        return docs
+            .SelectMany(d => d.Descendants())
+            .Where(e => e.Name.LocalName == propertyName &&
+                        MatchesTargetFrameworkConditions(e, selectedTargetFramework))
+            .Select(e => e.Value?.Trim())
+            .LastOrDefault(v => !string.IsNullOrWhiteSpace(v) &&
+                                (!excludePropertyExpressions || !v.Contains("$(", StringComparison.Ordinal)));
+    }
+
+    private static bool? ReadNullableBoolProperty(
+        IEnumerable<XDocument> docs,
+        string propertyName,
+        string? selectedTargetFramework)
+    {
+        var raw = ReadLastProperty(docs, propertyName, selectedTargetFramework, excludePropertyExpressions: false);
+        if (string.Equals(raw, "true", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+        if (string.Equals(raw, "false", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        return null;
+    }
+
     public static IReadOnlyList<string> ReadImportedProjectFiles(string csprojPath)
     {
         var imported = new List<string>();
@@ -192,49 +201,73 @@ internal static class CsprojMetadataReader
             : StringComparer.Ordinal;
         var visited = new HashSet<string>(comparer);
 
-        void Visit(string filePath, bool recordSelf, int depth)
-        {
-            if (depth > 16) return;
-            var fullPath = Path.GetFullPath(filePath);
-            if (!visited.Add(fullPath) || !File.Exists(fullPath)) return;
-            if (recordSelf)
-            {
-                imported.Add(fullPath);
-            }
-
-            XDocument doc;
-            try
-            {
-                doc = XDocument.Load(fullPath);
-            }
-            catch
-            {
-                return;
-            }
-
-            var dir = Path.GetDirectoryName(fullPath);
-            if (string.IsNullOrWhiteSpace(dir)) return;
-
-            foreach (var importEl in doc.Descendants().Where(e => e.Name.LocalName == "Import"))
-            {
-                var rawProj = importEl.Attribute("Project")?.Value?.Trim();
-                if (string.IsNullOrWhiteSpace(rawProj)) continue;
-
-                var expanded = rawProj.Replace("$(MSBuildThisFileDirectory)", dir + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
-                if (expanded.Contains("$(", StringComparison.Ordinal)) continue;
-
-                var normalized = expanded.Replace('\\', Path.DirectorySeparatorChar).Replace('/', Path.DirectorySeparatorChar);
-                var resolved = Path.IsPathRooted(normalized) ? normalized : Path.Combine(dir, normalized);
-                Visit(resolved, recordSelf: true, depth + 1);
-            }
-        }
-
-        Visit(csprojPath, recordSelf: false, 0);
+        VisitImportedProject(imported, visited, csprojPath, recordSelf: false, depth: 0);
         foreach (var buildPropsPath in FindEffectiveAncestorDirectoryBuildProps(csprojPath))
         {
-            Visit(buildPropsPath, recordSelf: false, 0);
+            VisitImportedProject(imported, visited, buildPropsPath, recordSelf: false, depth: 0);
         }
         return imported;
+    }
+
+    private static void VisitImportedProject(
+        List<string> imported,
+        HashSet<string> visited,
+        string filePath,
+        bool recordSelf,
+        int depth)
+    {
+        if (depth > 16) return;
+        var fullPath = Path.GetFullPath(filePath);
+        if (!visited.Add(fullPath) || !File.Exists(fullPath)) return;
+        if (recordSelf)
+        {
+            imported.Add(fullPath);
+        }
+
+        if (!TryLoadXDocument(fullPath, out var doc) || doc is null)
+        {
+            return;
+        }
+
+        var dir = Path.GetDirectoryName(fullPath);
+        if (string.IsNullOrWhiteSpace(dir)) return;
+
+        foreach (var importEl in doc.Descendants().Where(e => e.Name.LocalName == "Import"))
+        {
+            VisitImportElement(imported, visited, dir, importEl, depth);
+        }
+    }
+
+    private static void VisitImportElement(
+        List<string> imported,
+        HashSet<string> visited,
+        string dir,
+        XElement importEl,
+        int depth)
+    {
+        var rawProj = importEl.Attribute("Project")?.Value?.Trim();
+        if (string.IsNullOrWhiteSpace(rawProj)) return;
+
+        var expanded = rawProj.Replace("$(MSBuildThisFileDirectory)", dir + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+        if (expanded.Contains("$(", StringComparison.Ordinal)) return;
+
+        var normalized = expanded.Replace('\\', Path.DirectorySeparatorChar).Replace('/', Path.DirectorySeparatorChar);
+        var resolved = Path.IsPathRooted(normalized) ? normalized : Path.Combine(dir, normalized);
+        VisitImportedProject(imported, visited, resolved, recordSelf: true, depth + 1);
+    }
+
+    private static bool TryLoadXDocument(string path, out XDocument? document)
+    {
+        try
+        {
+            document = XDocument.Load(path);
+            return true;
+        }
+        catch
+        {
+            document = null;
+            return false;
+        }
     }
 
     private static List<string> FindEffectiveAncestorDirectoryBuildProps(string csprojPath)
@@ -513,49 +546,7 @@ internal static class CsprojMetadataReader
             var doc = XDocument.Load(fullCsproj);
             foreach (var el in doc.Descendants())
             {
-                if (el.Name.LocalName is not ("Compile" or "AdditionalFiles" or "EditorConfigFiles"))
-                {
-                    continue;
-                }
-
-                var include = el.Attribute("Include")?.Value;
-                if (string.IsNullOrWhiteSpace(include))
-                {
-                    continue;
-                }
-
-                foreach (var rawItem in include.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-                {
-                    if (rawItem.Contains("$(", StringComparison.Ordinal))
-                    {
-                        continue;
-                    }
-
-                    var normalizedItem = rawItem.Replace('\\', Path.DirectorySeparatorChar).Replace('/', Path.DirectorySeparatorChar);
-                    var wildcardIdx = normalizedItem.IndexOfAny(['*', '?']);
-                    if (wildcardIdx >= 0)
-                    {
-                        var prefix = normalizedItem[..wildcardIdx];
-                        var sepIdx = prefix.LastIndexOf(Path.DirectorySeparatorChar);
-                        var relDir = sepIdx >= 0 ? prefix[..sepIdx] : ".";
-                        var resolvedDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.Combine(csprojDir, relDir)));
-                        if (Directory.Exists(resolvedDir) &&
-                            !resolvedDir.Equals(normProjDir, cmp) &&
-                            !resolvedDir.StartsWith(normProjDir + Path.DirectorySeparatorChar, cmp))
-                        {
-                            externalDirs.Add(resolvedDir);
-                        }
-                    }
-                    else
-                    {
-                        var resolvedFile = Path.GetFullPath(Path.Combine(csprojDir, normalizedItem));
-                        if (File.Exists(resolvedFile) &&
-                            !resolvedFile.StartsWith(normProjDir + Path.DirectorySeparatorChar, cmp))
-                        {
-                            externalFiles.Add(resolvedFile);
-                        }
-                    }
-                }
+                CollectLinkedCompileElement(el, csprojDir, normProjDir, cmp, externalFiles, externalDirs);
             }
         }
         catch
@@ -564,6 +555,70 @@ internal static class CsprojMetadataReader
         }
 
         return (externalFiles, externalDirs);
+    }
+
+    private static void CollectLinkedCompileElement(
+        XElement el,
+        string csprojDir,
+        string normProjDir,
+        StringComparison cmp,
+        List<string> externalFiles,
+        List<string> externalDirs)
+    {
+        if (el.Name.LocalName is not ("Compile" or "AdditionalFiles" or "EditorConfigFiles"))
+        {
+            return;
+        }
+
+        var include = el.Attribute("Include")?.Value;
+        if (string.IsNullOrWhiteSpace(include))
+        {
+            return;
+        }
+
+        foreach (var rawItem in include.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            CollectLinkedCompileItem(rawItem, csprojDir, normProjDir, cmp, externalFiles, externalDirs);
+        }
+    }
+
+    private static void CollectLinkedCompileItem(
+        string rawItem,
+        string csprojDir,
+        string normProjDir,
+        StringComparison cmp,
+        List<string> externalFiles,
+        List<string> externalDirs)
+    {
+        if (rawItem.Contains("$(", StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        var normalizedItem = rawItem.Replace('\\', Path.DirectorySeparatorChar).Replace('/', Path.DirectorySeparatorChar);
+        var wildcardIdx = normalizedItem.IndexOfAny(['*', '?']);
+        if (wildcardIdx >= 0)
+        {
+            var prefix = normalizedItem[..wildcardIdx];
+            var sepIdx = prefix.LastIndexOf(Path.DirectorySeparatorChar);
+            var relDir = sepIdx >= 0 ? prefix[..sepIdx] : ".";
+            var resolvedDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.Combine(csprojDir, relDir)));
+            if (Directory.Exists(resolvedDir) &&
+                !resolvedDir.Equals(normProjDir, cmp) &&
+                !resolvedDir.StartsWith(normProjDir + Path.DirectorySeparatorChar, cmp))
+            {
+                externalDirs.Add(resolvedDir);
+            }
+        }
+        else
+        {
+            var resolvedFile = Path.GetFullPath(Path.Combine(csprojDir, normalizedItem));
+            if (File.Exists(resolvedFile) &&
+                !resolvedFile.StartsWith(normProjDir + Path.DirectorySeparatorChar, cmp))
+            {
+                externalFiles.Add(resolvedFile);
+            }
+        }
     }
 
     private static void CollectTargetFrameworksFromDocument(XDocument doc, List<string> tfms)
@@ -599,6 +654,24 @@ internal static class CsprojMetadataReader
     {
         var candidates = meta?.TargetFrameworks ?? [];
 
+        var suffixTfm = DetectTargetFrameworkFromProjectName(project, candidates);
+        if (suffixTfm is not null)
+        {
+            return suffixTfm;
+        }
+
+        var outputTfm = TryDetectTargetFrameworkFromOutputPath(project, candidates);
+        if (outputTfm is not null)
+        {
+            return outputTfm;
+        }
+
+        var symbolTfm = TryDetectTargetFrameworkFromPreprocessorSymbols(project, candidates);
+        return symbolTfm ?? meta?.TargetFramework;
+    }
+
+    private static string? DetectTargetFrameworkFromProjectName(Project project, IReadOnlyList<string> candidates)
+    {
         // 1. Check Roslyn multi-targeted name suffix: "ProjectName (net8.0)"
         var openParen = project.Name.LastIndexOf('(');
         var closeParen = project.Name.LastIndexOf(')');
@@ -610,35 +683,45 @@ internal static class CsprojMetadataReader
                 return inside;
             }
         }
+        return null;
+    }
 
+    private static string? TryDetectTargetFrameworkFromOutputPath(Project project, IReadOnlyList<string> candidates)
+    {
         // 2. Check OutputFilePath path segments
-        if (!string.IsNullOrWhiteSpace(project.OutputFilePath) && candidates.Count > 0)
+        if (string.IsNullOrWhiteSpace(project.OutputFilePath) || candidates.Count == 0)
         {
-            var segments = project.OutputFilePath.Split(['/', '\\'], StringSplitOptions.RemoveEmptyEntries);
-            foreach (var tfm in candidates)
+            return null;
+        }
+        var segments = project.OutputFilePath.Split(['/', '\\'], StringSplitOptions.RemoveEmptyEntries);
+        foreach (var tfm in candidates)
+        {
+            if (segments.Any(s => s.Equals(tfm, StringComparison.OrdinalIgnoreCase)))
             {
-                if (segments.Any(s => s.Equals(tfm, StringComparison.OrdinalIgnoreCase)))
-                {
-                    return tfm;
-                }
+                return tfm;
             }
         }
+        return null;
+    }
 
+    private static string? TryDetectTargetFrameworkFromPreprocessorSymbols(Project project, IReadOnlyList<string> candidates)
+    {
         // 3. Check preprocessor symbols (e.g. NET10_0 -> net10.0)
-        if (project.ParseOptions?.PreprocessorSymbolNames is { } symbols && candidates.Count > 0)
+        var symbols = project.ParseOptions?.PreprocessorSymbolNames;
+        if (symbols is null || candidates.Count == 0)
         {
-            var symbolSet = symbols.ToHashSet(StringComparer.OrdinalIgnoreCase);
-            foreach (var tfm in candidates)
+            return null;
+        }
+        var symbolSet = symbols.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var tfm in candidates)
+        {
+            var expectedSymbol = tfm.Replace('.', '_').Replace('-', '_').ToUpperInvariant();
+            if (symbolSet.Contains(expectedSymbol))
             {
-                var expectedSymbol = tfm.Replace('.', '_').Replace('-', '_').ToUpperInvariant();
-                if (symbolSet.Contains(expectedSymbol))
-                {
-                    return tfm;
-                }
+                return tfm;
             }
         }
-
-        return meta?.TargetFramework;
+        return null;
     }
 
     public static string NormalizeProjectName(string rawName, string? detectedTfm)
@@ -687,31 +770,44 @@ internal static class CsprojMetadataReader
             return true;
         }
 
-        if (IsInTestsDirectory(projectFilePath) && !IsInSrcDirectory(projectFilePath) &&
-            (normalizedProjectName.EndsWith("Test", StringComparison.OrdinalIgnoreCase) ||
-             normalizedProjectName.EndsWith("Tests", StringComparison.OrdinalIgnoreCase) ||
-             normalizedProjectName.Contains("TestApp", StringComparison.OrdinalIgnoreCase) ||
-             normalizedProjectName.Contains("AotTest", StringComparison.OrdinalIgnoreCase)))
+        if (IsTestProjectByPathOrName(normalizedProjectName, projectFilePath))
         {
             return true;
         }
 
         if (projectFilePath is not null && metadataByPath.TryGetValue(projectFilePath, out var meta))
         {
-            if (meta.IsTestProject)
-            {
-                return true;
-            }
-            return meta.PackageReferences.Any(pkg =>
-                pkg.StartsWith("xunit", StringComparison.OrdinalIgnoreCase) ||
-                pkg.StartsWith("NUnit", StringComparison.OrdinalIgnoreCase) ||
-                pkg.StartsWith("MSTest", StringComparison.OrdinalIgnoreCase) ||
-                pkg.Equals("TUnit", StringComparison.OrdinalIgnoreCase) ||
-                pkg.StartsWith("TUnit.", StringComparison.OrdinalIgnoreCase) ||
-                pkg.Equals("Microsoft.NET.Test.Sdk", StringComparison.OrdinalIgnoreCase));
+            return IsTestProjectMetadata(meta);
         }
 
         return false;
+    }
+
+    private static bool IsTestProjectByPathOrName(string normalizedProjectName, string? projectFilePath)
+    {
+        if (!IsInTestsDirectory(projectFilePath) || IsInSrcDirectory(projectFilePath))
+        {
+            return false;
+        }
+        return normalizedProjectName.EndsWith("Test", StringComparison.OrdinalIgnoreCase) ||
+               normalizedProjectName.EndsWith("Tests", StringComparison.OrdinalIgnoreCase) ||
+               normalizedProjectName.Contains("TestApp", StringComparison.OrdinalIgnoreCase) ||
+               normalizedProjectName.Contains("AotTest", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsTestProjectMetadata(CsprojMetadata meta)
+    {
+        if (meta.IsTestProject)
+        {
+            return true;
+        }
+        return meta.PackageReferences.Any(pkg =>
+            pkg.StartsWith("xunit", StringComparison.OrdinalIgnoreCase) ||
+            pkg.StartsWith("NUnit", StringComparison.OrdinalIgnoreCase) ||
+            pkg.StartsWith("MSTest", StringComparison.OrdinalIgnoreCase) ||
+            pkg.Equals("TUnit", StringComparison.OrdinalIgnoreCase) ||
+            pkg.StartsWith("TUnit.", StringComparison.OrdinalIgnoreCase) ||
+            pkg.Equals("Microsoft.NET.Test.Sdk", StringComparison.OrdinalIgnoreCase));
     }
 
     internal static bool MatchesTargetFrameworkConditions(XElement element, string? selectedTargetFramework)
@@ -824,21 +920,11 @@ internal static class CsprojMetadataReader
             if (c == '(') { depth++; continue; }
             if (c == ')') { if (depth > 0) depth--; continue; }
 
-            if (depth == 0 &&
-                i > 0 &&
-                i + op.Length < expr.Length &&
-                expr.AsSpan(i, op.Length).Equals(op.AsSpan(), StringComparison.OrdinalIgnoreCase))
+            if (depth == 0 && TryMatchLogicalOperatorAt(expr, op, i))
             {
-                var before = expr[i - 1];
-                var after = expr[i + op.Length];
-                var validBefore = char.IsWhiteSpace(before) || before == ')';
-                var validAfter = char.IsWhiteSpace(after) || after == '(' || after == '!' || after == '\'';
-                if (validBefore && validAfter)
-                {
-                    parts.Add(expr[lastSplit..i].Trim());
-                    i += op.Length - 1;
-                    lastSplit = i + 1;
-                }
+                parts.Add(expr[lastSplit..i].Trim());
+                i += op.Length - 1;
+                lastSplit = i + 1;
             }
         }
 
@@ -847,6 +933,22 @@ internal static class CsprojMetadataReader
             parts.Add(expr[lastSplit..].Trim());
         }
         return parts;
+    }
+
+    private static bool TryMatchLogicalOperatorAt(string expr, string op, int i)
+    {
+        if (i <= 0 ||
+            i + op.Length >= expr.Length ||
+            !expr.AsSpan(i, op.Length).Equals(op.AsSpan(), StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        var before = expr[i - 1];
+        var after = expr[i + op.Length];
+        var validBefore = char.IsWhiteSpace(before) || before == ')';
+        var validAfter = char.IsWhiteSpace(after) || after == '(' || after == '!' || after == '\'';
+        return validBefore && validAfter;
     }
 
     private static bool EvaluateSingleConditionTerm(string term, string? tfm)
@@ -866,16 +968,7 @@ internal static class CsprojMetadataReader
         // Literal constant equality/inequality without MSBuild properties (e.g. 'true' == 'false')
         if (!term.Contains("$(", StringComparison.Ordinal))
         {
-            var literalEq = System.Text.RegularExpressions.Regex.Match(
-                term,
-                @"^'([^']*)'\s*(==|!=)\s*'([^']*)'$",
-                System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-            if (literalEq.Success)
-            {
-                var eq = string.Equals(literalEq.Groups[1].Value, literalEq.Groups[3].Value, StringComparison.OrdinalIgnoreCase);
-                return literalEq.Groups[2].Value == "==" ? eq : !eq;
-            }
-            return true;
+            return EvaluateLiteralConditionTerm(term);
         }
 
         if (string.IsNullOrWhiteSpace(tfm) || !term.Contains("TargetFramework", StringComparison.OrdinalIgnoreCase))
@@ -883,6 +976,29 @@ internal static class CsprojMetadataReader
             return true;
         }
 
+        var result = EvaluateTargetFrameworkEquality(term, tfm)
+            ?? EvaluateTargetFrameworkIdentifierEquality(term, tfm)
+            ?? EvaluateTargetFrameworkStartsWith(term, tfm)
+            ?? EvaluateTargetFrameworkCompatibility(term, tfm);
+        return result ?? true;
+    }
+
+    private static bool EvaluateLiteralConditionTerm(string term)
+    {
+        var literalEq = System.Text.RegularExpressions.Regex.Match(
+            term,
+            @"^'([^']*)'\s*(==|!=)\s*'([^']*)'$",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        if (literalEq.Success)
+        {
+            var eq = string.Equals(literalEq.Groups[1].Value, literalEq.Groups[3].Value, StringComparison.OrdinalIgnoreCase);
+            return literalEq.Groups[2].Value == "==" ? eq : !eq;
+        }
+        return true;
+    }
+
+    private static bool? EvaluateTargetFrameworkEquality(string term, string tfm)
+    {
         var eqMatch = System.Text.RegularExpressions.Regex.Match(
             term,
             @"^'?\$\(TargetFramework\)'?\s*(==|!=)\s*'([^']*)'$",
@@ -902,7 +1018,11 @@ internal static class CsprojMetadataReader
             var eq = string.Equals(tfm, revEqMatch.Groups[1].Value, StringComparison.OrdinalIgnoreCase);
             return revEqMatch.Groups[2].Value == "==" ? eq : !eq;
         }
+        return null;
+    }
 
+    private static bool? EvaluateTargetFrameworkIdentifierEquality(string term, string tfm)
+    {
         var idMatch = System.Text.RegularExpressions.Regex.Match(
             term,
             @"^'?\$\(TargetFrameworkIdentifier\)'?\s*(==|!=)\s*'([^']*)'$",
@@ -922,41 +1042,47 @@ internal static class CsprojMetadataReader
             var eq = string.Equals(revTfmId, revIdMatch.Groups[1].Value, StringComparison.OrdinalIgnoreCase);
             return revIdMatch.Groups[2].Value == "==" ? eq : !eq;
         }
+        return null;
+    }
 
+    private static bool? EvaluateTargetFrameworkStartsWith(string term, string tfm)
+    {
         var swMatch = System.Text.RegularExpressions.Regex.Match(
             term,
             @"^(!)?\s*'?\$\(TargetFramework\.StartsWith\('([^']+)'\)\)'?(?:\s*(==|!=)\s*'?(true|false)'?)?$",
             System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-        if (swMatch.Success)
+        if (!swMatch.Success)
         {
-            var result = tfm.StartsWith(swMatch.Groups[2].Value, StringComparison.OrdinalIgnoreCase);
-            if (swMatch.Groups[1].Success) result = !result;
-            if (swMatch.Groups[3].Success)
-            {
-                var expected = swMatch.Groups[4].Value.Equals("true", StringComparison.OrdinalIgnoreCase);
-                result = swMatch.Groups[3].Value == "==" ? result == expected : result != expected;
-            }
-            return result;
+            return null;
         }
+        var result = tfm.StartsWith(swMatch.Groups[2].Value, StringComparison.OrdinalIgnoreCase);
+        if (swMatch.Groups[1].Success) result = !result;
+        if (swMatch.Groups[3].Success)
+        {
+            var expected = swMatch.Groups[4].Value.Equals("true", StringComparison.OrdinalIgnoreCase);
+            result = swMatch.Groups[3].Value == "==" ? result == expected : result != expected;
+        }
+        return result;
+    }
 
+    private static bool? EvaluateTargetFrameworkCompatibility(string term, string tfm)
+    {
         var compatMatch = System.Text.RegularExpressions.Regex.Match(
             term,
             @"^(!)?\s*'?\$\(\[MSBuild\]::IsTargetFrameworkCompatible\('?\$\(TargetFramework\)'?\s*,\s*'([^']+)'\)\)'?(?:\s*(==|!=)\s*'?(true|false)'?)?$",
             System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-        if (compatMatch.Success)
+        if (!compatMatch.Success)
         {
-            var result = IsTfmCompatible(tfm, compatMatch.Groups[2].Value);
-            if (compatMatch.Groups[1].Success) result = !result;
-            if (compatMatch.Groups[3].Success)
-            {
-                var expected = compatMatch.Groups[4].Value.Equals("true", StringComparison.OrdinalIgnoreCase);
-                result = compatMatch.Groups[3].Value == "==" ? result == expected : result != expected;
-            }
-            return result;
+            return null;
         }
-
-        // Unrecognized condition syntax: conservatively keep the reference
-        return true;
+        var result = IsTfmCompatible(tfm, compatMatch.Groups[2].Value);
+        if (compatMatch.Groups[1].Success) result = !result;
+        if (compatMatch.Groups[3].Success)
+        {
+            var expected = compatMatch.Groups[4].Value.Equals("true", StringComparison.OrdinalIgnoreCase);
+            result = compatMatch.Groups[3].Value == "==" ? result == expected : result != expected;
+        }
+        return result;
     }
 
     private static string? GetTargetFrameworkIdentifier(string tfm)
@@ -1085,7 +1211,16 @@ internal static class CsprojMetadataReader
         HashSet<string> directTestProjects)
     {
         var testSupport = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        CollectExplicitTestSupportProjects(allProjects, directTestProjects, testSupport);
+        ExpandReferencedTestSupportProjects(allProjects, directTestProjects, testSupport);
+        return testSupport;
+    }
 
+    private static void CollectExplicitTestSupportProjects(
+        IReadOnlyList<(string NormalizedName, string? FilePath, IReadOnlyList<string> ProjectReferences)> allProjects,
+        HashSet<string> directTestProjects,
+        HashSet<string> testSupport)
+    {
         foreach (var proj in allProjects)
         {
             if (directTestProjects.Contains(proj.NormalizedName) ||
@@ -1103,9 +1238,15 @@ internal static class CsprojMetadataReader
                 testSupport.Add(proj.NormalizedName);
             }
         }
+    }
 
-        // Fixed-point check: a helper library located under a tests/ or test/ folder (or referencing a test framework/helper)
-        // that is referenced by >= 1 test/test-support project and 0 production projects is a test-support project.
+    // Fixed-point check: a helper library located under a tests/ or test/ folder (or referencing a test framework/helper)
+    // that is referenced by >= 1 test/test-support project and 0 production projects is a test-support project.
+    private static void ExpandReferencedTestSupportProjects(
+        IReadOnlyList<(string NormalizedName, string? FilePath, IReadOnlyList<string> ProjectReferences)> allProjects,
+        HashSet<string> directTestProjects,
+        HashSet<string> testSupport)
+    {
         var changed = true;
         while (changed)
         {
@@ -1115,33 +1256,52 @@ internal static class CsprojMetadataReader
 
             var referencedByTest = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var referencedByProd = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            CollectProjectReferenceFlags(allProjects, testOrSupport, referencedByTest, referencedByProd);
 
-            foreach (var proj in allProjects)
+            if (AddTestOnlySupportProjects(allProjects, testOrSupport, referencedByTest, referencedByProd, testSupport))
             {
-                var isTestSide = testOrSupport.Contains(proj.NormalizedName);
-                foreach (var target in proj.ProjectReferences)
-                {
-                    if (isTestSide) referencedByTest.Add(target);
-                    else referencedByProd.Add(target);
-                }
-            }
-
-            foreach (var proj in allProjects)
-            {
-                if (testOrSupport.Contains(proj.NormalizedName)) continue;
-                if (referencedByTest.Contains(proj.NormalizedName) &&
-                    !referencedByProd.Contains(proj.NormalizedName) &&
-                    IsInTestsDirectory(proj.FilePath))
-                {
-                    if (testSupport.Add(proj.NormalizedName))
-                    {
-                        changed = true;
-                    }
-                }
+                changed = true;
             }
         }
+    }
 
-        return testSupport;
+    private static void CollectProjectReferenceFlags(
+        IReadOnlyList<(string NormalizedName, string? FilePath, IReadOnlyList<string> ProjectReferences)> allProjects,
+        HashSet<string> testOrSupport,
+        HashSet<string> referencedByTest,
+        HashSet<string> referencedByProd)
+    {
+        foreach (var proj in allProjects)
+        {
+            var isTestSide = testOrSupport.Contains(proj.NormalizedName);
+            foreach (var target in proj.ProjectReferences)
+            {
+                if (isTestSide) referencedByTest.Add(target);
+                else referencedByProd.Add(target);
+            }
+        }
+    }
+
+    private static bool AddTestOnlySupportProjects(
+        IReadOnlyList<(string NormalizedName, string? FilePath, IReadOnlyList<string> ProjectReferences)> allProjects,
+        HashSet<string> testOrSupport,
+        HashSet<string> referencedByTest,
+        HashSet<string> referencedByProd,
+        HashSet<string> testSupport)
+    {
+        var added = false;
+        foreach (var proj in allProjects)
+        {
+            if (testOrSupport.Contains(proj.NormalizedName)) continue;
+            if (referencedByTest.Contains(proj.NormalizedName) &&
+                !referencedByProd.Contains(proj.NormalizedName) &&
+                IsInTestsDirectory(proj.FilePath) &&
+                testSupport.Add(proj.NormalizedName))
+            {
+                added = true;
+            }
+        }
+        return added;
     }
 
     public static bool IsReusableLibraryProject(
@@ -1155,40 +1315,48 @@ internal static class CsprojMetadataReader
             return false;
         }
 
-        if (meta is not null)
+        if (meta is not null && IsPackableLibraryMetadata(meta))
         {
-            // An explicit per-project <GeneratePackageOnBuild>true</GeneratePackageOnBuild> opts the library
-            // into NuGet packaging even when an ancestor Directory.Build.props defaults <IsPackable>false</IsPackable>.
-            if (meta.LocalGeneratePackageOnBuild && meta.LocalIsPackable != false)
-            {
-                return true;
-            }
-
-            if (meta.IsPackable != false &&
-                (meta.IsPackable == true ||
-                 meta.GeneratePackageOnBuild ||
-                 !string.IsNullOrWhiteSpace(meta.PackageId) ||
-                 !string.IsNullOrWhiteSpace(meta.PackageTags)))
-            {
-                return true;
-            }
+            return true;
         }
 
-        if (!string.IsNullOrWhiteSpace(relativeProjectPath))
+        if (IsExternalOrVendorProjectPath(relativeProjectPath))
         {
-            var normRel = relativeProjectPath.Replace('\\', '/');
-            if (normRel.StartsWith("../", StringComparison.Ordinal) ||
-                normRel.StartsWith("vendor/", StringComparison.OrdinalIgnoreCase) ||
-                normRel.Contains("/vendor/", StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
+            return true;
         }
 
         return normalizedProjectName.EndsWith(".Abstractions", StringComparison.OrdinalIgnoreCase) ||
                normalizedProjectName.EndsWith(".Contracts", StringComparison.OrdinalIgnoreCase) ||
                normalizedProjectName.EndsWith(".Sdk", StringComparison.OrdinalIgnoreCase) ||
                normalizedProjectName.EndsWith(".Primitives", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsPackableLibraryMetadata(CsprojMetadata meta)
+    {
+        // An explicit per-project <GeneratePackageOnBuild>true</GeneratePackageOnBuild> opts the library
+        // into NuGet packaging even when an ancestor Directory.Build.props defaults <IsPackable>false</IsPackable>.
+        if (meta.LocalGeneratePackageOnBuild && meta.LocalIsPackable != false)
+        {
+            return true;
+        }
+
+        return meta.IsPackable != false &&
+               (meta.IsPackable == true ||
+                meta.GeneratePackageOnBuild ||
+                !string.IsNullOrWhiteSpace(meta.PackageId) ||
+                !string.IsNullOrWhiteSpace(meta.PackageTags));
+    }
+
+    private static bool IsExternalOrVendorProjectPath(string? relativeProjectPath)
+    {
+        if (string.IsNullOrWhiteSpace(relativeProjectPath))
+        {
+            return false;
+        }
+        var normRel = relativeProjectPath.Replace('\\', '/');
+        return normRel.StartsWith("../", StringComparison.Ordinal) ||
+               normRel.StartsWith("vendor/", StringComparison.OrdinalIgnoreCase) ||
+               normRel.Contains("/vendor/", StringComparison.OrdinalIgnoreCase);
     }
 
     public static bool IsAuxiliaryProject(
@@ -1217,52 +1385,68 @@ internal static class CsprojMetadataReader
             return false;
         }
 
-        string relPath;
-        try
-        {
-            relPath = !string.IsNullOrWhiteSpace(rootDir)
-                ? Path.GetRelativePath(rootDir, projectFilePath).Replace('\\', '/')
-                : projectFilePath.Replace('\\', '/');
-        }
-        catch
-        {
-            relPath = projectFilePath.Replace('\\', '/');
-        }
-
+        var relPath = ResolveRelativeProjectPath(projectFilePath, rootDir);
         // Projects outside rootDir (e.g. ../DreamSolution/src/Dream) are external references, never auxiliary.
         if (relPath.StartsWith("../", StringComparison.Ordinal))
         {
             return false;
         }
 
+        return IsAuxiliaryProjectPath(relPath);
+    }
+
+    private static string ResolveRelativeProjectPath(string projectFilePath, string? rootDir)
+    {
+        try
+        {
+            return !string.IsNullOrWhiteSpace(rootDir)
+                ? Path.GetRelativePath(rootDir, projectFilePath).Replace('\\', '/')
+                : projectFilePath.Replace('\\', '/');
+        }
+        catch
+        {
+            return projectFilePath.Replace('\\', '/');
+        }
+    }
+
+    private static bool IsAuxiliaryProjectPath(string relPath)
+    {
         var inSrc = IsInSrcDirectory(relPath);
         var segments = relPath.Split('/', StringSplitOptions.RemoveEmptyEntries);
         // Check directory segments (exclude the .csproj filename itself)
         for (var i = 0; i < segments.Length - 1; i++)
         {
-            var seg = segments[i];
-            if (seg.Equals("benchmarks", StringComparison.OrdinalIgnoreCase) ||
-                seg.Equals("benchmark", StringComparison.OrdinalIgnoreCase) ||
-                seg.Equals("_build", StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-            if (!inSrc &&
-                (seg.Equals("sandbox", StringComparison.OrdinalIgnoreCase) ||
-                 seg.Equals("sandboxes", StringComparison.OrdinalIgnoreCase) ||
-                 seg.Equals("samples", StringComparison.OrdinalIgnoreCase) ||
-                 seg.Equals("sample", StringComparison.OrdinalIgnoreCase) ||
-                 seg.Equals("examples", StringComparison.OrdinalIgnoreCase) ||
-                 seg.Equals("example", StringComparison.OrdinalIgnoreCase) ||
-                 seg.Equals("build", StringComparison.OrdinalIgnoreCase) ||
-                 seg.Equals("tests", StringComparison.OrdinalIgnoreCase) ||
-                 seg.Equals("test", StringComparison.OrdinalIgnoreCase)))
+            if (IsAuxiliaryDirectorySegment(segments[i], inSrc))
             {
                 return true;
             }
         }
-
         return false;
+    }
+
+    private static bool IsAuxiliaryDirectorySegment(string segment, bool inSrc)
+    {
+        if (segment.Equals("benchmarks", StringComparison.OrdinalIgnoreCase) ||
+            segment.Equals("benchmark", StringComparison.OrdinalIgnoreCase) ||
+            segment.Equals("_build", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (inSrc)
+        {
+            return false;
+        }
+
+        return segment.Equals("sandbox", StringComparison.OrdinalIgnoreCase) ||
+               segment.Equals("sandboxes", StringComparison.OrdinalIgnoreCase) ||
+               segment.Equals("samples", StringComparison.OrdinalIgnoreCase) ||
+               segment.Equals("sample", StringComparison.OrdinalIgnoreCase) ||
+               segment.Equals("examples", StringComparison.OrdinalIgnoreCase) ||
+               segment.Equals("example", StringComparison.OrdinalIgnoreCase) ||
+               segment.Equals("build", StringComparison.OrdinalIgnoreCase) ||
+               segment.Equals("tests", StringComparison.OrdinalIgnoreCase) ||
+               segment.Equals("test", StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool IsInSrcDirectory(string? filePath)

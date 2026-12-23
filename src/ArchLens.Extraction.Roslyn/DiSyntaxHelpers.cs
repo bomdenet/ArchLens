@@ -159,46 +159,58 @@ internal static class DiSyntaxHelpers
                 continue;
             }
 
-            void AddType(ITypeSymbol t)
-            {
-                if (t is INamedTypeSymbol nt)
-                {
-                    var constructed = SymbolDependencyExtractor.GetConstructedTypeId(nt);
-                    if (!string.IsNullOrWhiteSpace(constructed) && seen.Add(constructed))
-                    {
-                        supplied.Add(constructed);
-                    }
-                    var raw = SymbolDependencyExtractor.GetTypeId(nt);
-                    if (!string.IsNullOrWhiteSpace(raw) && seen.Add(raw))
-                    {
-                        supplied.Add(raw);
-                    }
-                }
-                else
-                {
-                    var display = t.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)
-                        .Replace("global::", string.Empty, StringComparison.Ordinal);
-                    if (!string.IsNullOrWhiteSpace(display) && seen.Add(display))
-                    {
-                        supplied.Add(display);
-                    }
-                }
-            }
-
-            AddType(argType);
-            if (argType is INamedTypeSymbol named)
-            {
-                foreach (var iface in named.AllInterfaces)
-                {
-                    AddType(iface);
-                }
-                for (var bt = named.BaseType; bt is not null && bt.SpecialType != SpecialType.System_Object; bt = bt.BaseType)
-                {
-                    AddType(bt);
-                }
-            }
+            AddTypeAndRelatedTypes(argType, supplied, seen);
         }
 
         return supplied;
+    }
+
+    private static void AddTypeAndRelatedTypes(
+        ITypeSymbol argType,
+        List<string> supplied,
+        HashSet<string> seen)
+    {
+        AddTypeSymbol(argType, supplied, seen);
+        if (argType is INamedTypeSymbol named)
+        {
+            foreach (var iface in named.AllInterfaces)
+            {
+                AddTypeSymbol(iface, supplied, seen);
+            }
+            for (var bt = named.BaseType; bt is not null && bt.SpecialType != SpecialType.System_Object; bt = bt.BaseType)
+            {
+                AddTypeSymbol(bt, supplied, seen);
+            }
+        }
+    }
+
+    private static void AddTypeSymbol(ITypeSymbol t, List<string> supplied, HashSet<string> seen)
+    {
+        if (t is INamedTypeSymbol nt)
+        {
+            AddNamedTypeIds(nt, supplied, seen);
+            return;
+        }
+
+        var display = t.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)
+            .Replace("global::", string.Empty, StringComparison.Ordinal);
+        if (!string.IsNullOrWhiteSpace(display) && seen.Add(display))
+        {
+            supplied.Add(display);
+        }
+    }
+
+    private static void AddNamedTypeIds(INamedTypeSymbol nt, List<string> supplied, HashSet<string> seen)
+    {
+        var constructed = SymbolDependencyExtractor.GetConstructedTypeId(nt);
+        if (!string.IsNullOrWhiteSpace(constructed) && seen.Add(constructed))
+        {
+            supplied.Add(constructed);
+        }
+        var raw = SymbolDependencyExtractor.GetTypeId(nt);
+        if (!string.IsNullOrWhiteSpace(raw) && seen.Add(raw))
+        {
+            supplied.Add(raw);
+        }
     }
 }

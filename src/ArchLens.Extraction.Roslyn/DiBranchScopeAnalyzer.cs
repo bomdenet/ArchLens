@@ -13,86 +13,94 @@ internal static class DiBranchScopeAnalyzer
     {
         for (SyntaxNode? cur = node.Parent; cur is not null; cur = cur.Parent)
         {
-            switch (cur)
+            if (IsUnreachableBranchAtAncestor(cur, node, semanticModel))
             {
-                case ElseClauseSyntax elseClause when elseClause.Parent is IfStatementSyntax parentIf:
-                {
-                    var c = semanticModel.GetConstantValue(parentIf.Condition);
-                    if (c.HasValue && c.Value is bool b && b)
-                    {
-                        return true;
-                    }
-                    break;
-                }
-                case IfStatementSyntax ifStmt when node.SpanStart >= ifStmt.Statement.SpanStart && node.SpanStart <= ifStmt.Statement.Span.End:
-                {
-                    var c = semanticModel.GetConstantValue(ifStmt.Condition);
-                    if (c.HasValue && c.Value is bool b && !b)
-                    {
-                        return true;
-                    }
-                    break;
-                }
-                case ConditionalExpressionSyntax cond:
-                {
-                    var c = semanticModel.GetConstantValue(cond.Condition);
-                    if (c.HasValue && c.Value is bool b)
-                    {
-                        var inTrue = node.SpanStart >= cond.WhenTrue.SpanStart && node.SpanStart <= cond.WhenTrue.Span.End;
-                        if ((inTrue && !b) || (!inTrue && b))
-                        {
-                            return true;
-                        }
-                    }
-                    break;
-                }
+                return true;
             }
         }
         return false;
     }
 
+    private static bool IsUnreachableBranchAtAncestor(SyntaxNode cur, SyntaxNode node, SemanticModel semanticModel) =>
+        cur switch
+        {
+            ElseClauseSyntax elseClause when elseClause.Parent is IfStatementSyntax parentIf
+                => HasConstantBoolValue(parentIf.Condition, semanticModel, expected: true),
+            IfStatementSyntax ifStmt when IsNodeInSpan(node, ifStmt.Statement)
+                => HasConstantBoolValue(ifStmt.Condition, semanticModel, expected: false),
+            ConditionalExpressionSyntax cond => IsInUnreachableConditionalBranch(cond, node, semanticModel),
+            _ => false
+        };
+
+    private static bool HasConstantBoolValue(ExpressionSyntax condition, SemanticModel semanticModel, bool expected)
+    {
+        var c = semanticModel.GetConstantValue(condition);
+        return c.HasValue && c.Value is bool b && b == expected;
+    }
+
+    private static bool IsNodeInSpan(SyntaxNode node, SyntaxNode span)
+    {
+        var start = node.SpanStart;
+        return start >= span.SpanStart && start <= span.Span.End;
+    }
+
+    private static bool IsInUnreachableConditionalBranch(
+        ConditionalExpressionSyntax cond,
+        SyntaxNode node,
+        SemanticModel semanticModel)
+    {
+        var c = semanticModel.GetConstantValue(cond.Condition);
+        if (!c.HasValue || c.Value is not bool b)
+        {
+            return false;
+        }
+        var inTrue = IsNodeInSpan(node, cond.WhenTrue);
+        return inTrue ? !b : b;
+    }
+
     internal static string GetBranchScopeKey(string filePath, string rootDir, SyntaxNode node)
     {
-        var relativePath = filePath;
-        if (!string.IsNullOrWhiteSpace(rootDir) && !string.IsNullOrWhiteSpace(filePath))
-        {
-            try
-            {
-                relativePath = Path.GetRelativePath(rootDir, filePath).Replace('\\', '/');
-            }
-            catch
-            {
-                relativePath = filePath.Replace('\\', '/');
-            }
-        }
-
+        var relativePath = NormalizeRelativePath(filePath, rootDir);
         var segments = new List<string>();
         for (SyntaxNode? cur = node; cur is not null; cur = cur.Parent)
         {
-            switch (cur)
+            var segment = GetBranchSegment(cur, node);
+            if (segment is not null)
             {
-                case ElseClauseSyntax elseClause:
-                    segments.Add($"if:{elseClause.Parent?.SpanStart ?? elseClause.SpanStart}:E");
-                    break;
-                case IfStatementSyntax ifStmt when node.SpanStart >= ifStmt.Statement.SpanStart && node.SpanStart <= ifStmt.Statement.Span.End:
-                    segments.Add($"if:{ifStmt.SpanStart}:T");
-                    break;
-                case SwitchSectionSyntax swSec:
-                    segments.Add($"sw:{swSec.SpanStart}");
-                    break;
-                case SwitchExpressionArmSyntax swArm:
-                    segments.Add($"swa:{swArm.SpanStart}");
-                    break;
-                case ConditionalExpressionSyntax cond:
-                    var side = node.SpanStart >= cond.WhenTrue.SpanStart && node.SpanStart <= cond.WhenTrue.Span.End ? "T" : "F";
-                    segments.Add($"cond:{cond.SpanStart}:{side}");
-                    break;
+                segments.Add(segment);
             }
         }
 
         segments.Reverse();
         return segments.Count == 0 ? relativePath : $"{relativePath}|{string.Join("/", segments)}";
     }
+
+    private static string NormalizeRelativePath(string filePath, string rootDir)
+    {
+        if (string.IsNullOrWhiteSpace(rootDir) || string.IsNullOrWhiteSpace(filePath))
+        {
+            return filePath;
+        }
+
+        try
+        {
+            return Path.GetRelativePath(rootDir, filePath).Replace('\\', '/');
+        }
+        catch
+        {
+            return filePath.Replace('\\', '/');
+        }
+    }
+
+    private static string? GetBranchSegment(SyntaxNode cur, SyntaxNode node) => cur switch
+    {
+        ElseClauseSyntax elseClause => $"if:{elseClause.Parent?.SpanStart ?? elseClause.SpanStart}:E",
+        IfStatementSyntax ifStmt when IsNodeInSpan(node, ifStmt.Statement) => $"if:{ifStmt.SpanStart}:T",
+        SwitchSectionSyntax swSec => $"sw:{swSec.SpanStart}",
+        SwitchExpressionArmSyntax swArm => $"swa:{swArm.SpanStart}",
+        ConditionalExpressionSyntax cond => $"cond:{cond.SpanStart}:{(IsNodeInSpan(node, cond.WhenTrue) ? "T" : "F")}",
+        _ => null
+    };
 
     internal static bool IsSameOrEnclosingBranch(string priorScope, string currentScope)
     {

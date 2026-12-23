@@ -72,6 +72,14 @@ internal static class OverviewCommand
 
     private static void RenderText(TextWriter w, SolutionOverviewReport report, bool summaryOnly)
     {
+        RenderSummary(w, report);
+        RenderLoadStatus(w, report);
+        RenderProjects(w, report, summaryOnly);
+        RenderDiagnostics(w, report, summaryOnly);
+    }
+
+    private static void RenderSummary(TextWriter w, SolutionOverviewReport report)
+    {
         w.WriteLine($"ArchLens Overview: {report.TargetPath} (snapshot: {report.SnapshotId})");
         var methodPart = report.MethodsIncluded ? $" | Methods: {report.MethodCount ?? 0}" : string.Empty;
         w.WriteLine($"Projects: {report.ProjectCount} | Namespaces: {report.NamespaceCount} | Types: {report.TypeCount}{methodPart} | Edges: {report.DependencyEdgeCount}");
@@ -79,7 +87,10 @@ internal static class OverviewCommand
             ? $" ({report.NamespaceCycleCountRaw} raw; suppressed: {string.Join(", ", report.SuppressedNamespaceCycles.OrderBy(kv => kv.Key, StringComparer.Ordinal).Select(kv => $"{kv.Key}={kv.Value}"))})"
             : string.Empty;
         w.WriteLine($"Cycles: {report.ProjectCycleCount} project, {report.NamespaceCycleCount} namespace{suppressedPart}");
+    }
 
+    private static void RenderLoadStatus(TextWriter w, SolutionOverviewReport report)
+    {
         if (report.LoadStatus is { } ls && (ls.Degraded || ls.Approximate || ls.RazorComponentCount > 0))
         {
             var razorPart = ls.RazorComponentCount > 0 ? $", razorComponents={ls.RazorComponentCount}" : string.Empty;
@@ -89,18 +100,22 @@ internal static class OverviewCommand
                 w.WriteLine($"  Note: {ls.Note}");
             }
         }
+    }
 
-        if (!summaryOnly)
+    private static void RenderProjects(TextWriter w, SolutionOverviewReport report, bool summaryOnly)
+    {
+        if (summaryOnly) return;
+        w.WriteLine();
+        w.WriteLine("Projects:");
+        foreach (var p in report.Projects)
         {
-            w.WriteLine();
-            w.WriteLine("Projects:");
-            foreach (var p in report.Projects)
-            {
-                var refs = p.ProjectReferences.Count > 0 ? $" -> [{string.Join(", ", p.ProjectReferences)}]" : string.Empty;
-                w.WriteLine($"  - {p.Name} ({p.TargetFramework ?? "?"}): {p.TypeCount} types{refs}");
-            }
+            var refs = p.ProjectReferences.Count > 0 ? $" -> [{string.Join(", ", p.ProjectReferences)}]" : string.Empty;
+            w.WriteLine($"  - {p.Name} ({p.TargetFramework ?? "?"}): {p.TypeCount} types{refs}");
         }
+    }
 
+    private static void RenderDiagnostics(TextWriter w, SolutionOverviewReport report, bool summaryOnly)
+    {
         if (report.Diagnostics.Count > 0 &&
             (!summaryOnly || report.Diagnostics.Any(d => d.Severity >= ExtractionDiagnosticSeverity.Warning || d.Message.Contains("TargetFramework", StringComparison.OrdinalIgnoreCase))))
         {

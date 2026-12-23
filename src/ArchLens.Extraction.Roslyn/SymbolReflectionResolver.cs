@@ -24,9 +24,7 @@ internal static class SymbolReflectionResolver
         IMethodSymbol invoked,
         SemanticModel semanticModel)
     {
-        if (invoked.Name is not ("GetMethod" or "GetRuntimeMethod" or "GetMember" or "GetDeclaredMethod" or "GetDeclaredMethods") ||
-            invoked.ContainingType?.ToDisplayString() is not ("System.Type" or "System.Reflection.TypeInfo" or "System.Reflection.RuntimeReflectionExtensions") ||
-            invocation.ArgumentList.Arguments.Count == 0 ||
+        if (!IsSupportedReflectionInvocation(invocation, invoked) ||
             invocation.Expression is not MemberAccessExpressionSyntax ma)
         {
             yield break;
@@ -72,6 +70,11 @@ internal static class SymbolReflectionResolver
         }
     }
 
+    private static bool IsSupportedReflectionInvocation(InvocationExpressionSyntax invocation, IMethodSymbol invoked) =>
+        invoked.Name is ("GetMethod" or "GetRuntimeMethod" or "GetMember" or "GetDeclaredMethod" or "GetDeclaredMethods") &&
+        invoked.ContainingType?.ToDisplayString() is ("System.Type" or "System.Reflection.TypeInfo" or "System.Reflection.RuntimeReflectionExtensions") &&
+        invocation.ArgumentList.Arguments.Count > 0;
+
     internal static INamedTypeSymbol? ResolveReflectedTypeExpression(ExpressionSyntax expr, SemanticModel semanticModel)
     {
         while (expr is ParenthesizedExpressionSyntax paren)
@@ -91,22 +94,29 @@ internal static class SymbolReflectionResolver
 
         if (expr is IdentifierNameSyntax idExpr)
         {
-            var sym = semanticModel.GetSymbolInfo(idExpr).Symbol;
-            if (sym is ILocalSymbol local &&
-                local.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax() is VariableDeclaratorSyntax localDecl &&
-                localDecl.Initializer?.Value is { } localInit)
-            {
-                return ResolveReflectedTypeExpression(localInit, semanticModel);
-            }
-            if (sym is IFieldSymbol field &&
-                field.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax() is VariableDeclaratorSyntax fieldDecl &&
-                fieldDecl.Initializer?.Value is { } fieldInit)
-            {
-                var fieldModel = fieldDecl.SyntaxTree == semanticModel.SyntaxTree
-                    ? semanticModel
-                    : semanticModel.Compilation.GetSemanticModel(fieldDecl.SyntaxTree);
-                return ResolveReflectedTypeExpression(fieldInit, fieldModel);
-            }
+            return ResolveIdentifierReflectedType(idExpr, semanticModel);
+        }
+
+        return null;
+    }
+
+    private static INamedTypeSymbol? ResolveIdentifierReflectedType(IdentifierNameSyntax idExpr, SemanticModel semanticModel)
+    {
+        var sym = semanticModel.GetSymbolInfo(idExpr).Symbol;
+        if (sym is ILocalSymbol local &&
+            local.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax() is VariableDeclaratorSyntax localDecl &&
+            localDecl.Initializer?.Value is { } localInit)
+        {
+            return ResolveReflectedTypeExpression(localInit, semanticModel);
+        }
+        if (sym is IFieldSymbol field &&
+            field.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax() is VariableDeclaratorSyntax fieldDecl &&
+            fieldDecl.Initializer?.Value is { } fieldInit)
+        {
+            var fieldModel = fieldDecl.SyntaxTree == semanticModel.SyntaxTree
+                ? semanticModel
+                : semanticModel.Compilation.GetSemanticModel(fieldDecl.SyntaxTree);
+            return ResolveReflectedTypeExpression(fieldInit, fieldModel);
         }
 
         return null;

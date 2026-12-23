@@ -198,10 +198,40 @@ internal static class RoslynWorkspaceProjectLoader
         List<ExtractionDiagnostic> diagnostics,
         string? rootDir = null)
     {
-        var chosenAll = new List<SelectedProject>();
         var matchedRequestedByPath = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
         var availableTfmsByPath = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+        var chosenAll = SelectCandidatesByGroup(
+            projects, projectMetaByPath, options, matchedRequestedByPath, availableTfmsByPath);
+        chosenAll = DisambiguateCollidingProjects(chosenAll);
 
+        var normalizedNameByProjectId = chosenAll.ToDictionary(c => c.Project.Id, c => c.NormalizedName);
+        var normalizedNameByFullPath = BuildNormalizedNameByFullPath(chosenAll);
+        var directTestProjects = CollectDirectTestProjects(chosenAll, projectMetaByPath);
+        var projectRefDescriptors = BuildProjectRefDescriptors(
+            chosenAll, normalizedNameByProjectId, normalizedNameByFullPath, projectMetaByPath);
+        var testSupportProjects = CsprojMetadataReader.DetectTestSupportProjects(projectRefDescriptors, directTestProjects);
+        var partition = PartitionProjects(
+            chosenAll, options, directTestProjects, testSupportProjects, projectMetaByPath, rootDir);
+        ValidateTargetFrameworkSelection(
+            partition.Selected, options, matchedRequestedByPath, availableTfmsByPath, diagnostics);
+
+        return (
+            partition.Selected,
+            partition.ExcludedTestCount,
+            directTestProjects,
+            testSupportProjects,
+            partition.ExcludedTestProjects,
+            partition.ExcludedAuxiliaryProjects);
+    }
+
+    private static List<SelectedProject> SelectCandidatesByGroup(
+        IReadOnlyList<Project> projects,
+        Dictionary<string, CsprojMetadata> projectMetaByPath,
+        ExtractionOptions options,
+        Dictionary<string, bool> matchedRequestedByPath,
+        Dictionary<string, HashSet<string>> availableTfmsByPath)
+    {
+        var chosenAll = new List<SelectedProject>();
         foreach (var group in projects.GroupBy(p => p.FilePath ?? p.Name, StringComparer.OrdinalIgnoreCase))
         {
             var groupKey = group.Key;
@@ -219,116 +249,162 @@ internal static class RoslynWorkspaceProjectLoader
                 }
             }
 
-            var candidates = group
-                .Select(p =>
-                {
-                    var tfm = CsprojMetadataReader.DetectProjectTargetFramework(p, meta);
-                    if (!string.IsNullOrWhiteSpace(tfm)) groupTfms.Add(tfm);
-                    var normalizedName = CsprojMetadataReader.NormalizeProjectName(p.Name, tfm);
-                    return new SelectedProject(p, normalizedName, tfm);
-                })
-                .ToList();
-
-            SelectedProject chosen;
-            if (!string.IsNullOrWhiteSpace(options.TargetFramework))
-            {
-                var match = candidates.FirstOrDefault(c =>
-                    string.Equals(c.TargetFramework, options.TargetFramework, StringComparison.OrdinalIgnoreCase));
-                if (match is not null)
-                {
-                    chosen = match;
-                    matchedRequestedByPath[groupKey] = true;
-                }
-                else
-                {
-                    chosen = SelectBestDefaultTfmCandidate(candidates);
-                    matchedRequestedByPath[groupKey] = false;
-                }
-            }
-            else
-            {
-                chosen = SelectBestDefaultTfmCandidate(candidates);
-            }
-
-            chosenAll.Add(chosen);
+            var candidates = BuildSectionCandidates(group, groupTfms, meta);
+            chosenAll.Add(ChooseCandidate(candidates, options, groupKey, matchedRequestedByPath));
         }
+        return chosenAll;
+    }
 
-        // Disambiguate projects with distinct .csproj paths that share the same file-stem NormalizedName
-        // (e.g. One/Shared.csproj and Two/Shared.csproj) so downstream maps and project nodes never collide.
+    private static List<SelectedProject> BuildSectionCandidates(
+        IGrouping<string, Project> group,
+        HashSet<string> groupTfms,
+        CsprojMetadata? meta)
+    {
+        return group
+            .Select(p =>
+            {
+                var tfm = CsprojMetadataReader.DetectProjectTargetFramework(p, meta);
+                if (!string.IsNullOrWhiteSpace(tfm)) groupTfms.Add(tfm);
+                var normalizedName = CsprojMetadataReader.NormalizeProjectName(p.Name, tfm);
+                return new SelectedProject(p, normalizedName, tfm);
+            })
+            .ToList();
+    }
+
+    private static SelectedProject ChooseCandidate(
+        List<SelectedProject> candidates,
+        ExtractionOptions options,
+        string groupKey,
+        Dictionary<string, bool> matchedRequestedByPath)
+    {
+        if (!string.IsNullOrWhiteSpace(options.TargetFramework))
+        {
+            var match = candidates.FirstOrDefault(c =>
+                string.Equals(c.TargetFramework, options.TargetFramework, StringComparison.OrdinalIgnoreCase));
+            if (match is not null)
+            {
+                matchedRequestedByPath[groupKey] = true;
+                return match;
+            }
+            matchedRequestedByPath[groupKey] = false;
+            return SelectBestDefaultTfmCandidate(candidates);
+        }
+        return SelectBestDefaultTfmCandidate(candidates);
+    }
+
+    // Disambiguate projects with distinct .csproj paths that share the same file-stem NormalizedName
+    // (e.g. One/Shared.csproj and Two/Shared.csproj) so downstream maps and project nodes never collide.
+    private static List<SelectedProject> DisambiguateCollidingProjects(List<SelectedProject> chosenAll)
+    {
         var usedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var collidingGroups = chosenAll
             .GroupBy(c => c.NormalizedName, StringComparer.OrdinalIgnoreCase)
             .Where(g => g.Count() > 1)
             .ToList();
-        if (collidingGroups.Count > 0)
+        if (collidingGroups.Count == 0)
         {
-            foreach (var c in chosenAll)
-            {
-                if (!collidingGroups.Any(g => string.Equals(g.Key, c.NormalizedName, StringComparison.OrdinalIgnoreCase)))
-                {
-                    usedNames.Add(c.NormalizedName);
-                }
-            }
-
-            var updatedChosen = new List<SelectedProject>(chosenAll.Count);
-            var disambiguatedByPath = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-
-            foreach (var grp in collidingGroups)
-            {
-                var items = grp.ToList();
-                var asmNames = items.Select(i => i.Project.AssemblyName?.Trim()).ToList();
-                var asmNamesUnique = asmNames.All(a => !string.IsNullOrWhiteSpace(a)) &&
-                                     asmNames.Distinct(StringComparer.OrdinalIgnoreCase).Count() == items.Count &&
-                                     asmNames.All(a => !usedNames.Contains(a!));
-
-                for (var idx = 0; idx < items.Count; idx++)
-                {
-                    var item = items[idx];
-                    string candidate;
-                    if (asmNamesUnique)
-                    {
-                        candidate = asmNames[idx]!;
-                    }
-                    else
-                    {
-                        var dirName = !string.IsNullOrWhiteSpace(item.Project.FilePath)
-                            ? Path.GetFileName(Path.GetDirectoryName(item.Project.FilePath) ?? string.Empty)
-                            : string.Empty;
-                        candidate = !string.IsNullOrWhiteSpace(dirName)
-                            ? $"{dirName}/{item.NormalizedName}"
-                            : $"{item.NormalizedName}#{idx + 1}";
-                        var suffix = 2;
-                        var baseCandidate = candidate;
-                        while (!usedNames.Add(candidate))
-                        {
-                            candidate = $"{baseCandidate}#{suffix++}";
-                        }
-                        goto AssignCandidate;
-                    }
-
-                    usedNames.Add(candidate);
-                AssignCandidate:
-                    var key = item.Project.FilePath ?? item.Project.Id.Id.ToString();
-                    disambiguatedByPath[key] = candidate;
-                }
-            }
-
-            foreach (var c in chosenAll)
-            {
-                var key = c.Project.FilePath ?? c.Project.Id.Id.ToString();
-                if (disambiguatedByPath.TryGetValue(key, out var newName))
-                {
-                    updatedChosen.Add(c with { NormalizedName = newName });
-                }
-                else
-                {
-                    updatedChosen.Add(c);
-                }
-            }
-            chosenAll = updatedChosen;
+            return chosenAll;
         }
 
-        var normalizedNameByProjectId = chosenAll.ToDictionary(c => c.Project.Id, c => c.NormalizedName);
+        AddNonCollidingNames(chosenAll, collidingGroups, usedNames);
+        var disambiguatedByPath = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var group in collidingGroups)
+        {
+            DisambiguateCollidingGroup(group, usedNames, disambiguatedByPath);
+        }
+        return ApplyDisambiguatedNames(chosenAll, disambiguatedByPath);
+    }
+
+    private static void AddNonCollidingNames(
+        List<SelectedProject> chosenAll,
+        List<IGrouping<string, SelectedProject>> collidingGroups,
+        HashSet<string> usedNames)
+    {
+        foreach (var c in chosenAll)
+        {
+            if (!collidingGroups.Any(g => string.Equals(g.Key, c.NormalizedName, StringComparison.OrdinalIgnoreCase)))
+            {
+                usedNames.Add(c.NormalizedName);
+            }
+        }
+    }
+
+    private static void DisambiguateCollidingGroup(
+        IGrouping<string, SelectedProject> group,
+        HashSet<string> usedNames,
+        Dictionary<string, string> disambiguatedByPath)
+    {
+        var items = group.ToList();
+        var asmNames = items.Select(i => i.Project.AssemblyName?.Trim()).ToList();
+        var asmNamesUnique = AreAssemblyNamesUniqueForDisambiguation(asmNames, items.Count, usedNames);
+
+        for (var idx = 0; idx < items.Count; idx++)
+        {
+            var item = items[idx];
+            var candidate = asmNamesUnique
+                ? asmNames[idx]!
+                : AllocateFallbackDisambiguatedName(item, idx, usedNames);
+            if (asmNamesUnique)
+            {
+                usedNames.Add(candidate);
+            }
+            var key = item.Project.FilePath ?? item.Project.Id.Id.ToString();
+            disambiguatedByPath[key] = candidate;
+        }
+    }
+
+    private static bool AreAssemblyNamesUniqueForDisambiguation(
+        List<string?> asmNames,
+        int itemCount,
+        HashSet<string> usedNames)
+    {
+        return asmNames.All(a => !string.IsNullOrWhiteSpace(a)) &&
+               asmNames.Distinct(StringComparer.OrdinalIgnoreCase).Count() == itemCount &&
+               asmNames.All(a => !usedNames.Contains(a!));
+    }
+
+    private static string AllocateFallbackDisambiguatedName(
+        SelectedProject item,
+        int idx,
+        HashSet<string> usedNames)
+    {
+        var dirName = !string.IsNullOrWhiteSpace(item.Project.FilePath)
+            ? Path.GetFileName(Path.GetDirectoryName(item.Project.FilePath) ?? string.Empty)
+            : string.Empty;
+        var candidate = !string.IsNullOrWhiteSpace(dirName)
+            ? $"{dirName}/{item.NormalizedName}"
+            : $"{item.NormalizedName}#{idx + 1}";
+        var suffix = 2;
+        var baseCandidate = candidate;
+        while (!usedNames.Add(candidate))
+        {
+            candidate = $"{baseCandidate}#{suffix++}";
+        }
+        return candidate;
+    }
+
+    private static List<SelectedProject> ApplyDisambiguatedNames(
+        List<SelectedProject> chosenAll,
+        Dictionary<string, string> disambiguatedByPath)
+    {
+        var updatedChosen = new List<SelectedProject>(chosenAll.Count);
+        foreach (var c in chosenAll)
+        {
+            var key = c.Project.FilePath ?? c.Project.Id.Id.ToString();
+            if (disambiguatedByPath.TryGetValue(key, out var newName))
+            {
+                updatedChosen.Add(c with { NormalizedName = newName });
+            }
+            else
+            {
+                updatedChosen.Add(c);
+            }
+        }
+        return updatedChosen;
+    }
+
+    private static Dictionary<string, string> BuildNormalizedNameByFullPath(List<SelectedProject> chosenAll)
+    {
         var normalizedNameByFullPath = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var c in chosenAll)
         {
@@ -337,73 +413,135 @@ internal static class RoslynWorkspaceProjectLoader
                 normalizedNameByFullPath[Path.GetFullPath(c.Project.FilePath)] = c.NormalizedName;
             }
         }
+        return normalizedNameByFullPath;
+    }
 
+    private static HashSet<string> CollectDirectTestProjects(
+        List<SelectedProject> chosenAll,
+        Dictionary<string, CsprojMetadata> projectMetaByPath)
+    {
         var directTestProjects = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var projectRefDescriptors = new List<(string NormalizedName, string? FilePath, IReadOnlyList<string> ProjectReferences)>(chosenAll.Count);
-
         foreach (var chosen in chosenAll)
         {
             if (CsprojMetadataReader.IsTestProject(chosen.NormalizedName, chosen.Project.FilePath, projectMetaByPath))
             {
                 directTestProjects.Add(chosen.NormalizedName);
             }
+        }
+        return directTestProjects;
+    }
 
-            var refNames = chosen.Project.ProjectReferences
-                .Select(r => chosen.Project.Solution.GetProject(r.ProjectId))
-                .Where(p => p is not null)
-                .Select(p =>
-                {
-                    if (normalizedNameByProjectId.TryGetValue(p!.Id, out var mapped))
-                    {
-                        return mapped;
-                    }
-                    if (!string.IsNullOrWhiteSpace(p.FilePath) &&
-                        normalizedNameByFullPath.TryGetValue(Path.GetFullPath(p.FilePath), out var mappedByPath))
-                    {
-                        return mappedByPath;
-                    }
-                    var refMeta = p.FilePath is not null && projectMetaByPath.TryGetValue(p.FilePath, out var rm) ? rm : null;
-                    var refTfm = CsprojMetadataReader.DetectProjectTargetFramework(p, refMeta);
-                    return CsprojMetadataReader.NormalizeProjectName(p.Name, refTfm);
-                })
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .ToList();
-
-            // Also fall back to <ProjectReference> from csproj metadata in case workspace didn't link all refs
-            if (chosen.Project.FilePath is { } fp && projectMetaByPath.TryGetValue(fp, out var cmeta))
-            {
-                var projDir = Path.GetDirectoryName(fp);
-                foreach (var relRef in cmeta.ProjectReferences)
-                {
-                    string? refName = null;
-                    if (!string.IsNullOrWhiteSpace(projDir))
-                    {
-                        try
-                        {
-                            var fullRefPath = Path.GetFullPath(Path.Combine(projDir, relRef.Replace('\\', Path.DirectorySeparatorChar)));
-                            if (normalizedNameByFullPath.TryGetValue(fullRefPath, out var mappedByPath))
-                            {
-                                refName = mappedByPath;
-                            }
-                        }
-                        catch
-                        {
-                            // Ignore malformed relative path
-                        }
-                    }
-                    refName ??= Path.GetFileNameWithoutExtension(relRef.Replace('\\', '/'));
-                    if (!string.IsNullOrWhiteSpace(refName) && !refNames.Contains(refName, StringComparer.OrdinalIgnoreCase))
-                    {
-                        refNames.Add(refName);
-                    }
-                }
-            }
-
+    private static List<(string NormalizedName, string? FilePath, IReadOnlyList<string> ProjectReferences)> BuildProjectRefDescriptors(
+        List<SelectedProject> chosenAll,
+        Dictionary<ProjectId, string> normalizedNameByProjectId,
+        Dictionary<string, string> normalizedNameByFullPath,
+        Dictionary<string, CsprojMetadata> projectMetaByPath)
+    {
+        var projectRefDescriptors = new List<(string NormalizedName, string? FilePath, IReadOnlyList<string> ProjectReferences)>(chosenAll.Count);
+        foreach (var chosen in chosenAll)
+        {
+            var refNames = CollectProjectReferenceNames(
+                chosen, normalizedNameByProjectId, normalizedNameByFullPath, projectMetaByPath);
+            AppendMetadataProjectReferenceNames(chosen, refNames, normalizedNameByFullPath, projectMetaByPath);
             projectRefDescriptors.Add((chosen.NormalizedName, chosen.Project.FilePath, refNames));
         }
+        return projectRefDescriptors;
+    }
 
-        var testSupportProjects = CsprojMetadataReader.DetectTestSupportProjects(projectRefDescriptors, directTestProjects);
+    private static List<string> CollectProjectReferenceNames(
+        SelectedProject chosen,
+        Dictionary<ProjectId, string> normalizedNameByProjectId,
+        Dictionary<string, string> normalizedNameByFullPath,
+        Dictionary<string, CsprojMetadata> projectMetaByPath)
+    {
+        return chosen.Project.ProjectReferences
+            .Select(r => chosen.Project.Solution.GetProject(r.ProjectId))
+            .Where(p => p is not null)
+            .Select(p => ResolveReferencedProjectName(
+                p!, normalizedNameByProjectId, normalizedNameByFullPath, projectMetaByPath))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
 
+    private static string ResolveReferencedProjectName(
+        Project project,
+        Dictionary<ProjectId, string> normalizedNameByProjectId,
+        Dictionary<string, string> normalizedNameByFullPath,
+        Dictionary<string, CsprojMetadata> projectMetaByPath)
+    {
+        if (normalizedNameByProjectId.TryGetValue(project.Id, out var mapped))
+        {
+            return mapped;
+        }
+        if (!string.IsNullOrWhiteSpace(project.FilePath) &&
+            normalizedNameByFullPath.TryGetValue(Path.GetFullPath(project.FilePath), out var mappedByPath))
+        {
+            return mappedByPath;
+        }
+        var refMeta = project.FilePath is not null && projectMetaByPath.TryGetValue(project.FilePath, out var rm) ? rm : null;
+        var refTfm = CsprojMetadataReader.DetectProjectTargetFramework(project, refMeta);
+        return CsprojMetadataReader.NormalizeProjectName(project.Name, refTfm);
+    }
+
+    // Also fall back to <ProjectReference> from csproj metadata in case workspace didn't link all refs
+    private static void AppendMetadataProjectReferenceNames(
+        SelectedProject chosen,
+        List<string> refNames,
+        Dictionary<string, string> normalizedNameByFullPath,
+        Dictionary<string, CsprojMetadata> projectMetaByPath)
+    {
+        if (chosen.Project.FilePath is not { } fp || !projectMetaByPath.TryGetValue(fp, out var cmeta))
+        {
+            return;
+        }
+
+        var projDir = Path.GetDirectoryName(fp);
+        foreach (var relRef in cmeta.ProjectReferences)
+        {
+            var refName = ResolveMetadataReferenceName(projDir, relRef, normalizedNameByFullPath);
+            if (!string.IsNullOrWhiteSpace(refName) && !refNames.Contains(refName, StringComparer.OrdinalIgnoreCase))
+            {
+                refNames.Add(refName);
+            }
+        }
+    }
+
+    private static string ResolveMetadataReferenceName(
+        string? projDir,
+        string relRef,
+        Dictionary<string, string> normalizedNameByFullPath)
+    {
+        if (!string.IsNullOrWhiteSpace(projDir))
+        {
+            try
+            {
+                var fullRefPath = Path.GetFullPath(Path.Combine(projDir, relRef.Replace('\\', Path.DirectorySeparatorChar)));
+                if (normalizedNameByFullPath.TryGetValue(fullRefPath, out var mappedByPath))
+                {
+                    return mappedByPath;
+                }
+            }
+            catch
+            {
+                // Ignore malformed relative path
+            }
+        }
+        return Path.GetFileNameWithoutExtension(relRef.Replace('\\', '/'));
+    }
+
+    private static (
+        List<SelectedProject> Selected,
+        int ExcludedTestCount,
+        List<SelectedProject> ExcludedTestProjects,
+        List<SelectedProject> ExcludedAuxiliaryProjects)
+        PartitionProjects(
+        List<SelectedProject> chosenAll,
+        ExtractionOptions options,
+        HashSet<string> directTestProjects,
+        HashSet<string> testSupportProjects,
+        Dictionary<string, CsprojMetadata> projectMetaByPath,
+        string? rootDir)
+    {
         var selected = new List<SelectedProject>();
         var excludedTestProjects = new List<SelectedProject>();
         var excludedAuxiliaryProjects = new List<SelectedProject>();
@@ -434,48 +572,67 @@ internal static class RoslynWorkspaceProjectLoader
             }
         }
 
-        // Validate --tfm and emit fallback diagnostics only against analyzed projects (after test exclusion).
-        if (!string.IsNullOrWhiteSpace(options.TargetFramework) && selected.Count > 0)
+        return (selected, excludedTestCount, excludedTestProjects, excludedAuxiliaryProjects);
+    }
+
+    // Validate --tfm and emit fallback diagnostics only against analyzed projects (after test exclusion).
+    private static void ValidateTargetFrameworkSelection(
+        List<SelectedProject> selected,
+        ExtractionOptions options,
+        Dictionary<string, bool> matchedRequestedByPath,
+        Dictionary<string, HashSet<string>> availableTfmsByPath,
+        List<ExtractionDiagnostic> diagnostics)
+    {
+        if (string.IsNullOrWhiteSpace(options.TargetFramework) || selected.Count == 0)
         {
-            var matchedSelected = 0;
-            var selectedAvailableTfms = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var sel in selected)
-            {
-                var key = sel.Project.FilePath ?? sel.Project.Name;
-                if (availableTfmsByPath.TryGetValue(key, out var tfms))
-                {
-                    foreach (var t in tfms) selectedAvailableTfms.Add(t);
-                }
-                if (matchedRequestedByPath.TryGetValue(key, out var matched) && matched)
-                {
-                    matchedSelected++;
-                }
-            }
+            return;
+        }
 
-            if (matchedSelected == 0)
+        var matchedSelected = 0;
+        var selectedAvailableTfms = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var sel in selected)
+        {
+            var key = sel.Project.FilePath ?? sel.Project.Name;
+            if (availableTfmsByPath.TryGetValue(key, out var tfms))
             {
-                var availText = selectedAvailableTfms.Count > 0
-                    ? $" Available target frameworks: {string.Join(", ", selectedAvailableTfms.OrderBy(t => t, StringComparer.OrdinalIgnoreCase))}."
-                    : string.Empty;
-                throw new ArgumentException(
-                    $"Requested targetFramework '{options.TargetFramework}' did not match any project in the target.{availText}",
-                    nameof(options.TargetFramework));
+                foreach (var t in tfms) selectedAvailableTfms.Add(t);
             }
-
-            foreach (var sel in selected)
+            if (matchedRequestedByPath.TryGetValue(key, out var matched) && matched)
             {
-                var key = sel.Project.FilePath ?? sel.Project.Name;
-                if (!matchedRequestedByPath.TryGetValue(key, out var matched) || !matched)
-                {
-                    diagnostics.Add(new ExtractionDiagnostic(
-                        ExtractionDiagnosticSeverity.Warning,
-                        $"Requested TargetFramework '{options.TargetFramework}' did not match '{sel.NormalizedName}' (loaded '{sel.TargetFramework ?? "default"}'); analyzed '{sel.TargetFramework ?? "default"}' instead.",
-                        sel.NormalizedName));
-                }
+                matchedSelected++;
             }
         }
 
-        return (selected, excludedTestCount, directTestProjects, testSupportProjects, excludedTestProjects, excludedAuxiliaryProjects);
+        if (matchedSelected == 0)
+        {
+            var availText = selectedAvailableTfms.Count > 0
+                ? $" Available target frameworks: {string.Join(", ", selectedAvailableTfms.OrderBy(t => t, StringComparer.OrdinalIgnoreCase))}."
+                : string.Empty;
+            throw new ArgumentException(
+                $"Requested targetFramework '{options.TargetFramework}' did not match any project in the target.{availText}",
+                nameof(options.TargetFramework));
+        }
+
+        EmitTfmMismatchDiagnostics(selected, options, matchedRequestedByPath, diagnostics);
+    }
+
+    private static void EmitTfmMismatchDiagnostics(
+        List<SelectedProject> selected,
+        ExtractionOptions options,
+        Dictionary<string, bool> matchedRequestedByPath,
+        List<ExtractionDiagnostic> diagnostics)
+    {
+        foreach (var sel in selected)
+        {
+            var key = sel.Project.FilePath ?? sel.Project.Name;
+            if (!matchedRequestedByPath.TryGetValue(key, out var matched) || !matched)
+            {
+                diagnostics.Add(new ExtractionDiagnostic(
+                    ExtractionDiagnosticSeverity.Warning,
+                    $"Requested TargetFramework '{options.TargetFramework}' did not match '{sel.NormalizedName}' (loaded '{sel.TargetFramework ?? "default"}'); analyzed '{sel.TargetFramework ?? "default"}' instead.",
+                    sel.NormalizedName));
+            }
+        }
     }
 
     internal static SelectedProject SelectBestDefaultTfmCandidate(List<SelectedProject> candidates)

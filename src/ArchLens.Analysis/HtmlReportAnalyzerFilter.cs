@@ -25,52 +25,9 @@ internal static class HtmlReportAnalyzerFilter
         RuleCheckReport rulesReport,
         AnalyzerDiagnosticsReport analyzerReport)
     {
-        var analyzerRuleIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var d in analyzerReport.Diagnostics)
-        {
-            if (!string.IsNullOrWhiteSpace(d.Id)) analyzerRuleIds.Add(d.Id);
-        }
-        if (analyzerReport.RuleSummary is { Count: > 0 })
-        {
-            foreach (var rs in analyzerReport.RuleSummary)
-            {
-                if (!string.IsNullOrWhiteSpace(rs.Id)) analyzerRuleIds.Add(rs.Id);
-            }
-        }
-
-        bool IsAnalyzerViolation(RuleViolation v) =>
-            (v.Details is not null && v.Details.TryGetValue("source", out var src) &&
-             string.Equals(src, "analyzer", StringComparison.OrdinalIgnoreCase)) ||
-            v.RuleId.StartsWith("analyzer:", StringComparison.OrdinalIgnoreCase) ||
-            analyzerRuleIds.Contains(v.RuleId) ||
-            IsRoslynAnalyzerRuleId(v.RuleId);
-
-        bool IsAnalyzerEvaluatedRule(EvaluatedRuleSummary r) =>
-            r.Id.StartsWith("analyzer:", StringComparison.OrdinalIgnoreCase) ||
-            r.Name.EndsWith(" [analyzer]", StringComparison.Ordinal) ||
-            analyzerRuleIds.Contains(r.Id) ||
-            IsRoslynAnalyzerRuleId(r.Id);
-
-        var keptViolations = new List<RuleViolation>(rulesReport.Violations.Count);
-        var removedErrors = 0;
-        var removedWarnings = 0;
-        var removedInfo = 0;
-        foreach (var v in rulesReport.Violations)
-        {
-            if (IsAnalyzerViolation(v))
-            {
-                switch (v.Severity)
-                {
-                    case RuleSeverity.Error: removedErrors++; break;
-                    case RuleSeverity.Warning: removedWarnings++; break;
-                    default: removedInfo++; break;
-                }
-            }
-            else
-            {
-                keptViolations.Add(v);
-            }
-        }
+        var analyzerRuleIds = CollectAnalyzerRuleIds(analyzerReport);
+        var (keptViolations, removedErrors, removedWarnings, removedInfo) =
+            FilterViolations(rulesReport.Violations, analyzerRuleIds);
 
         List<EvaluatedRuleSummary>? keptEvaluatedRules = null;
         var evalRemovedErrors = 0;
@@ -79,24 +36,8 @@ internal static class HtmlReportAnalyzerFilter
         var evalRemovedRuleCount = 0;
         if (rulesReport.EvaluatedRules is not null)
         {
-            keptEvaluatedRules = new List<EvaluatedRuleSummary>(rulesReport.EvaluatedRules.Count);
-            foreach (var r in rulesReport.EvaluatedRules)
-            {
-                if (IsAnalyzerEvaluatedRule(r))
-                {
-                    evalRemovedRuleCount++;
-                    switch (r.Severity)
-                    {
-                        case RuleSeverity.Error: evalRemovedErrors += r.ViolationCount; break;
-                        case RuleSeverity.Warning: evalRemovedWarnings += r.ViolationCount; break;
-                        default: evalRemovedInfo += r.ViolationCount; break;
-                    }
-                }
-                else
-                {
-                    keptEvaluatedRules.Add(r);
-                }
-            }
+            (keptEvaluatedRules, evalRemovedRuleCount, evalRemovedErrors, evalRemovedWarnings, evalRemovedInfo) =
+                FilterEvaluatedRules(rulesReport.EvaluatedRules, analyzerRuleIds);
         }
 
         if (removedErrors == 0 && removedWarnings == 0 && removedInfo == 0 && evalRemovedRuleCount == 0)
@@ -104,36 +45,16 @@ internal static class HtmlReportAnalyzerFilter
             return rulesReport;
         }
 
-        int newErrors;
-        int newWarnings;
-        int newInfo;
-        int newTotal;
-        bool newTruncated;
-
-        if (!rulesReport.Truncated)
-        {
-            newErrors = keptViolations.Count(v => v.Severity == RuleSeverity.Error);
-            newWarnings = keptViolations.Count(v => v.Severity == RuleSeverity.Warning);
-            newInfo = keptViolations.Count(v => v.Severity == RuleSeverity.Info);
-            newTotal = keptViolations.Count;
-            newTruncated = false;
-        }
-        else if (keptEvaluatedRules is not null)
-        {
-            newErrors = Math.Max(keptViolations.Count(v => v.Severity == RuleSeverity.Error), rulesReport.ErrorCount - Math.Max(removedErrors, evalRemovedErrors));
-            newWarnings = Math.Max(keptViolations.Count(v => v.Severity == RuleSeverity.Warning), rulesReport.WarningCount - Math.Max(removedWarnings, evalRemovedWarnings));
-            newInfo = Math.Max(keptViolations.Count(v => v.Severity == RuleSeverity.Info), rulesReport.InfoCount - Math.Max(removedInfo, evalRemovedInfo));
-            newTotal = Math.Max(keptViolations.Count, keptEvaluatedRules.Sum(r => r.ViolationCount));
-            newTruncated = newTotal > keptViolations.Count;
-        }
-        else
-        {
-            newErrors = Math.Max(0, rulesReport.ErrorCount - removedErrors);
-            newWarnings = Math.Max(0, rulesReport.WarningCount - removedWarnings);
-            newInfo = Math.Max(0, rulesReport.InfoCount - removedInfo);
-            newTotal = Math.Max(keptViolations.Count, newErrors + newWarnings + newInfo);
-            newTruncated = newTotal > keptViolations.Count;
-        }
+        var (newErrors, newWarnings, newInfo, newTotal, newTruncated) = RecomputeTotals(
+            rulesReport,
+            keptViolations,
+            keptEvaluatedRules,
+            removedErrors,
+            removedWarnings,
+            removedInfo,
+            evalRemovedErrors,
+            evalRemovedWarnings,
+            evalRemovedInfo);
 
         var newRulesEvaluated = keptEvaluatedRules?.Count ?? Math.Max(0, rulesReport.RulesEvaluated - evalRemovedRuleCount);
         return rulesReport with
@@ -147,6 +68,166 @@ internal static class HtmlReportAnalyzerFilter
             Violations = keptViolations,
             EvaluatedRules = keptEvaluatedRules ?? rulesReport.EvaluatedRules
         };
+    }
+
+    private static HashSet<string> CollectAnalyzerRuleIds(AnalyzerDiagnosticsReport analyzerReport)
+    {
+        var analyzerRuleIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var d in analyzerReport.Diagnostics)
+        {
+            if (!string.IsNullOrWhiteSpace(d.Id)) analyzerRuleIds.Add(d.Id);
+        }
+        if (analyzerReport.RuleSummary is { Count: > 0 })
+        {
+            foreach (var rs in analyzerReport.RuleSummary)
+            {
+                if (!string.IsNullOrWhiteSpace(rs.Id)) analyzerRuleIds.Add(rs.Id);
+            }
+        }
+        return analyzerRuleIds;
+    }
+
+    private static bool IsAnalyzerViolation(RuleViolation v, HashSet<string> analyzerRuleIds) =>
+        (v.Details is not null && v.Details.TryGetValue("source", out var src) &&
+         string.Equals(src, "analyzer", StringComparison.OrdinalIgnoreCase)) ||
+        v.RuleId.StartsWith("analyzer:", StringComparison.OrdinalIgnoreCase) ||
+        analyzerRuleIds.Contains(v.RuleId) ||
+        IsRoslynAnalyzerRuleId(v.RuleId);
+
+    private static bool IsAnalyzerEvaluatedRule(EvaluatedRuleSummary r, HashSet<string> analyzerRuleIds) =>
+        r.Id.StartsWith("analyzer:", StringComparison.OrdinalIgnoreCase) ||
+        r.Name.EndsWith(" [analyzer]", StringComparison.Ordinal) ||
+        analyzerRuleIds.Contains(r.Id) ||
+        IsRoslynAnalyzerRuleId(r.Id);
+
+    private static (List<RuleViolation> Kept, int RemovedErrors, int RemovedWarnings, int RemovedInfo) FilterViolations(
+        IReadOnlyList<RuleViolation> violations,
+        HashSet<string> analyzerRuleIds)
+    {
+        var kept = new List<RuleViolation>(violations.Count);
+        var removedErrors = 0;
+        var removedWarnings = 0;
+        var removedInfo = 0;
+        foreach (var v in violations)
+        {
+            if (!IsAnalyzerViolation(v, analyzerRuleIds))
+            {
+                kept.Add(v);
+                continue;
+            }
+
+            switch (v.Severity)
+            {
+                case RuleSeverity.Error: removedErrors++; break;
+                case RuleSeverity.Warning: removedWarnings++; break;
+                default: removedInfo++; break;
+            }
+        }
+        return (kept, removedErrors, removedWarnings, removedInfo);
+    }
+
+    private static (List<EvaluatedRuleSummary> Kept, int RemovedRuleCount, int RemovedErrors, int RemovedWarnings, int RemovedInfo) FilterEvaluatedRules(
+        IReadOnlyList<EvaluatedRuleSummary> evaluatedRules,
+        HashSet<string> analyzerRuleIds)
+    {
+        var kept = new List<EvaluatedRuleSummary>(evaluatedRules.Count);
+        var removedErrors = 0;
+        var removedWarnings = 0;
+        var removedInfo = 0;
+        var removedRuleCount = 0;
+        foreach (var r in evaluatedRules)
+        {
+            if (!IsAnalyzerEvaluatedRule(r, analyzerRuleIds))
+            {
+                kept.Add(r);
+                continue;
+            }
+
+            removedRuleCount++;
+            switch (r.Severity)
+            {
+                case RuleSeverity.Error: removedErrors += r.ViolationCount; break;
+                case RuleSeverity.Warning: removedWarnings += r.ViolationCount; break;
+                default: removedInfo += r.ViolationCount; break;
+            }
+        }
+        return (kept, removedRuleCount, removedErrors, removedWarnings, removedInfo);
+    }
+
+    private static (int Errors, int Warnings, int Info, int Total, bool Truncated) RecomputeTotals(
+        RuleCheckReport report,
+        List<RuleViolation> keptViolations,
+        List<EvaluatedRuleSummary>? keptEvaluatedRules,
+        int removedErrors,
+        int removedWarnings,
+        int removedInfo,
+        int evalRemovedErrors,
+        int evalRemovedWarnings,
+        int evalRemovedInfo)
+    {
+        if (!report.Truncated)
+        {
+            return (
+                keptViolations.Count(v => v.Severity == RuleSeverity.Error),
+                keptViolations.Count(v => v.Severity == RuleSeverity.Warning),
+                keptViolations.Count(v => v.Severity == RuleSeverity.Info),
+                keptViolations.Count,
+                false);
+        }
+
+        if (keptEvaluatedRules is not null)
+        {
+            return RecomputeTruncatedWithRules(
+                report,
+                keptViolations,
+                keptEvaluatedRules,
+                removedErrors,
+                removedWarnings,
+                removedInfo,
+                evalRemovedErrors,
+                evalRemovedWarnings,
+                evalRemovedInfo);
+        }
+
+        return RecomputeTruncated(report, keptViolations, removedErrors, removedWarnings, removedInfo);
+    }
+
+    private static (int Errors, int Warnings, int Info, int Total, bool Truncated) RecomputeTruncatedWithRules(
+        RuleCheckReport report,
+        List<RuleViolation> keptViolations,
+        List<EvaluatedRuleSummary> keptEvaluatedRules,
+        int removedErrors,
+        int removedWarnings,
+        int removedInfo,
+        int evalRemovedErrors,
+        int evalRemovedWarnings,
+        int evalRemovedInfo)
+    {
+        var errors = Math.Max(
+            keptViolations.Count(v => v.Severity == RuleSeverity.Error),
+            report.ErrorCount - Math.Max(removedErrors, evalRemovedErrors));
+        var warnings = Math.Max(
+            keptViolations.Count(v => v.Severity == RuleSeverity.Warning),
+            report.WarningCount - Math.Max(removedWarnings, evalRemovedWarnings));
+        var info = Math.Max(
+            keptViolations.Count(v => v.Severity == RuleSeverity.Info),
+            report.InfoCount - Math.Max(removedInfo, evalRemovedInfo));
+        var total = Math.Max(keptViolations.Count, keptEvaluatedRules.Sum(r => r.ViolationCount));
+        return (errors, warnings, info, total, total > keptViolations.Count);
+    }
+
+    private static (int Errors, int Warnings, int Info, int Total, bool Truncated) RecomputeTruncated(
+        RuleCheckReport report,
+        List<RuleViolation> keptViolations,
+        int removedErrors,
+        int removedWarnings,
+        int removedInfo)
+    {
+        var errors = Math.Max(0, report.ErrorCount - removedErrors);
+        var warnings = Math.Max(0, report.WarningCount - removedWarnings);
+        var info = Math.Max(0, report.InfoCount - removedInfo);
+        var total = Math.Max(keptViolations.Count, errors + warnings + info);
+        return (errors, warnings, info, total, total > keptViolations.Count);
     }
 
     public static string SanitizeAnalyzerNoteForHtml(string note)

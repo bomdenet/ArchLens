@@ -180,27 +180,9 @@ internal static class HtmlReportFindingsSections
         RuleCheckReport? rulesReport,
         DeadCodeReport? deadCodeReport)
     {
-        var suppressedCycles = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-        if (rulesReport?.SuppressedCycles is { Count: > 0 } ruleSuppressed)
-        {
-            foreach (var (reason, count) in ruleSuppressed) suppressedCycles[reason] = count;
-        }
-        else if (overview.SuppressedNamespaceCycles is { Count: > 0 } overviewSuppressed)
-        {
-            foreach (var (reason, count) in overviewSuppressed) suppressedCycles[reason] = count;
-        }
-
+        var suppressedCycles = BuildSuppressedCycles(rulesReport, overview);
         var ackViolations = rulesReport?.AcknowledgedViolations ?? [];
-        var ackDeadCode = new List<DeadCodeAcknowledgement>();
-        if (rulesReport?.AcknowledgedDeadCode is { Count: > 0 } rAck) ackDeadCode.AddRange(rAck);
-        if (deadCodeReport?.Acknowledged is { Count: > 0 } dAck)
-        {
-            var seenSymbols = ackDeadCode.Select(a => a.Symbol).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            foreach (var a in dAck)
-            {
-                if (seenSymbols.Add(a.Symbol)) ackDeadCode.Add(a);
-            }
-        }
+        var ackDeadCode = BuildAcknowledgedDeadCode(rulesReport, deadCodeReport);
 
         if (suppressedCycles.Count == 0 && ackViolations.Count == 0 && ackDeadCode.Count == 0)
         {
@@ -212,37 +194,91 @@ internal static class HtmlReportFindingsSections
 
         if (suppressedCycles.Count > 0)
         {
-            sb.AppendLine("    <h3>Suppressed Cycles</h3>");
-            sb.AppendLine("    <ul>");
-            foreach (var (reason, count) in suppressedCycles.OrderByDescending(kv => kv.Value).ThenBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase))
-            {
-                sb.AppendLine($"      <li><code>{Esc(reason)}</code>: <strong>{count}</strong></li>");
-            }
-            sb.AppendLine("    </ul>");
+            AppendSuppressedCyclesSection(sb, suppressedCycles);
         }
 
         if (ackViolations.Count > 0)
         {
-            sb.AppendLine($"    <h3>Acknowledged Rule Violations ({ackViolations.Count})</h3>");
-            sb.AppendLine("    <div class=\"table-scroll\"><table class=\"data\"><thead><tr><th>Rule</th><th>Symbol</th><th>Reason</th></tr></thead><tbody>");
-            foreach (var a in ackViolations)
-            {
-                sb.AppendLine($"      <tr><td><code>{Esc(a.Violation.RuleId)}</code></td><td><code>{Esc(a.Symbol)}</code></td><td>{Esc(a.Reason)}</td></tr>");
-            }
-            sb.AppendLine("    </tbody></table></div>");
+            AppendAcknowledgedViolationsSection(sb, ackViolations);
         }
 
         if (ackDeadCode.Count > 0)
         {
-            sb.AppendLine($"    <h3>Acknowledged Dead Code ({ackDeadCode.Count})</h3>");
-            sb.AppendLine("    <div class=\"table-scroll\"><table class=\"data\"><thead><tr><th>Symbol</th><th>Reason</th></tr></thead><tbody>");
-            foreach (var a in ackDeadCode)
-            {
-                sb.AppendLine($"      <tr><td><code>{Esc(a.Symbol)}</code></td><td>{Esc(a.Reason)}</td></tr>");
-            }
-            sb.AppendLine("    </tbody></table></div>");
+            AppendAcknowledgedDeadCodeSection(sb, ackDeadCode);
         }
 
         sb.AppendLine("  </section>");
+    }
+
+    private static Dictionary<string, int> BuildSuppressedCycles(
+        RuleCheckReport? rulesReport,
+        SolutionOverviewReport overview)
+    {
+        var suppressedCycles = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        if (rulesReport?.SuppressedCycles is { Count: > 0 } ruleSuppressed)
+        {
+            foreach (var (reason, count) in ruleSuppressed) suppressedCycles[reason] = count;
+        }
+        else if (overview.SuppressedNamespaceCycles is { Count: > 0 } overviewSuppressed)
+        {
+            foreach (var (reason, count) in overviewSuppressed) suppressedCycles[reason] = count;
+        }
+
+        return suppressedCycles;
+    }
+
+    private static List<DeadCodeAcknowledgement> BuildAcknowledgedDeadCode(
+        RuleCheckReport? rulesReport,
+        DeadCodeReport? deadCodeReport)
+    {
+        var ackDeadCode = new List<DeadCodeAcknowledgement>();
+        if (rulesReport?.AcknowledgedDeadCode is { Count: > 0 } rAck) ackDeadCode.AddRange(rAck);
+        if (deadCodeReport?.Acknowledged is { Count: > 0 } dAck)
+        {
+            var seenSymbols = ackDeadCode.Select(a => a.Symbol).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            foreach (var a in dAck)
+            {
+                if (seenSymbols.Add(a.Symbol)) ackDeadCode.Add(a);
+            }
+        }
+
+        return ackDeadCode;
+    }
+
+    private static void AppendSuppressedCyclesSection(StringBuilder sb, Dictionary<string, int> suppressedCycles)
+    {
+        sb.AppendLine("    <h3>Suppressed Cycles</h3>");
+        sb.AppendLine("    <ul>");
+        foreach (var (reason, count) in suppressedCycles.OrderByDescending(kv => kv.Value).ThenBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase))
+        {
+            sb.AppendLine($"      <li><code>{Esc(reason)}</code>: <strong>{count}</strong></li>");
+        }
+        sb.AppendLine("    </ul>");
+    }
+
+    private static void AppendAcknowledgedViolationsSection(
+        StringBuilder sb,
+        IReadOnlyList<AcknowledgedRuleViolation> ackViolations)
+    {
+        sb.AppendLine($"    <h3>Acknowledged Rule Violations ({ackViolations.Count})</h3>");
+        sb.AppendLine("    <div class=\"table-scroll\"><table class=\"data\"><thead><tr><th>Rule</th><th>Symbol</th><th>Reason</th></tr></thead><tbody>");
+        foreach (var a in ackViolations)
+        {
+            sb.AppendLine($"      <tr><td><code>{Esc(a.Violation.RuleId)}</code></td><td><code>{Esc(a.Symbol)}</code></td><td>{Esc(a.Reason)}</td></tr>");
+        }
+        sb.AppendLine("    </tbody></table></div>");
+    }
+
+    private static void AppendAcknowledgedDeadCodeSection(
+        StringBuilder sb,
+        List<DeadCodeAcknowledgement> ackDeadCode)
+    {
+        sb.AppendLine($"    <h3>Acknowledged Dead Code ({ackDeadCode.Count})</h3>");
+        sb.AppendLine("    <div class=\"table-scroll\"><table class=\"data\"><thead><tr><th>Symbol</th><th>Reason</th></tr></thead><tbody>");
+        foreach (var a in ackDeadCode)
+        {
+            sb.AppendLine($"      <tr><td><code>{Esc(a.Symbol)}</code></td><td>{Esc(a.Reason)}</td></tr>");
+        }
+        sb.AppendLine("    </tbody></table></div>");
     }
 }

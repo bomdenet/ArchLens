@@ -1,5 +1,3 @@
-using System.Diagnostics;
-using System.Text;
 using ArchLens.Analysis;
 using ArchLens.Extraction.Roslyn;
 using ArchLens.Model;
@@ -136,71 +134,21 @@ internal static class BaselineResolver
         return (null, false);
     }
 
-    public static async Task<string?> TryResolveGitRefRuleFingerprintAsync(
+    public static Task<string?> TryResolveGitRefRuleFingerprintAsync(
         string targetPath,
         string resolvedSha,
         YamlRuleSetProvider yamlProvider,
         string? rootNamespaceOverride,
-        string? currentRuleFingerprint = null)
-    {
-        if (string.IsNullOrWhiteSpace(resolvedSha)) return null;
-
-        try
-        {
-            var fullTarget = Path.GetFullPath(targetPath);
-            var workDir = Directory.Exists(fullTarget) ? fullTarget : Path.GetDirectoryName(fullTarget);
-            if (string.IsNullOrWhiteSpace(workDir) || !Directory.Exists(workDir)) return null;
-
-            var (rootExit, rootOut) = await RunGitStdoutAsync(["rev-parse", "--show-toplevel"], workDir);
-            if (rootExit != 0 || string.IsNullOrWhiteSpace(rootOut)) return null;
-
-            var repoRoot = Path.GetFullPath(rootOut.Trim());
-            var startDir = CliContext.ResolveCliTargetRoot(targetPath);
-            var relDir = Path.GetRelativePath(repoRoot, startDir).Replace('\\', '/');
-            if (relDir.StartsWith("..", StringComparison.Ordinal))
-            {
-                relDir = Path.GetRelativePath(repoRoot, workDir).Replace('\\', '/');
-                if (relDir.StartsWith("..", StringComparison.Ordinal)) return null;
-            }
-
-            string[] candidates = [".archlens.yaml", ".archlens.yml", "archlens.yaml", "archlens.yml"];
-            var currentRel = relDir == "." ? string.Empty : relDir.Trim('/');
-            while (true)
-            {
-                foreach (var candidate in candidates)
-                {
-                    var gitRelPath = string.IsNullOrEmpty(currentRel) ? candidate : $"{currentRel}/{candidate}";
-                    var (existsExit, _) = await RunGitStdoutAsync(["cat-file", "-e", $"{resolvedSha}:{gitRelPath}"], repoRoot);
-                    if (existsExit != 0) continue;
-
-                    var (catExit, yamlText) = await RunGitStdoutAsync(["cat-file", "--filters", $"{resolvedSha}:{gitRelPath}"], repoRoot);
-                    if (catExit != 0) (catExit, yamlText) = await RunGitStdoutAsync(["show", $"{resolvedSha}:{gitRelPath}"], repoRoot);
-                    if (catExit != 0) return null;
-
-                    var fp = await ComputeYamlFingerprintAsync(yamlProvider, yamlText, rootNamespaceOverride);
-                    if (currentRuleFingerprint is not null && !string.Equals(fp, currentRuleFingerprint, StringComparison.Ordinal))
-                    {
-                        var altText = yamlText.Contains("\r\n", StringComparison.Ordinal)
-                            ? yamlText.Replace("\r\n", "\n", StringComparison.Ordinal)
-                            : yamlText.Replace("\n", "\r\n", StringComparison.Ordinal);
-                        var altFp = await ComputeYamlFingerprintAsync(yamlProvider, altText, rootNamespaceOverride);
-                        if (string.Equals(altFp, currentRuleFingerprint, StringComparison.Ordinal)) return altFp;
-                    }
-                    return fp;
-                }
-
-                if (string.IsNullOrEmpty(currentRel)) break;
-                var slash = currentRel.LastIndexOf('/');
-                currentRel = slash > 0 ? currentRel[..slash] : string.Empty;
-            }
-
-            return YamlRuleSetProvider.GetConfigurationFingerprint(null, null, rootNamespaceOverride);
-        }
-        catch
-        {
-            return null;
-        }
-    }
+        string? currentRuleFingerprint = null,
+        CancellationToken cancellationToken = default) =>
+        GitRefRuleFingerprintResolver.TryResolveAsync(
+            targetPath,
+            resolvedSha,
+            yamlProvider,
+            rootNamespaceOverride,
+            currentRuleFingerprint,
+            cancellationToken,
+            CliContext.ResolveCliTargetRoot);
 
     private static bool TryLoadSqliteBaseline(
         CliContext ctx,
@@ -238,49 +186,5 @@ internal static class BaselineResolver
         var timePart = !string.IsNullOrWhiteSpace(savedAt) ? $"saved {savedAt}" : null;
         var details = string.Join(", ", new[] { headPart, timePart }.Where(s => !string.IsNullOrWhiteSpace(s)));
         return string.IsNullOrWhiteSpace(details) ? "sqlite-baseline" : $"sqlite-baseline ({details})";
-    }
-
-    private static async Task<string> ComputeYamlFingerprintAsync(
-        YamlRuleSetProvider yamlProvider,
-        string yamlText,
-        string? rootNamespaceOverride)
-    {
-        var tempFile = Path.Combine(Path.GetTempPath(), $"archlens-git-rules-{Guid.NewGuid():N}.yaml");
-        try
-        {
-            await File.WriteAllTextAsync(tempFile, yamlText);
-            _ = yamlProvider.LoadRules(
-                tempFile, rootNamespaceOverride, extraPresets: null,
-                out var yamlRootNs, out var fileFp, out var mergedPresets);
-            var effRootNs = !string.IsNullOrWhiteSpace(rootNamespaceOverride) ? rootNamespaceOverride : yamlRootNs;
-            return YamlRuleSetProvider.GetConfigurationFingerprint(fileFp, mergedPresets, effRootNs);
-        }
-        finally
-        {
-            try { if (File.Exists(tempFile)) File.Delete(tempFile); } catch { }
-        }
-    }
-
-    private static async Task<(int ExitCode, string StdOut)> RunGitStdoutAsync(IReadOnlyList<string> args, string workingDirectory)
-    {
-        var psi = new ProcessStartInfo
-        {
-            FileName = "git",
-            WorkingDirectory = workingDirectory,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            StandardOutputEncoding = Encoding.UTF8,
-            UseShellExecute = false,
-            CreateNoWindow = true
-        };
-        foreach (var arg in args) psi.ArgumentList.Add(arg);
-
-        using var proc = Process.Start(psi);
-        if (proc is null) return (-1, string.Empty);
-        var stdoutTask = proc.StandardOutput.ReadToEndAsync();
-        var stderrTask = proc.StandardError.ReadToEndAsync();
-        await proc.WaitForExitAsync();
-        _ = await stderrTask;
-        return (proc.ExitCode, await stdoutTask);
     }
 }

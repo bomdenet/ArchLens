@@ -65,31 +65,7 @@ internal static class HotspotsCommand
             return report;
         }
 
-        object itemsPayload = isGodClassSort || isApprox || isMethodScope
-            ? report.Items.Select(item => new
-            {
-                item.NodeId,
-                Name = item.Kind == NodeKind.Method ? CliFormatting.CompactMethodSignature(item.Name) : item.Name,
-                item.Kind,
-                item.AfferentCoupling,
-                item.EfferentCoupling,
-                item.Instability,
-                item.Abstractness,
-                item.DistanceFromMainSequence,
-                item.CyclomaticComplexity,
-                item.MaxMethodComplexity,
-                item.LineCount,
-                item.ConstructorParameterCount,
-                item.Location,
-                cognitiveComplexity = isApprox ? (int?)null : item.CognitiveComplexity,
-                maxMethodCognitiveComplexity = isApprox ? (int?)null : item.MaxMethodCognitiveComplexity,
-                item.Lcom4,
-                item.CustomMetrics,
-                item.PeakComplexityMethodName,
-                item.PeakCognitiveMethodName,
-                godClassScore = isGodClassSort ? (double?)ArchitectureAnalyzerService.ComputeGodClassScore(item) : null
-            }).ToList()
-            : report.Items;
+        object itemsPayload = BuildItemsPayload(report, isGodClassSort, isApprox, isMethodScope);
 
         return new
         {
@@ -101,6 +77,38 @@ internal static class HotspotsCommand
             loadStatus,
             items = itemsPayload
         };
+    }
+
+    private static object BuildItemsPayload(HotspotsReport report, bool isGodClassSort, bool isApprox, bool isMethodScope)
+    {
+        if (!isGodClassSort && !isApprox && !isMethodScope)
+        {
+            return report.Items;
+        }
+
+        return report.Items.Select(item => new
+        {
+            item.NodeId,
+            Name = item.Kind == NodeKind.Method ? CliFormatting.CompactMethodSignature(item.Name) : item.Name,
+            item.Kind,
+            item.AfferentCoupling,
+            item.EfferentCoupling,
+            item.Instability,
+            item.Abstractness,
+            item.DistanceFromMainSequence,
+            item.CyclomaticComplexity,
+            item.MaxMethodComplexity,
+            item.LineCount,
+            item.ConstructorParameterCount,
+            item.Location,
+            cognitiveComplexity = isApprox ? (int?)null : item.CognitiveComplexity,
+            maxMethodCognitiveComplexity = isApprox ? (int?)null : item.MaxMethodCognitiveComplexity,
+            item.Lcom4,
+            item.CustomMetrics,
+            item.PeakComplexityMethodName,
+            item.PeakCognitiveMethodName,
+            godClassScore = isGodClassSort ? (double?)ArchitectureAnalyzerService.ComputeGodClassScore(item) : null
+        }).ToList();
     }
 
     private static void RenderText(TextWriter w, CodeGraph graph, string sortBy, HotspotsReport report)

@@ -62,34 +62,7 @@ internal static class McpSchemaEnhancer
 
             if (node["properties"] is JsonObject props)
             {
-                foreach (var (paramName, propNode) in props)
-                {
-                    if (propNode is not JsonObject propObj)
-                    {
-                        continue;
-                    }
-
-                    if (propObj["default"] is null && propObj.ContainsKey("default"))
-                    {
-                        propObj.Remove("default");
-                        modified = true;
-                    }
-
-                    if (TryGetEnumValues(tool.Name, paramName, out var enumValues))
-                    {
-                        var arr = new JsonArray();
-                        foreach (var v in enumValues)
-                        {
-                            arr.Add(v);
-                        }
-                        if (IsNullableSchemaType(propObj))
-                        {
-                            arr.Add((JsonNode?)null);
-                        }
-                        propObj["enum"] = arr;
-                        modified = true;
-                    }
-                }
+                modified |= EnhanceProperties(tool.Name, props);
             }
 
             if (modified)
@@ -98,6 +71,40 @@ internal static class McpSchemaEnhancer
                 tool.InputSchema = doc.RootElement.Clone();
             }
         }
+    }
+
+    private static bool EnhanceProperties(string toolName, JsonObject props)
+    {
+        var modified = false;
+        foreach (var (paramName, propNode) in props)
+        {
+            if (propNode is not JsonObject propObj)
+            {
+                continue;
+            }
+
+            if (propObj["default"] is null && propObj.ContainsKey("default"))
+            {
+                propObj.Remove("default");
+                modified = true;
+            }
+
+            if (TryGetEnumValues(toolName, paramName, out var enumValues))
+            {
+                var arr = new JsonArray();
+                foreach (var v in enumValues)
+                {
+                    arr.Add(v);
+                }
+                if (IsNullableSchemaType(propObj))
+                {
+                    arr.Add((JsonNode?)null);
+                }
+                propObj["enum"] = arr;
+                modified = true;
+            }
+        }
+        return modified;
     }
 
     private static bool IsNullableSchemaType(JsonObject propObj) =>

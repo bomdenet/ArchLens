@@ -36,109 +36,38 @@ internal static class McpDiffCoordinator
         McpToolInputParser.RequireNonNegative(offset, "offset");
         var hasGitRef = !string.IsNullOrWhiteSpace(gitRef);
         ValidateCombination(hasGitRef, saveBaseline, resetBaseline, baselineFile);
-
-        if (hasGitRef)
-        {
-            GitWorktreeBaselineExtractor.ValidateGitRef(gitRef!);
-            McpWorkspacePaths.EnsureRoslynBackendForGitRef(path, backend);
-        }
-
-        var workspaceRoot = McpWorkspacePaths.ResolveTargetWorkspaceRoot(path);
-        if (saveBaseline)
-        {
-            McpWorkspacePaths.ResolveWorkspaceBaselineSavePath(
-                !string.IsNullOrWhiteSpace(baselineFile) ? baselineFile : BaselineStore.DefaultFileName,
-                workspaceRoot);
-        }
+        var workspaceRoot = PrepareWorkspace(path, gitRef, backend, saveBaseline, baselineFile);
 
         var (explicitBaseline, explicitBaselinePath, explicitError) = LoadExplicitBaseline(baselineFile, workspaceRoot, saveBaseline, resetBaseline);
         if (explicitError is not null) return explicitError;
 
         var (baseRules, source, yamlRootNamespace, ruleFingerprint) = McpRuleLoader.LoadRulesOrDefaults(ruleProviders, path, rulesPath, preset, rootNamespace);
-        var effectiveRootNamespace = !string.IsNullOrWhiteSpace(rootNamespace) ? rootNamespace : yamlRootNamespace;
+        var effectiveRootNamespace = ResolveRootNamespace(rootNamespace, yamlRootNamespace);
 
-        var baseNeedsMethods = includeMethods ||
-            McpRuleLoader.RulesRequireMethodGraph(baseRules) ||
-            explicitBaseline?.Graph.MethodsIncluded == true;
+        var baseNeedsMethods = ComputeBaseNeedsMethods(includeMethods, baseRules, explicitBaseline);
         var baseOpts = new ExtractionOptions(IncludeTestProjects: includeTests, IncludeMethods: baseNeedsMethods, TargetFramework: McpToolInputParser.NormalizeTfm(targetFramework), Backend: backend);
-        var hasExplicitSessionBaseline = !hasGitRef && !saveBaseline && !resetBaseline && explicitBaseline is null &&
-            sessions.HasExplicitBaseline(path, baseOpts);
+        var hasExplicitSessionBaseline = ResolveHasExplicitSessionBaseline(
+            sessions, path, baseOpts, hasGitRef, saveBaseline, resetBaseline, explicitBaseline);
 
-        ArchitectureSnapshot? discoveredBaseline = null;
-        string? discoveredBaselinePath = null;
-        if (!hasGitRef && explicitBaseline is null && !saveBaseline && !resetBaseline && !hasExplicitSessionBaseline &&
-            (BaselineStore.DiscoverBaselineFile(workspaceRoot) ?? BaselineStore.DiscoverBaselineFile(path)) is { } discPath)
-        {
-            discoveredBaseline = BaselineStore.Load(discPath);
-            discoveredBaselinePath = discPath;
-        }
+        var (discoveredBaseline, discoveredBaselinePath, persistedBaseline, persistedSavedAt, persistedGitHead) =
+            ResolveImplicitBaselines(
+                sessions, path, workspaceRoot, baseOpts, hasGitRef, saveBaseline, resetBaseline,
+                explicitBaseline, hasExplicitSessionBaseline);
 
-        ArchitectureSnapshot? persistedBaseline = null;
-        string? persistedSavedAt = null;
-        string? persistedGitHead = null;
-        if (!hasGitRef && explicitBaseline is null && !saveBaseline && !resetBaseline && !hasExplicitSessionBaseline && discoveredBaseline is null)
-        {
-            sessions.TryGetPersistentBaseline(path, baseOpts, out persistedBaseline, out persistedSavedAt, out persistedGitHead);
-        }
-
-        var needsMethods = baseNeedsMethods ||
-            discoveredBaseline?.Graph.MethodsIncluded == true ||
-            persistedBaseline?.Graph.MethodsIncluded == true;
-        var opts = baseNeedsMethods == needsMethods
-            ? baseOpts
-            : baseOpts with { IncludeMethods = needsMethods };
-
+        var opts = ResolveExtractionOptions(baseOpts, baseNeedsMethods, discoveredBaseline, persistedBaseline);
         var existingSessionBaseline = sessions.GetBaseline(path, opts);
         hasExplicitSessionBaseline = sessions.HasExplicitBaseline(path, opts);
         var current = (await sessions.GetOrLoadAsync(path, forceRefresh: false, opts, cancellationToken))
             with { RuleConfigurationFingerprint = ruleFingerprint };
 
-        if (current.Graph.LoadStatus is { Degraded: true } degCurr && !includeDegraded)
-        {
-            var degNames = degCurr.DegradedProjects is { Count: > 0 } ? $"; degraded: {string.Join(", ", degCurr.DegradedProjects)}" : "";
-            var actionDesc = saveBaseline ? "save baseline from" : resetBaseline ? "reset baseline to" : "diff against";
-            return McpResponseFormatter.Error(
-                "degraded_workspace",
-                $"Refusing to {actionDesc} degraded workspace ({degCurr.ProjectsLoaded}/{degCurr.ProjectsExpected} projects loaded cleanly{degNames}).",
-                path,
-                "Fix restore/compile errors first, or pass includeDegraded: true to explicitly operate on a partial workspace.");
-        }
+        var degradedError = CheckCurrentDegraded(current, includeDegraded, saveBaseline, resetBaseline, path);
+        if (degradedError is not null) return degradedError;
 
         if (saveBaseline)
-        {
-            var savePath = McpWorkspacePaths.ResolveWorkspaceBaselineSavePath(
-                !string.IsNullOrWhiteSpace(baselineFile) ? baselineFile : BaselineStore.DefaultFileName,
-                current.Graph.RootPath);
-            BaselineStore.Save(savePath, current);
-            sessions.SavePersistentBaseline(path, current, opts, await GitWorktreeBaselineExtractor.TryGetGitHeadShaAsync(path, cancellationToken));
-            return McpResponseFormatter.Ok(new
-            {
-                status = "baseline_saved",
-                baselineFile = savePath,
-                baselineSource = savePath,
-                snapshotId = current.SnapshotId,
-                capturedAt = current.CapturedAt,
-                loadStatus = McpResponseFormatter.FormatCompactLoadStatus(current.Graph.LoadStatus)
-            });
-        }
+            return await SaveBaselineAsync(sessions, path, baselineFile, current, opts, cancellationToken);
 
         if (resetBaseline)
-        {
-            sessions.SavePersistentBaseline(path, current, opts, await GitWorktreeBaselineExtractor.TryGetGitHeadShaAsync(path, cancellationToken));
-            var existingDiskBaseline = BaselineStore.DiscoverBaselineFile(workspaceRoot) ?? BaselineStore.DiscoverBaselineFile(path);
-            var resetNote = existingDiskBaseline is not null
-                ? $"Session and local-cache baseline reset. Note: '{existingDiskBaseline}' still exists on disk and will be preferred after restart unless overwritten with saveBaseline: true."
-                : null;
-            return McpResponseFormatter.Ok(new
-            {
-                status = "baseline_set",
-                baselineSource = "local-cache",
-                snapshotId = current.SnapshotId,
-                capturedAt = current.CapturedAt,
-                note = resetNote,
-                loadStatus = McpResponseFormatter.FormatCompactLoadStatus(current.Graph.LoadStatus)
-            });
-        }
+            return await ResetBaselineAsync(sessions, workspaceRoot, path, current, opts, cancellationToken);
 
         var (baseline, baselineSource) = await ResolveBaselineAsync(
             ruleProviders, persistentCache, path, opts, gitRef, hasGitRef, rootNamespace, ruleFingerprint,
@@ -147,27 +76,10 @@ internal static class McpDiffCoordinator
             current, cancellationToken);
 
         if (baseline is null)
-        {
-            sessions.SavePersistentBaseline(path, current, opts, await GitWorktreeBaselineExtractor.TryGetGitHeadShaAsync(path, cancellationToken));
-            return McpResponseFormatter.Ok(new
-            {
-                status = "baseline_set",
-                baselineSource = "local-cache",
-                snapshotId = current.SnapshotId,
-                capturedAt = current.CapturedAt,
-                loadStatus = McpResponseFormatter.FormatCompactLoadStatus(current.Graph.LoadStatus)
-            });
-        }
+            return await SetSessionBaselineAsync(sessions, path, current, opts, cancellationToken);
 
-        if (baseline.Graph.LoadStatus is { Degraded: true } degBase && !includeDegraded)
-        {
-            var degNames = degBase.DegradedProjects is { Count: > 0 } ? $"; degraded: {string.Join(", ", degBase.DegradedProjects)}" : "";
-            return McpResponseFormatter.Error(
-                "degraded_workspace",
-                $"Refusing to diff against degraded baseline '{baseline.SnapshotId}' ({degBase.ProjectsLoaded}/{degBase.ProjectsExpected} projects loaded cleanly{degNames}).",
-                baselineSource,
-                "Re-capture the baseline from a healthy workspace, or pass includeDegraded: true to explicitly compare against a degraded baseline.");
-        }
+        var baselineError = CheckDegradedBaseline(baseline, baselineSource, includeDegraded);
+        if (baselineError is not null) return baselineError;
 
         using var plugins = McpRuleLoader.LoadRepoPlugins(pluginOptions, current.Graph.RootPath, out var pluginNote);
         var allRules = McpRuleLoader.CombineAndValidateRules(baseRules, plugins.Rules);
@@ -182,6 +94,213 @@ internal static class McpDiffCoordinator
         var scopeWarning = BaselineStore.GetScopeMismatchWarning(baseline, current);
         return McpResponseFormatter.Ok(McpResponseFormatter.FormatDiff(
             source, baselineSource, identicalSnapshot, allDiags, diff, current.Graph.LoadStatus, scopeWarning, offset, maxViolations, summaryOnly));
+    }
+
+    private static string PrepareWorkspace(
+        string path,
+        string? gitRef,
+        string? backend,
+        bool saveBaseline,
+        string? baselineFile)
+    {
+        if (!string.IsNullOrWhiteSpace(gitRef))
+        {
+            GitWorktreeBaselineExtractor.ValidateGitRef(gitRef!);
+            McpWorkspacePaths.EnsureRoslynBackendForGitRef(path, backend);
+        }
+
+        var workspaceRoot = McpWorkspacePaths.ResolveTargetWorkspaceRoot(path);
+        if (saveBaseline)
+        {
+            McpWorkspacePaths.ResolveWorkspaceBaselineSavePath(
+                !string.IsNullOrWhiteSpace(baselineFile) ? baselineFile : BaselineStore.DefaultFileName,
+                workspaceRoot);
+        }
+        return workspaceRoot;
+    }
+
+    private static string? ResolveRootNamespace(string? rootNamespace, string? yamlRootNamespace) =>
+        !string.IsNullOrWhiteSpace(rootNamespace) ? rootNamespace : yamlRootNamespace;
+
+    private static bool ComputeBaseNeedsMethods(
+        bool includeMethods,
+        IReadOnlyList<IArchitectureRule> baseRules,
+        ArchitectureSnapshot? explicitBaseline) =>
+        includeMethods ||
+        McpRuleLoader.RulesRequireMethodGraph(baseRules) ||
+        explicitBaseline?.Graph.MethodsIncluded == true;
+
+    private static bool ResolveHasExplicitSessionBaseline(
+        WorkspaceSessionManager sessions,
+        string path,
+        ExtractionOptions opts,
+        bool hasGitRef,
+        bool saveBaseline,
+        bool resetBaseline,
+        ArchitectureSnapshot? explicitBaseline)
+    {
+        if (hasGitRef) return false;
+        if (saveBaseline) return false;
+        if (resetBaseline) return false;
+        if (explicitBaseline is not null) return false;
+        return sessions.HasExplicitBaseline(path, opts);
+    }
+
+    private static (
+        ArchitectureSnapshot? DiscoveredBaseline,
+        string? DiscoveredBaselinePath,
+        ArchitectureSnapshot? PersistedBaseline,
+        string? PersistedSavedAt,
+        string? PersistedGitHead) ResolveImplicitBaselines(
+        WorkspaceSessionManager sessions,
+        string path,
+        string workspaceRoot,
+        ExtractionOptions baseOpts,
+        bool hasGitRef,
+        bool saveBaseline,
+        bool resetBaseline,
+        ArchitectureSnapshot? explicitBaseline,
+        bool hasExplicitSessionBaseline)
+    {
+        var canUseImplicitBaseline = !hasGitRef &&
+            explicitBaseline is null &&
+            !saveBaseline &&
+            !resetBaseline &&
+            !hasExplicitSessionBaseline;
+        if (!canUseImplicitBaseline) return (null, null, null, null, null);
+
+        var discoveredPath = BaselineStore.DiscoverBaselineFile(workspaceRoot) ??
+                             BaselineStore.DiscoverBaselineFile(path);
+        if (discoveredPath is not null)
+        {
+            var discoveredBaseline = BaselineStore.Load(discoveredPath);
+            return (discoveredBaseline, discoveredPath, null, null, null);
+        }
+
+        ArchitectureSnapshot? persistedBaseline;
+        string? persistedSavedAt;
+        string? persistedGitHead;
+        sessions.TryGetPersistentBaseline(
+            path, baseOpts, out persistedBaseline, out persistedSavedAt, out persistedGitHead);
+        return (null, null, persistedBaseline, persistedSavedAt, persistedGitHead);
+    }
+
+    private static ExtractionOptions ResolveExtractionOptions(
+        ExtractionOptions baseOpts,
+        bool baseNeedsMethods,
+        ArchitectureSnapshot? discoveredBaseline,
+        ArchitectureSnapshot? persistedBaseline)
+    {
+        var needsMethods = baseNeedsMethods ||
+            discoveredBaseline?.Graph.MethodsIncluded == true ||
+            persistedBaseline?.Graph.MethodsIncluded == true;
+        if (baseNeedsMethods == needsMethods) return baseOpts;
+        return baseOpts with { IncludeMethods = needsMethods };
+    }
+
+    private static CallToolResult? CheckCurrentDegraded(
+        ArchitectureSnapshot current,
+        bool includeDegraded,
+        bool saveBaseline,
+        bool resetBaseline,
+        string path)
+    {
+        if (current.Graph.LoadStatus is not { Degraded: true } degCurr) return null;
+        if (includeDegraded) return null;
+        var degNames = degCurr.DegradedProjects is { Count: > 0 }
+            ? $"; degraded: {string.Join(", ", degCurr.DegradedProjects)}"
+            : "";
+        var actionDesc = saveBaseline
+            ? "save baseline from"
+            : resetBaseline ? "reset baseline to" : "diff against";
+        return McpResponseFormatter.Error(
+            "degraded_workspace",
+            $"Refusing to {actionDesc} degraded workspace ({degCurr.ProjectsLoaded}/{degCurr.ProjectsExpected} projects loaded cleanly{degNames}).",
+            path,
+            "Fix restore/compile errors first, or pass includeDegraded: true to explicitly operate on a partial workspace.");
+    }
+
+    private static CallToolResult? CheckDegradedBaseline(
+        ArchitectureSnapshot baseline,
+        string baselineSource,
+        bool includeDegraded)
+    {
+        if (baseline.Graph.LoadStatus is not { Degraded: true } degBase) return null;
+        if (includeDegraded) return null;
+        var degNames = degBase.DegradedProjects is { Count: > 0 }
+            ? $"; degraded: {string.Join(", ", degBase.DegradedProjects)}"
+            : "";
+        return McpResponseFormatter.Error(
+            "degraded_workspace",
+            $"Refusing to diff against degraded baseline '{baseline.SnapshotId}' ({degBase.ProjectsLoaded}/{degBase.ProjectsExpected} projects loaded cleanly{degNames}).",
+            baselineSource,
+            "Re-capture the baseline from a healthy workspace, or pass includeDegraded: true to explicitly compare against a degraded baseline.");
+    }
+
+    private static async Task<CallToolResult> SaveBaselineAsync(
+        WorkspaceSessionManager sessions,
+        string path,
+        string? baselineFile,
+        ArchitectureSnapshot current,
+        ExtractionOptions opts,
+        CancellationToken cancellationToken)
+    {
+        var savePath = McpWorkspacePaths.ResolveWorkspaceBaselineSavePath(
+            !string.IsNullOrWhiteSpace(baselineFile) ? baselineFile : BaselineStore.DefaultFileName,
+            current.Graph.RootPath);
+        BaselineStore.Save(savePath, current);
+        sessions.SavePersistentBaseline(path, current, opts, await GitWorktreeBaselineExtractor.TryGetGitHeadShaAsync(path, cancellationToken));
+        return McpResponseFormatter.Ok(new
+        {
+            status = "baseline_saved",
+            baselineFile = savePath,
+            baselineSource = savePath,
+            snapshotId = current.SnapshotId,
+            capturedAt = current.CapturedAt,
+            loadStatus = McpResponseFormatter.FormatCompactLoadStatus(current.Graph.LoadStatus)
+        });
+    }
+
+    private static async Task<CallToolResult> ResetBaselineAsync(
+        WorkspaceSessionManager sessions,
+        string workspaceRoot,
+        string path,
+        ArchitectureSnapshot current,
+        ExtractionOptions opts,
+        CancellationToken cancellationToken)
+    {
+        sessions.SavePersistentBaseline(path, current, opts, await GitWorktreeBaselineExtractor.TryGetGitHeadShaAsync(path, cancellationToken));
+        var existingDiskBaseline = BaselineStore.DiscoverBaselineFile(workspaceRoot) ?? BaselineStore.DiscoverBaselineFile(path);
+        var resetNote = existingDiskBaseline is not null
+            ? $"Session and local-cache baseline reset. Note: '{existingDiskBaseline}' still exists on disk and will be preferred after restart unless overwritten with saveBaseline: true."
+            : null;
+        return McpResponseFormatter.Ok(new
+        {
+            status = "baseline_set",
+            baselineSource = "local-cache",
+            snapshotId = current.SnapshotId,
+            capturedAt = current.CapturedAt,
+            note = resetNote,
+            loadStatus = McpResponseFormatter.FormatCompactLoadStatus(current.Graph.LoadStatus)
+        });
+    }
+
+    private static async Task<CallToolResult> SetSessionBaselineAsync(
+        WorkspaceSessionManager sessions,
+        string path,
+        ArchitectureSnapshot current,
+        ExtractionOptions opts,
+        CancellationToken cancellationToken)
+    {
+        sessions.SavePersistentBaseline(path, current, opts, await GitWorktreeBaselineExtractor.TryGetGitHeadShaAsync(path, cancellationToken));
+        return McpResponseFormatter.Ok(new
+        {
+            status = "baseline_set",
+            baselineSource = "local-cache",
+            snapshotId = current.SnapshotId,
+            capturedAt = current.CapturedAt,
+            loadStatus = McpResponseFormatter.FormatCompactLoadStatus(current.Graph.LoadStatus)
+        });
     }
 
     private static void ValidateCombination(bool hasGitRef, bool saveBaseline, bool resetBaseline, string? baselineFile)

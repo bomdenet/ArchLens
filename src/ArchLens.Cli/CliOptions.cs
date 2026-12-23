@@ -67,13 +67,13 @@ internal static class CliOptionsParser
 
     public static CliParseOutcome Parse(string[] args)
     {
-        if (args.Length == 0 || (args.Length == 1 && args[0] is "-h" or "--help" or "help"))
+        if (IsHelpInvocation(args))
         {
             CliHelp.PrintHelp();
             return new CliParseOutcome(true, 0, null);
         }
 
-        if (args.Length == 1 && args[0] is "-v" or "--version" or "version")
+        if (IsVersionInvocation(args))
         {
             Console.WriteLine($"ArchLens {CliHelp.GetVersion()}");
             return new CliParseOutcome(true, 0, null);
@@ -89,6 +89,41 @@ internal static class CliOptionsParser
             return tokenOutcome;
         }
 
+        var commandOutcome = ValidateCommandName(command);
+        if (commandOutcome is not null)
+        {
+            return commandOutcome;
+        }
+
+        var posError = ValidatePositionals(command!, positional, options);
+        if (posError is not null)
+        {
+            return posError;
+        }
+
+        var validationError = ValidateOptions(command!, options);
+        if (validationError is not null)
+        {
+            return validationError;
+        }
+
+        var requiredPosError = ValidateRequiredArguments(command!, positional, options);
+        if (requiredPosError is not null)
+        {
+            return requiredPosError;
+        }
+
+        return new CliParseOutcome(false, 0, BuildRequest(command!, positional, options));
+    }
+
+    private static bool IsHelpInvocation(string[] args) =>
+        args.Length == 0 || (args.Length == 1 && args[0] is "-h" or "--help" or "help");
+
+    private static bool IsVersionInvocation(string[] args) =>
+        args.Length == 1 && args[0] is "-v" or "--version" or "version";
+
+    private static CliParseOutcome? ValidateCommandName(string? command)
+    {
         if (string.IsNullOrWhiteSpace(command) || command is "help")
         {
             CliHelp.PrintHelp();
@@ -108,15 +143,15 @@ internal static class CliOptionsParser
             return new CliParseOutcome(true, 2, null);
         }
 
-        var posError = ValidatePositionals(command, positional, options);
-        if (posError is not null)
-        {
-            return posError;
-        }
+        return null;
+    }
 
+    private static CliParseOutcome? ValidateOptions(string command, Dictionary<string, string> options)
+    {
         try
         {
             CliOptionsValidator.Validate(command, options);
+            return null;
         }
         catch (ArgumentException ex)
         {
@@ -124,15 +159,11 @@ internal static class CliOptionsParser
             Console.Error.WriteLine("Hint: Run 'archlens --help' to inspect valid options and syntax.");
             return new CliParseOutcome(true, 2, null);
         }
-
-        var requiredPosError = ValidateRequiredArguments(command, positional, options);
-        if (requiredPosError is not null)
-        {
-            return requiredPosError;
-        }
-
-        return new CliParseOutcome(false, 0, BuildRequest(command, positional, options));
     }
+
+    private static bool IsHelpFlag(string arg) => arg is "-h" or "--help";
+
+    private static bool IsVersionFlag(string arg) => arg is "-v" or "--version";
 
     private static CliParseOutcome? ParseTokens(
         string[] args,
@@ -150,13 +181,13 @@ internal static class CliOptionsParser
                 continue;
             }
 
-            if (parsingOptions && arg is "-h" or "--help")
+            if (parsingOptions && IsHelpFlag(arg))
             {
                 CliHelp.PrintHelp();
                 return new CliParseOutcome(true, 0, null);
             }
 
-            if (parsingOptions && arg is "-v" or "--version")
+            if (parsingOptions && IsVersionFlag(arg))
             {
                 Console.WriteLine($"ArchLens {CliHelp.GetVersion()}");
                 return new CliParseOutcome(true, 0, null);
@@ -165,8 +196,7 @@ internal static class CliOptionsParser
             if (parsingOptions && arg.StartsWith("--", StringComparison.Ordinal))
             {
                 // Allow SQL line comments (e.g. "-- comment\nSELECT ...") as the positional query string for `query`.
-                if (command == "query" && positional.Count >= 1 &&
-                    (arg.StartsWith("-- ", StringComparison.Ordinal) || arg.Contains('\n') || arg.Contains(' ')))
+                if (IsQueryCommentPositional(command, positional, arg))
                 {
                     positional.Add(arg);
                     continue;
@@ -180,17 +210,29 @@ internal static class CliOptionsParser
                 continue;
             }
 
-            if (command is null)
-            {
-                command = arg.ToLowerInvariant();
-            }
-            else
-            {
-                positional.Add(arg);
-            }
+            AddPositionalOrCommand(arg, ref command, positional);
         }
 
         return null;
+    }
+
+    private static bool IsQueryCommentPositional(string? command, List<string> positional, string arg) =>
+        command == "query" &&
+        positional.Count >= 1 &&
+        (arg.StartsWith("-- ", StringComparison.Ordinal) ||
+         arg.Contains('\n') ||
+         arg.Contains(' '));
+
+    private static void AddPositionalOrCommand(string arg, ref string? command, List<string> positional)
+    {
+        if (command is null)
+        {
+            command = arg.ToLowerInvariant();
+        }
+        else
+        {
+            positional.Add(arg);
+        }
     }
 
     private static CliParseOutcome? ParseOptionToken(
@@ -283,6 +325,32 @@ internal static class CliOptionsParser
         List<string> positional,
         Dictionary<string, string> options)
     {
+        var targetError = ValidateTargetPathArgument(command, positional, options);
+        if (targetError is not null)
+        {
+            return targetError;
+        }
+
+        var queryError = ValidateQueryRequiredArguments(command, positional, options);
+        if (queryError is not null)
+        {
+            return queryError;
+        }
+
+        var symbolError = ValidateSymbolCommandArguments(command, positional);
+        if (symbolError is not null)
+        {
+            return symbolError;
+        }
+
+        return ValidateBatchArguments(command, options);
+    }
+
+    private static CliParseOutcome? ValidateTargetPathArgument(
+        string command,
+        List<string> positional,
+        Dictionary<string, string> options)
+    {
         if (positional.Count > 0 && string.IsNullOrWhiteSpace(positional[0]))
         {
             Console.Error.WriteLine($"Error: Target path for command '{command}' cannot be empty or whitespace.");
@@ -290,27 +358,51 @@ internal static class CliOptionsParser
             return new CliParseOutcome(true, 2, null);
         }
 
-        if (command is not ("presets" or "init") && !(command == "query" && options.ContainsKey("schema")) && positional.Count == 0)
+        var isPresetOrInit = command is "presets" or "init";
+        var isQuerySchema = command == "query" && options.ContainsKey("schema");
+        if (!isPresetOrInit && !isQuerySchema && positional.Count == 0)
         {
             Console.Error.WriteLine($"Error: Missing required <path> argument for command '{command}'.");
             Console.Error.WriteLine("Hint: Pass a target .slnx, .sln, .csproj, .dll, .exe, or directory path (e.g. '.'). Run 'archlens --help' for usage.");
             return new CliParseOutcome(true, 2, null);
         }
 
-        if (command == "query" && options.ContainsKey("schema") && positional.Count > 0)
+        return null;
+    }
+
+    private static CliParseOutcome? ValidateQueryRequiredArguments(
+        string command,
+        List<string> positional,
+        Dictionary<string, string> options)
+    {
+        if (command != "query")
         {
-            Console.Error.WriteLine($"Error: 'query --schema' does not accept positional arguments (received '{positional[0]}').");
-            Console.Error.WriteLine("Usage: archlens query --schema [--json]");
-            return new CliParseOutcome(true, 2, null);
+            return null;
         }
 
-        if (command == "query" && !options.ContainsKey("schema") && positional.Count < 2)
+        if (options.ContainsKey("schema"))
         {
-            Console.Error.WriteLine("Usage: archlens query <path> \"<SQL>\" [--max-rows 100] [--include-methods] [--json]");
-            Console.Error.WriteLine("       archlens query --schema [--json]");
-            return new CliParseOutcome(true, 2, null);
+            if (positional.Count > 0)
+            {
+                Console.Error.WriteLine($"Error: 'query --schema' does not accept positional arguments (received '{positional[0]}').");
+                Console.Error.WriteLine("Usage: archlens query --schema [--json]");
+                return new CliParseOutcome(true, 2, null);
+            }
+            return null;
         }
 
+        if (positional.Count >= 2)
+        {
+            return null;
+        }
+
+        Console.Error.WriteLine("Usage: archlens query <path> \"<SQL>\" [--max-rows 100] [--include-methods] [--json]");
+        Console.Error.WriteLine("       archlens query --schema [--json]");
+        return new CliParseOutcome(true, 2, null);
+    }
+
+    private static CliParseOutcome? ValidateSymbolCommandArguments(string command, List<string> positional)
+    {
         if (command == "inspect" && positional.Count < 2)
         {
             Console.Error.WriteLine("Usage: archlens inspect <path> <symbol> [--include-methods] [--json]");
@@ -323,13 +415,25 @@ internal static class CliOptionsParser
             return new CliParseOutcome(true, 2, null);
         }
 
-        if (command == "batch" && options.ContainsKey("commands") && options.ContainsKey("file"))
+        return null;
+    }
+
+    private static CliParseOutcome? ValidateBatchArguments(string command, Dictionary<string, string> options)
+    {
+        if (command != "batch")
+        {
+            return null;
+        }
+
+        var hasCommands = options.ContainsKey("commands");
+        var hasFile = options.ContainsKey("file");
+        if (hasCommands && hasFile)
         {
             Console.Error.WriteLine("Error: Cannot combine '--commands' and '--file' on 'batch'. Pass only one.");
             return new CliParseOutcome(true, 2, null);
         }
 
-        if (command == "batch" && !options.ContainsKey("commands") && !options.ContainsKey("file"))
+        if (!hasCommands && !hasFile)
         {
             Console.Error.WriteLine("Usage: archlens batch <path> --commands \"overview --summary-only;hotspots --top 5;check\" [--output <file>]");
             return new CliParseOutcome(true, 2, null);
@@ -350,29 +454,9 @@ internal static class CliOptionsParser
         var includeMethods = options.ContainsKey("include-methods") ||
                              string.Equals(scopeOpt, "method", StringComparison.OrdinalIgnoreCase);
         var includeAnalyzers = options.ContainsKey("include-analyzers") || command == "analyzers";
-        var analyzerCategories = ParseCommaList(options.GetValueOrDefault("categories") ?? options.GetValueOrDefault("analyzer-categories"));
-
-        string? analyzerProfile = null;
-        if (command == "analyzers")
-        {
-            analyzerProfile = ResolveAnalyzerProfile(options, ref analyzerCategories);
-        }
-        else if (command == "report" && includeAnalyzers)
-        {
-            analyzerProfile = ResolveAnalyzerProfile(options, ref analyzerCategories);
-        }
-        else if (command == "query" && includeAnalyzers && analyzerCategories is null)
-        {
-            analyzerCategories = ["all"];
-        }
-
-        var tfm = (options.GetValueOrDefault("tfm") ?? options.GetValueOrDefault("target-framework"))?.Trim();
-        if (string.IsNullOrWhiteSpace(tfm)) tfm = null;
-
-        var allowPlugins = options.ContainsKey("allow-plugins") ||
-                           options.ContainsKey("plugins") ||
-                           string.Equals(Environment.GetEnvironmentVariable("ARCHLENS_ALLOW_PLUGINS"), "1", StringComparison.OrdinalIgnoreCase) ||
-                           string.Equals(Environment.GetEnvironmentVariable("ARCHLENS_ALLOW_PLUGINS"), "true", StringComparison.OrdinalIgnoreCase);
+        var analyzerProfile = ResolveAnalyzerSettings(command, includeAnalyzers, options, out var analyzerCategories);
+        var tfm = ResolveTargetFramework(options);
+        var allowPlugins = ResolveAllowPlugins(options);
 
         return new CliCommandRequest(
             Command: command,
@@ -399,6 +483,41 @@ internal static class CliOptionsParser
             AllowPlugins: allowPlugins,
             ExplicitPluginsDir: options.GetValueOrDefault("plugins")?.Trim());
     }
+
+    private static string? ResolveAnalyzerSettings(
+        string command,
+        bool includeAnalyzers,
+        Dictionary<string, string> options,
+        out IReadOnlyList<string>? analyzerCategories)
+    {
+        analyzerCategories = ParseCommaList(options.GetValueOrDefault("categories") ?? options.GetValueOrDefault("analyzer-categories"));
+
+        if (command == "analyzers")
+        {
+            return ResolveAnalyzerProfile(options, ref analyzerCategories);
+        }
+        if (command == "report" && includeAnalyzers)
+        {
+            return ResolveAnalyzerProfile(options, ref analyzerCategories);
+        }
+        if (command == "query" && includeAnalyzers && analyzerCategories is null)
+        {
+            analyzerCategories = ["all"];
+        }
+        return null;
+    }
+
+    private static string? ResolveTargetFramework(Dictionary<string, string> options)
+    {
+        var tfm = (options.GetValueOrDefault("tfm") ?? options.GetValueOrDefault("target-framework"))?.Trim();
+        return string.IsNullOrWhiteSpace(tfm) ? null : tfm;
+    }
+
+    private static bool ResolveAllowPlugins(Dictionary<string, string> options) =>
+        options.ContainsKey("allow-plugins") ||
+        options.ContainsKey("plugins") ||
+        string.Equals(Environment.GetEnvironmentVariable("ARCHLENS_ALLOW_PLUGINS"), "1", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(Environment.GetEnvironmentVariable("ARCHLENS_ALLOW_PLUGINS"), "true", StringComparison.OrdinalIgnoreCase);
 
     internal static string? ResolveAnalyzerProfile(
         Dictionary<string, string> options,
@@ -442,6 +561,12 @@ internal static class CliOptionsParser
     internal static string? GetBaselineOption(Dictionary<string, string> options) =>
         options.GetValueOrDefault("baseline") ?? options.GetValueOrDefault("baseline-file");
 
+    internal static RuleSeverity? ParseSeverity(string? raw) =>
+        CliOptionsHelpers.ParseSeverity(raw);
+}
+
+internal static class CliOptionsHelpers
+{
     internal static RuleSeverity? ParseSeverity(string? raw)
     {
         if (string.IsNullOrWhiteSpace(raw)) return null;
@@ -479,45 +604,76 @@ internal static class CliOptionsValidator
 
     private static void ValidateScopeAndProfile(string command, Dictionary<string, string> options)
     {
-        if (options.TryGetValue("scope", out var rawScope))
-        {
-            var s = rawScope.Trim().ToLowerInvariant();
-            string[] allowed = command switch
-            {
-                "hotspots" => ["type", "namespace", "method"],
-                "dead-code" => ["type", "method"],
-                "report" => ["project", "namespace", "type"],
-                _ => ["project", "namespace", "type", "method"]
-            };
-            if (!allowed.Contains(s))
-            {
-                throw new ArgumentException($"Invalid --scope '{rawScope}' for '{command}'. Supported values: {string.Join(", ", allowed)}.");
-            }
-        }
-
-        if (options.TryGetValue("profile", out var rawProfile))
-        {
-            var p = rawProfile.Trim().ToLowerInvariant();
-            if (command is "analyzers" or "report")
-            {
-                if (p is not ("architectural" or "arch" or "project" or "all" or "default"))
-                {
-                    throw new ArgumentException($"Unknown --profile '{rawProfile}' for '{command}'. Supported values: architectural, project, all.");
-                }
-            }
-            else if (p is not ("auto" or "app" or "lib" or "strict"))
-            {
-                throw new ArgumentException($"Unknown --profile '{rawProfile}'. Supported values: auto, app, lib, strict.");
-            }
-        }
-
+        ValidateScope(command, options);
+        ValidateProfile(command, options);
         if (options.TryGetValue("min-severity", out var rawMinSev))
         {
-            _ = CliOptionsParser.ParseSeverity(rawMinSev);
+            _ = CliOptionsHelpers.ParseSeverity(rawMinSev);
+        }
+    }
+
+    private static void ValidateScope(string command, Dictionary<string, string> options)
+    {
+        if (!options.TryGetValue("scope", out var rawScope))
+        {
+            return;
+        }
+
+        var s = rawScope.Trim().ToLowerInvariant();
+        string[] allowed = command switch
+        {
+            "hotspots" => ["type", "namespace", "method"],
+            "dead-code" => ["type", "method"],
+            "report" => ["project", "namespace", "type"],
+            _ => ["project", "namespace", "type", "method"]
+        };
+        if (!allowed.Contains(s))
+        {
+            throw new ArgumentException($"Invalid --scope '{rawScope}' for '{command}'. Supported values: {string.Join(", ", allowed)}.");
+        }
+    }
+
+    private static void ValidateProfile(string command, Dictionary<string, string> options)
+    {
+        if (!options.TryGetValue("profile", out var rawProfile))
+        {
+            return;
+        }
+
+        var p = rawProfile.Trim().ToLowerInvariant();
+        if (command is "analyzers" or "report")
+        {
+            if (p is not ("architectural" or "arch" or "project" or "all" or "default"))
+            {
+                throw new ArgumentException($"Unknown --profile '{rawProfile}' for '{command}'. Supported values: architectural, project, all.");
+            }
+            return;
+        }
+
+        if (p is not ("auto" or "app" or "lib" or "strict"))
+        {
+            throw new ArgumentException($"Unknown --profile '{rawProfile}'. Supported values: auto, app, lib, strict.");
         }
     }
 
     private static void ValidateFormatOptions(string command, Dictionary<string, string> options)
+    {
+        ValidateFormatConflict(options);
+        if (command == "report")
+        {
+            ValidateReportFormat(options);
+            return;
+        }
+        if (command == "export")
+        {
+            ValidateExportFormat(options);
+            return;
+        }
+        ValidateSarifSupport(command, options);
+        ValidateGeneralFormat(command, options);
+    }
+
+    private static void ValidateFormatConflict(Dictionary<string, string> options)
     {
         var formatFlagCount = (options.ContainsKey("format") ? 1 : 0) +
                               (options.ContainsKey("json") ? 1 : 0) +
@@ -526,54 +682,60 @@ internal static class CliOptionsValidator
         {
             throw new ArgumentException("Conflicting output format options: specify only one of '--format', '--json', or '--sarif'.");
         }
+    }
 
-        if (command == "report")
+    private static void ValidateReportFormat(Dictionary<string, string> options)
+    {
+        if (options.ContainsKey("json") || options.ContainsKey("sarif") ||
+            (options.TryGetValue("format", out var repFmt) && !repFmt.Trim().Equals("html", StringComparison.OrdinalIgnoreCase)))
         {
-            if (options.ContainsKey("json") || options.ContainsKey("sarif") ||
-                (options.TryGetValue("format", out var repFmt) && !repFmt.Trim().Equals("html", StringComparison.OrdinalIgnoreCase)))
-            {
-                var bad = options.TryGetValue("format", out var rf) ? $"--format {rf}" : (options.ContainsKey("sarif") ? "--sarif" : "--json");
-                throw new ArgumentException($"Option '{bad}' is not supported for 'report'. 'report' outputs standalone HTML only.");
-            }
-            return;
+            var bad = options.TryGetValue("format", out var rf) ? $"--format {rf}" : (options.ContainsKey("sarif") ? "--sarif" : "--json");
+            throw new ArgumentException($"Option '{bad}' is not supported for 'report'. 'report' outputs standalone HTML only.");
         }
+    }
 
-        if (command == "export")
+    private static void ValidateExportFormat(Dictionary<string, string> options)
+    {
+        if (options.ContainsKey("json") || options.ContainsKey("sarif"))
         {
-            if (options.ContainsKey("json") || options.ContainsKey("sarif"))
-            {
-                var bad = options.ContainsKey("sarif") ? "--sarif" : "--json";
-                throw new ArgumentException($"Option '{bad}' is not supported for 'export'. Use '--format mermaid|dot|structurizr'.");
-            }
-            if (options.TryGetValue("format", out var expFmt))
-            {
-                var ef = expFmt.Trim().ToLowerInvariant();
-                if (ef is not ("mermaid" or "mmd" or "dot" or "graphviz" or "structurizr" or "dsl"))
-                {
-                    throw new ArgumentException($"Invalid --format '{expFmt}' for 'export'. Supported values: mermaid (mmd), dot (graphviz), structurizr (dsl).");
-                }
-            }
-            return;
+            var bad = options.ContainsKey("sarif") ? "--sarif" : "--json";
+            throw new ArgumentException($"Option '{bad}' is not supported for 'export'. Use '--format mermaid|dot|structurizr'.");
         }
+        if (options.TryGetValue("format", out var expFmt))
+        {
+            var ef = expFmt.Trim().ToLowerInvariant();
+            if (ef is not ("mermaid" or "mmd" or "dot" or "graphviz" or "structurizr" or "dsl"))
+            {
+                throw new ArgumentException($"Invalid --format '{expFmt}' for 'export'. Supported values: mermaid (mmd), dot (graphviz), structurizr (dsl).");
+            }
+        }
+    }
 
+    private static void ValidateSarifSupport(string command, Dictionary<string, string> options)
+    {
         if (options.ContainsKey("sarif") && command is not ("check" or "diff" or "analyzers"))
         {
             throw new ArgumentException($"Option '--sarif' is not supported for '{command}'. Supported commands for SARIF: check, diff, analyzers.");
         }
+    }
 
-        if (options.TryGetValue("format", out var rawFormat))
+    private static void ValidateGeneralFormat(string command, Dictionary<string, string> options)
+    {
+        if (!options.TryGetValue("format", out var rawFormat))
         {
-            var f = rawFormat.Trim().ToLowerInvariant();
-            string[] allowed = command switch
-            {
-                "check" or "diff" or "analyzers" => ["text", "json", "sarif"],
-                "batch" => ["json"],
-                _ => ["text", "json"]
-            };
-            if (!allowed.Contains(f))
-            {
-                throw new ArgumentException($"Invalid --format '{rawFormat}' for '{command}'. Supported values: {string.Join(", ", allowed)}.");
-            }
+            return;
+        }
+
+        var f = rawFormat.Trim().ToLowerInvariant();
+        string[] allowed = command switch
+        {
+            "check" or "diff" or "analyzers" => ["text", "json", "sarif"],
+            "batch" => ["json"],
+            _ => ["text", "json"]
+        };
+        if (!allowed.Contains(f))
+        {
+            throw new ArgumentException($"Invalid --format '{rawFormat}' for '{command}'. Supported values: {string.Join(", ", allowed)}.");
         }
     }
 
@@ -599,6 +761,12 @@ internal static class CliOptionsValidator
             ValidateGlobIfPresent(options, "service-type");
         }
 
+        ValidateLifetime(options);
+        ValidateGlobIfPresent(options, "filter");
+    }
+
+    private static void ValidateLifetime(Dictionary<string, string> options)
+    {
         if (options.TryGetValue("lifetime", out var rawLifetime) &&
             (rawLifetime.Contains(',', StringComparison.Ordinal) ||
              int.TryParse(rawLifetime.Trim(), out _) ||
@@ -607,8 +775,6 @@ internal static class CliOptionsValidator
         {
             throw new ArgumentException($"Invalid --lifetime '{rawLifetime}'. Supported values: singleton, scoped, transient.");
         }
-
-        ValidateGlobIfPresent(options, "filter");
     }
 
     private static void ValidateGlobIfPresent(Dictionary<string, string> options, string key)
@@ -646,42 +812,8 @@ internal static class CliOptionsValidator
     {
         if (options.Count == 0) return;
 
-        HashSet<string> common = command == "presets"
-            ? new(StringComparer.OrdinalIgnoreCase) { "output", "format", "json" }
-            : command is "init" or "suggest-config"
-                ? new(StringComparer.OrdinalIgnoreCase)
-                {
-                    "backend", "tfm", "target-framework", "include-tests", "include-generated",
-                    "no-cache", "refresh", "output", "format", "json"
-                }
-                : new(StringComparer.OrdinalIgnoreCase)
-                {
-                    "backend", "tfm", "target-framework", "include-tests", "include-generated",
-                    "no-cache", "refresh", "allow-plugins", "plugins", "output", "format", "json"
-                };
-
-        string[] specific = command switch
-        {
-            "presets" => [],
-            "init" => ["preset", "root-namespace", "force", "template-only", "stdout", "dry-run", "agent"],
-            "suggest-config" => [],
-            "overview" => ["summary-only", "include-methods"],
-            "graph" => ["scope", "filter", "max-nodes", "include-methods"],
-            "hotspots" => ["by", "scope", "filter", "top", "include-methods"],
-            "check" => ["rules", "preset", "root-namespace", "fail-on-warning", "include-analyzers", "categories", "analyzer-categories", "include-degraded", "sarif", "summary-only", "include-methods", "elevate-warnings"],
-            "dead-code" => ["scope", "profile", "filter", "public-api-entry-points", "no-public-api-entry-points", "top", "rules", "include-methods", "include-test-only"],
-            "di" => ["lifetime", "project", "service-type", "only-captive", "only-unregistered", "include-registrations", "fail-on-captive", "include-degraded", "same-project-only"],
-            "analyzers" => ["categories", "analyzer-categories", "min-severity", "elevate-warnings", "filter", "include-degraded", "sarif", "top", "profile", "max-per-rule", "exclude-rules", "summary-only"],
-            "baseline" => ["rules", "preset", "root-namespace", "include-degraded", "include-methods"],
-            "diff" => ["baseline", "baseline-file", "git-ref", "rules", "preset", "root-namespace", "sarif", "fail-on-new-errors", "fail-on-new-warnings", "include-degraded", "include-methods"],
-            "query" => ["schema", "max-rows", "include-methods", "include-analyzers", "categories", "analyzer-categories", "elevate-warnings"],
-            "export" => ["scope", "filter", "max-nodes", "include-methods"],
-            "report" => ["rules", "preset", "root-namespace", "baseline", "baseline-file", "scope", "include-analyzers", "categories", "analyzer-categories", "elevate-warnings", "include-degraded", "include-methods", "profile"],
-            "inspect" => ["include-methods"],
-            "impact" => ["depth", "summary-only", "exclude-registrations", "strict", "include-methods"],
-            "batch" => ["commands", "file", "rules", "preset", "root-namespace", "fail-on-warning", "fail-on-captive", "include-degraded", "include-methods", "include-analyzers", "categories", "analyzer-categories", "elevate-warnings"],
-            _ => []
-        };
+        var common = GetAllowedCommonOptions(command);
+        var specific = GetAllowedSpecificOptions(command);
 
         var allowed = new HashSet<string>(common, StringComparer.OrdinalIgnoreCase);
         foreach (var s in specific) allowed.Add(s);
@@ -694,6 +826,66 @@ internal static class CliOptionsValidator
             }
         }
     }
+
+    private static HashSet<string> GetAllowedCommonOptions(string command)
+    {
+        if (command == "presets")
+        {
+            return new(StringComparer.OrdinalIgnoreCase) { "output", "format", "json" };
+        }
+        if (command is "init" or "suggest-config")
+        {
+            return new(StringComparer.OrdinalIgnoreCase)
+            {
+                "backend", "tfm", "target-framework", "include-tests", "include-generated",
+                "no-cache", "refresh", "output", "format", "json"
+            };
+        }
+        return new(StringComparer.OrdinalIgnoreCase)
+        {
+            "backend", "tfm", "target-framework", "include-tests", "include-generated",
+            "no-cache", "refresh", "allow-plugins", "plugins", "output", "format", "json"
+        };
+    }
+
+    private static string[] GetAllowedSpecificOptions(string command) =>
+        GetSpecificOptionsGroup1(command)
+        ?? GetSpecificOptionsGroup2(command)
+        ?? GetSpecificOptionsGroup3(command)
+        ?? [];
+
+    private static string[]? GetSpecificOptionsGroup1(string command) => command switch
+    {
+        "presets" => [],
+        "init" => ["preset", "root-namespace", "force", "template-only", "stdout", "dry-run", "agent"],
+        "suggest-config" => [],
+        "overview" => ["summary-only", "include-methods"],
+        "graph" => ["scope", "filter", "max-nodes", "include-methods"],
+        "hotspots" => ["by", "scope", "filter", "top", "include-methods"],
+        _ => null
+    };
+
+    private static string[]? GetSpecificOptionsGroup2(string command) => command switch
+    {
+        "check" => ["rules", "preset", "root-namespace", "fail-on-warning", "include-analyzers", "categories", "analyzer-categories", "include-degraded", "sarif", "summary-only", "include-methods", "elevate-warnings"],
+        "dead-code" => ["scope", "profile", "filter", "public-api-entry-points", "no-public-api-entry-points", "top", "rules", "include-methods", "include-test-only"],
+        "di" => ["lifetime", "project", "service-type", "only-captive", "only-unregistered", "include-registrations", "fail-on-captive", "include-degraded", "same-project-only"],
+        "analyzers" => ["categories", "analyzer-categories", "min-severity", "elevate-warnings", "filter", "include-degraded", "sarif", "top", "profile", "max-per-rule", "exclude-rules", "summary-only"],
+        "baseline" => ["rules", "preset", "root-namespace", "include-degraded", "include-methods"],
+        "diff" => ["baseline", "baseline-file", "git-ref", "rules", "preset", "root-namespace", "sarif", "fail-on-new-errors", "fail-on-new-warnings", "include-degraded", "include-methods"],
+        _ => null
+    };
+
+    private static string[]? GetSpecificOptionsGroup3(string command) => command switch
+    {
+        "query" => ["schema", "max-rows", "include-methods", "include-analyzers", "categories", "analyzer-categories", "elevate-warnings"],
+        "export" => ["scope", "filter", "max-nodes", "include-methods"],
+        "report" => ["rules", "preset", "root-namespace", "baseline", "baseline-file", "scope", "include-analyzers", "categories", "analyzer-categories", "elevate-warnings", "include-degraded", "include-methods", "profile"],
+        "inspect" => ["include-methods"],
+        "impact" => ["depth", "summary-only", "exclude-registrations", "strict", "include-methods"],
+        "batch" => ["commands", "file", "rules", "preset", "root-namespace", "fail-on-warning", "fail-on-captive", "include-degraded", "include-methods", "include-analyzers", "categories", "analyzer-categories", "elevate-warnings"],
+        _ => null
+    };
 }
 
 internal static class CliHelp

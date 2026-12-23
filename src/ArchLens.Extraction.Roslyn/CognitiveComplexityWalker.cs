@@ -49,29 +49,52 @@ public sealed class CognitiveComplexityWalker : CSharpSyntaxWalker
             node = topLevelLocalFunc;
         }
 
-        var effectiveMethod = enclosingMethod;
-        if (effectiveMethod is null && semanticModel is not null && node is MethodDeclarationSyntax or LocalFunctionStatementSyntax)
-        {
-            effectiveMethod = semanticModel.GetDeclaredSymbol(node) as IMethodSymbol;
-        }
+        var effectiveMethod = ResolveEffectiveMethod(node, semanticModel, enclosingMethod);
+        var effectiveName = ResolveEffectiveName(node, methodName, effectiveMethod);
+        var effectiveParamCount = ResolveEffectiveParameterCount(node, parameterCount, effectiveMethod);
 
-        var effectiveName = methodName ?? effectiveMethod?.Name ?? node switch
+        var walker = new CognitiveComplexityWalker(node, effectiveName, effectiveParamCount, semanticModel, effectiveMethod?.OriginalDefinition);
+        walker.Visit(node);
+        return walker.Complexity;
+    }
+
+    private static IMethodSymbol? ResolveEffectiveMethod(
+        SyntaxNode node,
+        SemanticModel? semanticModel,
+        IMethodSymbol? enclosingMethod)
+    {
+        if (enclosingMethod is not null)
+        {
+            return enclosingMethod;
+        }
+        if (semanticModel is null || node is not (MethodDeclarationSyntax or LocalFunctionStatementSyntax))
+        {
+            return null;
+        }
+        return semanticModel.GetDeclaredSymbol(node) as IMethodSymbol;
+    }
+
+    private static string? ResolveEffectiveName(SyntaxNode node, string? methodName, IMethodSymbol? effectiveMethod)
+    {
+        return methodName ?? effectiveMethod?.Name ?? node switch
         {
             MethodDeclarationSyntax m => m.Identifier.ValueText,
             LocalFunctionStatementSyntax lf => lf.Identifier.ValueText,
             _ => null
         };
+    }
 
-        var effectiveParamCount = parameterCount ?? effectiveMethod?.Parameters.Length ?? node switch
+    private static int? ResolveEffectiveParameterCount(
+        SyntaxNode node,
+        int? parameterCount,
+        IMethodSymbol? effectiveMethod)
+    {
+        return parameterCount ?? effectiveMethod?.Parameters.Length ?? node switch
         {
             MethodDeclarationSyntax m => m.ParameterList.Parameters.Count,
             LocalFunctionStatementSyntax lf => lf.ParameterList.Parameters.Count,
             _ => null
         };
-
-        var walker = new CognitiveComplexityWalker(node, effectiveName, effectiveParamCount, semanticModel, effectiveMethod?.OriginalDefinition);
-        walker.Visit(node);
-        return walker.Complexity;
     }
 
     public override void VisitIfStatement(IfStatementSyntax node)
@@ -244,59 +267,87 @@ public sealed class CognitiveComplexityWalker : CSharpSyntaxWalker
 
     public override void VisitInvocationExpression(InvocationExpressionSyntax node)
     {
-        if (!_countedRecursion && !string.IsNullOrEmpty(_methodName))
+        if (TryHandleRecursiveInvocation(node))
         {
-            var syntaxCalleeName = node.Expression switch
-            {
-                IdentifierNameSyntax id => id.Identifier.ValueText,
-                GenericNameSyntax gen => gen.Identifier.ValueText,
-                MemberAccessExpressionSyntax { Name: SimpleNameSyntax sn } => sn.Identifier.ValueText,
-                MemberBindingExpressionSyntax { Name: SimpleNameSyntax mb } => mb.Identifier.ValueText,
-                _ => null
-            };
-
-            // Fast syntactic pre-filter avoids expensive SemanticModel.GetSymbolInfo on 99%+ of non-recursive calls.
-            if (string.Equals(syntaxCalleeName, _methodName, StringComparison.Ordinal))
-            {
-                if (_semanticModel is not null && _enclosingMethod is not null)
-                {
-                    var invokedSym = _semanticModel.GetSymbolInfo(node).Symbol as IMethodSymbol;
-                    if (invokedSym is not null)
-                    {
-                        var baseInvoked = invokedSym.ReducedFrom ?? invokedSym;
-                        var normalizedInvoked = baseInvoked.OriginalDefinition.PartialDefinitionPart ?? baseInvoked.OriginalDefinition;
-                        var normalizedEnclosing = _enclosingMethod.PartialDefinitionPart ?? _enclosingMethod;
-                        if (SymbolEqualityComparer.Default.Equals(normalizedInvoked, normalizedEnclosing))
-                        {
-                            Complexity += 1;
-                            _countedRecursion = true;
-                        }
-                        base.VisitInvocationExpression(node);
-                        return;
-                    }
-                }
-
-                var invokedName = node.Expression switch
-                {
-                    IdentifierNameSyntax id => id.Identifier.ValueText,
-                    GenericNameSyntax gen => gen.Identifier.ValueText,
-                    MemberAccessExpressionSyntax { Expression: ThisExpressionSyntax, Name: SimpleNameSyntax sn } => sn.Identifier.ValueText,
-                    _ => null
-                };
-
-                var arityMatches = !_parameterCount.HasValue ||
-                                   node.ArgumentList.Arguments.Count == _parameterCount.Value;
-
-                if (arityMatches && string.Equals(invokedName, _methodName, StringComparison.Ordinal))
-                {
-                    Complexity += 1;
-                    _countedRecursion = true;
-                }
-            }
+            return;
         }
 
         base.VisitInvocationExpression(node);
     }
+
+    private bool TryHandleRecursiveInvocation(InvocationExpressionSyntax node)
+    {
+        if (_countedRecursion || string.IsNullOrEmpty(_methodName))
+        {
+            return false;
+        }
+
+        var syntaxCalleeName = ResolveSyntaxCalleeName(node);
+        // Fast syntactic pre-filter avoids expensive SemanticModel.GetSymbolInfo on 99%+ of non-recursive calls.
+        if (!string.Equals(syntaxCalleeName, _methodName, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        if (_semanticModel is not null && _enclosingMethod is not null && TryCountSemanticRecursion(node))
+        {
+            base.VisitInvocationExpression(node);
+            return true;
+        }
+
+        TryCountSyntacticRecursion(node);
+        return false;
+    }
+
+    private static string? ResolveSyntaxCalleeName(InvocationExpressionSyntax node) => node.Expression switch
+    {
+        IdentifierNameSyntax id => id.Identifier.ValueText,
+        GenericNameSyntax gen => gen.Identifier.ValueText,
+        MemberAccessExpressionSyntax { Name: SimpleNameSyntax sn } => sn.Identifier.ValueText,
+        MemberBindingExpressionSyntax { Name: SimpleNameSyntax mb } => mb.Identifier.ValueText,
+        _ => null
+    };
+
+    private bool TryCountSemanticRecursion(InvocationExpressionSyntax node)
+    {
+        var invokedSym = _semanticModel!.GetSymbolInfo(node).Symbol as IMethodSymbol;
+        if (invokedSym is null)
+        {
+            return false;
+        }
+
+        var baseInvoked = invokedSym.ReducedFrom ?? invokedSym;
+        var normalizedInvoked = baseInvoked.OriginalDefinition.PartialDefinitionPart ?? baseInvoked.OriginalDefinition;
+        var enclosingMethod = _enclosingMethod!;
+        var normalizedEnclosing = enclosingMethod.PartialDefinitionPart ?? enclosingMethod;
+        if (SymbolEqualityComparer.Default.Equals(normalizedInvoked, normalizedEnclosing))
+        {
+            Complexity += 1;
+            _countedRecursion = true;
+        }
+        return true;
+    }
+
+    private void TryCountSyntacticRecursion(InvocationExpressionSyntax node)
+    {
+        var invokedName = ResolveSyntacticInvokedName(node);
+        var arityMatches = !_parameterCount.HasValue ||
+                           node.ArgumentList.Arguments.Count == _parameterCount.Value;
+
+        if (arityMatches && string.Equals(invokedName, _methodName, StringComparison.Ordinal))
+        {
+            Complexity += 1;
+            _countedRecursion = true;
+        }
+    }
+
+    private static string? ResolveSyntacticInvokedName(InvocationExpressionSyntax node) => node.Expression switch
+    {
+        IdentifierNameSyntax id => id.Identifier.ValueText,
+        GenericNameSyntax gen => gen.Identifier.ValueText,
+        MemberAccessExpressionSyntax { Expression: ThisExpressionSyntax, Name: SimpleNameSyntax sn } => sn.Identifier.ValueText,
+        _ => null
+    };
 
     private void VisitNestingOnly<TNode>(TNode node, Action<TNode> baseVisit) where TNode : SyntaxNode
     {

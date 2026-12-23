@@ -53,13 +53,9 @@ internal static class InitPresetsCommand
     {
         var req = ctx.Request;
         var opts = req.Options;
-        var templateOnly = opts.ContainsKey("template-only");
-        var explicitPreset = opts.ContainsKey("preset");
-        var previewOnly = opts.ContainsKey("stdout") || opts.ContainsKey("dry-run");
         var agent = opts.ContainsKey("agent");
         var force = opts.ContainsKey("force");
-        var presetName = opts.GetValueOrDefault("preset", "clean-architecture");
-        var rootNs = opts.GetValueOrDefault("root-namespace");
+        var previewOnly = opts.ContainsKey("stdout") || opts.ContainsKey("dry-run");
         var targetDir = ResolveInitTargetDirectory(req.TargetPath);
         var agentsPath = agent ? AgentInstructionsFile.ResolvePath(targetDir) : null;
         var outPath = ResolveInitOutputPath(req.TargetPath, req.OutputFile);
@@ -68,6 +64,37 @@ internal static class InitPresetsCommand
         // they can report the agent-only outcome instead of a YAML file that would not be written.
         var existingConfig = previewOnly && !agent ? null : FindExistingConfigPath(outPath, req.OutputFile);
 
+        var existingConfigExit = HandleExistingInitConfig(ctx, existingConfig, targetDir, agentsPath, agent, force, previewOnly);
+        if (existingConfigExit.HasValue) return existingConfigExit.Value;
+
+        var suggested = await InferInitSuggestionIfNeededAsync(ctx, opts);
+        var (yamlText, effectivePreset, effectiveRootNs, mode) = BuildInitContent(opts, suggested);
+
+        if (previewOnly)
+        {
+            WriteInitPreview(ctx, yamlText, mode, effectivePreset, effectiveRootNs, suggested, agent, agentsPath, targetDir);
+            return 0;
+        }
+
+        var agentError = PrepareAgentInstructions(ctx, agent, targetDir);
+        if (agentError.HasValue) return agentError.Value;
+
+        var writeError = WriteInitConfigAndAgent(ctx, outPath, yamlText, agent, targetDir, agentsPath, out var finalAgentsPath);
+        if (writeError.HasValue) return writeError.Value;
+
+        WriteInitGenerated(ctx, outPath, mode, effectivePreset, effectiveRootNs, suggested, finalAgentsPath);
+        return 0;
+    }
+
+    private static int? HandleExistingInitConfig(
+        CliContext ctx,
+        string? existingConfig,
+        string targetDir,
+        string? agentsPath,
+        bool agent,
+        bool force,
+        bool previewOnly)
+    {
         if (existingConfig is not null && !force && !agent)
         {
             return ctx.EmitError(
@@ -78,14 +105,8 @@ internal static class InitPresetsCommand
 
         if (previewOnly && agent)
         {
-            try
-            {
-                AgentInstructionsFile.Validate(targetDir);
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
-            {
-                return ctx.EmitError("agent_instructions_failed", ex.Message, writeSarif: false);
-            }
+            var validationExit = ValidateAgentInstructions(ctx, targetDir);
+            if (validationExit.HasValue) return validationExit.Value;
         }
 
         // --agent alone is a safe bootstrap for an existing repository: keep the existing
@@ -97,47 +118,86 @@ internal static class InitPresetsCommand
                 WriteInitAgentPreview(ctx, existingConfig, targetDir, agentsPath);
                 return 0;
             }
-
             return WriteInitAgentOnly(ctx, existingConfig, targetDir);
         }
 
-        SuggestedConfigResult? suggested = null;
-        if (!templateOnly && !explicitPreset && CanInspectTargetForInit(ctx, req.TargetPath))
+        return null;
+    }
+
+    private static int? ValidateAgentInstructions(CliContext ctx, string targetDir)
+    {
+        try
         {
-            suggested = await TryInferConfigAsync(ctx, req);
+            AgentInstructionsFile.Validate(targetDir);
+            return null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
+        {
+            return ctx.EmitError("agent_instructions_failed", ex.Message, writeSarif: false);
+        }
+    }
+
+    private static int? PrepareAgentInstructions(CliContext ctx, bool agent, string targetDir)
+    {
+        if (!agent) return null;
+        try
+        {
+            AgentInstructionsFile.Validate(targetDir);
+            AgentInstructionsFile.EnsureWritable(targetDir);
+            return null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
+        {
+            return ctx.EmitError("agent_instructions_failed", ex.Message, writeSarif: false);
+        }
+    }
+
+    private static async Task<SuggestedConfigResult?> InferInitSuggestionIfNeededAsync(
+        CliContext ctx,
+        Dictionary<string, string> opts)
+    {
+        var templateOnly = opts.ContainsKey("template-only");
+        var explicitPreset = opts.ContainsKey("preset");
+        if (templateOnly || explicitPreset || !CanInspectTargetForInit(ctx, ctx.Request.TargetPath))
+        {
+            return null;
+        }
+        return await TryInferConfigAsync(ctx, ctx.Request);
+    }
+
+    private static (string YamlText, string EffectivePreset, string? EffectiveRootNs, string Mode) BuildInitContent(
+        Dictionary<string, string> opts,
+        SuggestedConfigResult? suggested)
+    {
+        var presetName = opts.GetValueOrDefault("preset", "clean-architecture");
+        var rootNs = opts.GetValueOrDefault("root-namespace");
+
+        if (suggested is not null)
+        {
+            return (
+                suggested.Yaml,
+                suggested.RecommendedPreset,
+                string.IsNullOrWhiteSpace(suggested.RootNamespace) ? null : suggested.RootNamespace,
+                "inferred");
         }
 
-        var yamlText = suggested is not null
-            ? suggested.Yaml
-            : ArchitecturePresets.GenerateYamlTemplate(presetName, rootNs);
+        var effectivePreset = ArchitecturePresets.TryResolvePresetId(presetName, out var resolvedInitPreset) ? resolvedInitPreset : presetName;
+        return (
+            ArchitecturePresets.GenerateYamlTemplate(presetName, rootNs),
+            effectivePreset,
+            string.IsNullOrWhiteSpace(rootNs) ? null : rootNs,
+            "template");
+    }
 
-        var effectivePreset = suggested is not null
-            ? suggested.RecommendedPreset
-            : (ArchitecturePresets.TryResolvePresetId(presetName, out var resolvedInitPreset) ? resolvedInitPreset : presetName);
-        var effectiveRootNs = suggested is not null
-            ? (string.IsNullOrWhiteSpace(suggested.RootNamespace) ? null : suggested.RootNamespace)
-            : (string.IsNullOrWhiteSpace(rootNs) ? null : rootNs);
-        var mode = suggested is not null ? "inferred" : "template";
-
-        if (previewOnly)
-        {
-            WriteInitPreview(ctx, yamlText, mode, effectivePreset, effectiveRootNs, suggested, agent, agentsPath, targetDir);
-            return 0;
-        }
-
-        if (agent)
-        {
-            try
-            {
-                AgentInstructionsFile.Validate(targetDir);
-                AgentInstructionsFile.EnsureWritable(targetDir);
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
-            {
-                return ctx.EmitError("agent_instructions_failed", ex.Message, writeSarif: false);
-            }
-        }
-
+    private static int? WriteInitConfigAndAgent(
+        CliContext ctx,
+        string outPath,
+        string yamlText,
+        bool agent,
+        string targetDir,
+        string? agentsPath,
+        out string? finalAgentsPath)
+    {
         var parentDir = Path.GetDirectoryName(outPath);
         if (!string.IsNullOrWhiteSpace(parentDir))
         {
@@ -148,22 +208,23 @@ internal static class InitPresetsCommand
         // config so a failure between the preflight and the AGENTS.md write can still be undone.
         var configBackup = agent && File.Exists(outPath) ? File.ReadAllText(outPath) : null;
         File.WriteAllText(outPath, yamlText);
+        finalAgentsPath = agentsPath;
 
-        if (agent)
+        if (!agent)
         {
-            try
-            {
-                agentsPath = AgentInstructionsFile.WriteToDirectory(targetDir);
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
-            {
-                TryRestoreConfig(outPath, configBackup);
-                return ctx.EmitError("agent_instructions_failed", ex.Message, writeSarif: false);
-            }
+            return null;
         }
 
-        WriteInitGenerated(ctx, outPath, mode, effectivePreset, effectiveRootNs, suggested, agentsPath);
-        return 0;
+        try
+        {
+            finalAgentsPath = AgentInstructionsFile.WriteToDirectory(targetDir);
+            return null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
+        {
+            TryRestoreConfig(outPath, configBackup);
+            return ctx.EmitError("agent_instructions_failed", ex.Message, writeSarif: false);
+        }
     }
 
     private static void TryRestoreConfig(string outPath, string? configBackup)

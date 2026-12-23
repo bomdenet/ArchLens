@@ -160,36 +160,46 @@ internal static class InspectImpactCommand
         var isApprox = graph.LoadStatus?.Approximate == true;
         w.WriteLine($"{report.Node.FullName} ({report.Node.TypeKind?.ToString() ?? report.Node.Kind.ToString()}, {report.Node.Location?.ToShortString() ?? "no source"})");
         CliFormatting.WriteLoadStatusTextNotice(w, graph.LoadStatus);
+        RenderInspectMetrics(w, report.Metrics, isApprox);
+        RenderTopMethods(w, topMethods, isApprox);
+        RenderLcom4Clusters(w, lcom4Clusters);
+        RenderInspectDependencies(w, report);
+    }
 
-        if (report.Metrics is not null)
+    private static void RenderInspectMetrics(TextWriter w, NodeMetrics? metrics, bool isApprox)
+    {
+        if (metrics is null) return;
+        var customPart = metrics.CustomMetrics is { Count: > 0 }
+            ? $", {string.Join(", ", metrics.CustomMetrics.Select(kv => $"{kv.Key}={kv.Value.ToString("0.##", CultureInfo.InvariantCulture)}"))}"
+            : string.Empty;
+        var maxCogPart = isApprox ? string.Empty : $", maxCog={metrics.MaxMethodCognitiveComplexity}";
+        w.WriteLine($"Metrics: maxCC={metrics.MaxMethodComplexity}{maxCogPart}, LCOM4={metrics.Lcom4}, Ca={metrics.AfferentCoupling}, Ce={metrics.EfferentCoupling}, I={metrics.Instability.ToString("0.00", CultureInfo.InvariantCulture)}, LOC={metrics.LineCount}{customPart}");
+    }
+
+    private static void RenderTopMethods(TextWriter w, IReadOnlyList<MethodSummaryInfo> topMethods, bool isApprox)
+    {
+        if (topMethods.Count == 0) return;
+        w.WriteLine($"Top Methods ({topMethods.Count}):");
+        foreach (var m in topMethods)
         {
-            var customPart = report.Metrics.CustomMetrics is { Count: > 0 }
-                ? $", {string.Join(", ", report.Metrics.CustomMetrics.Select(kv => $"{kv.Key}={kv.Value.ToString("0.##", CultureInfo.InvariantCulture)}"))}"
-                : string.Empty;
-            var maxCogPart = isApprox ? string.Empty : $", maxCog={report.Metrics.MaxMethodCognitiveComplexity}";
-            w.WriteLine($"Metrics: maxCC={report.Metrics.MaxMethodComplexity}{maxCogPart}, LCOM4={report.Metrics.Lcom4}, Ca={report.Metrics.AfferentCoupling}, Ce={report.Metrics.EfferentCoupling}, I={report.Metrics.Instability.ToString("0.00", CultureInfo.InvariantCulture)}, LOC={report.Metrics.LineCount}{customPart}");
+            var cogPart = isApprox ? string.Empty : $", Cog={m.CognitiveComplexity}";
+            var loc = m.Location is not null ? $" ({m.Location.ToShortString()})" : string.Empty;
+            w.WriteLine($"  - {m.Name}: CC={m.CyclomaticComplexity}{cogPart}, LOC={m.LineCount}{loc}");
         }
+    }
 
-        if (topMethods.Count > 0)
+    private static void RenderLcom4Clusters(TextWriter w, IReadOnlyList<IReadOnlyList<string>> lcom4Clusters)
+    {
+        if (lcom4Clusters.Count == 0) return;
+        w.WriteLine($"LCOM4 Clusters ({lcom4Clusters.Count}):");
+        for (var i = 0; i < lcom4Clusters.Count; i++)
         {
-            w.WriteLine($"Top Methods ({topMethods.Count}):");
-            foreach (var m in topMethods)
-            {
-                var cogPart = isApprox ? string.Empty : $", Cog={m.CognitiveComplexity}";
-                var loc = m.Location is not null ? $" ({m.Location.ToShortString()})" : string.Empty;
-                w.WriteLine($"  - {m.Name}: CC={m.CyclomaticComplexity}{cogPart}, LOC={m.LineCount}{loc}");
-            }
+            w.WriteLine($"  Cluster {i + 1}: {string.Join(", ", lcom4Clusters[i])}");
         }
+    }
 
-        if (lcom4Clusters.Count > 0)
-        {
-            w.WriteLine($"LCOM4 Clusters ({lcom4Clusters.Count}):");
-            for (var i = 0; i < lcom4Clusters.Count; i++)
-            {
-                w.WriteLine($"  Cluster {i + 1}: {string.Join(", ", lcom4Clusters[i])}");
-            }
-        }
-
+    private static void RenderInspectDependencies(TextWriter w, SymbolInspectionReport report)
+    {
         w.WriteLine($"Outgoing ({report.OutgoingDependencies.Count}):");
         foreach (var d in report.OutgoingDependencies)
         {

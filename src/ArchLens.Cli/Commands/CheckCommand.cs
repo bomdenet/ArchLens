@@ -101,32 +101,56 @@ internal static class CheckCommand
         var subRulesPath = subOpts.GetValueOrDefault("rules");
         var explicitSubRootNs = subOpts.GetValueOrDefault("root-namespace");
         var rootNamespaceOption = req.Options.GetValueOrDefault("root-namespace");
-        var subRootNsDiffers = !string.IsNullOrWhiteSpace(explicitSubRootNs) &&
-            !string.Equals(explicitSubRootNs.Trim(), rootNamespaceOption?.Trim(), StringComparison.OrdinalIgnoreCase);
+        var subRootNsDiffers = HasDifferentRootNamespace(explicitSubRootNs, rootNamespaceOption);
 
-        if (string.IsNullOrWhiteSpace(subPreset) && string.IsNullOrWhiteSpace(subRulesPath) && !subRootNsDiffers)
+        if (IsDefaultBatchRuleRequest(subPreset, subRulesPath, subRootNsDiffers))
         {
-            IReadOnlyList<IArchitectureRule> baseRules = preloaded?.Rules ??
-            [
-                new NoCyclesRule("BUILTIN-001", "No project cycles", "Projects must form a DAG.", RuleSeverity.Error, NodeKind.Project),
-                new NoCyclesRule("BUILTIN-002", "No namespace cycles", "Namespaces must form a DAG.", RuleSeverity.Warning, NodeKind.Namespace)
-            ];
-            return (CliRuleLoader.CombineAndValidate(baseRules, plugins.Rules), preloaded?.EffectiveRootNamespace);
+            return ResolveDefaultBatchRules(plugins, preloaded);
         }
 
+        var mergedOpts = BuildMergedBatchRuleOptions(req.Options, subPreset, subRulesPath, explicitSubRootNs, rootNamespaceOption);
+        var bundle = CliRuleLoader.LoadRules(ctx.YamlProvider, mergedOpts, req.TargetPath);
+        return (CliRuleLoader.CombineAndValidate(bundle.Rules, plugins.Rules), bundle.EffectiveRootNamespace);
+    }
+
+    private static bool HasDifferentRootNamespace(string? explicitSubRootNs, string? rootNamespaceOption) =>
+        !string.IsNullOrWhiteSpace(explicitSubRootNs) &&
+        !string.Equals(explicitSubRootNs.Trim(), rootNamespaceOption?.Trim(), StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsDefaultBatchRuleRequest(string? subPreset, string? subRulesPath, bool subRootNsDiffers) =>
+        string.IsNullOrWhiteSpace(subPreset) && string.IsNullOrWhiteSpace(subRulesPath) && !subRootNsDiffers;
+
+    private static (IReadOnlyList<IArchitectureRule> Rules, string? RootNamespace) ResolveDefaultBatchRules(
+        LoadedPlugins plugins,
+        LoadedRuleBundle? preloaded)
+    {
+        IReadOnlyList<IArchitectureRule> baseRules = preloaded?.Rules ??
+        [
+            new NoCyclesRule("BUILTIN-001", "No project cycles", "Projects must form a DAG.", RuleSeverity.Error, NodeKind.Project),
+            new NoCyclesRule("BUILTIN-002", "No namespace cycles", "Namespaces must form a DAG.", RuleSeverity.Warning, NodeKind.Namespace)
+        ];
+        return (CliRuleLoader.CombineAndValidate(baseRules, plugins.Rules), preloaded?.EffectiveRootNamespace);
+    }
+
+    private static Dictionary<string, string> BuildMergedBatchRuleOptions(
+        Dictionary<string, string> topOptions,
+        string? subPreset,
+        string? subRulesPath,
+        string? explicitSubRootNs,
+        string? rootNamespaceOption)
+    {
         var mergedOpts = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var isStandaloneSubPreset = !string.IsNullOrWhiteSpace(subPreset) && string.IsNullOrWhiteSpace(subRulesPath);
         if (!string.IsNullOrWhiteSpace(subPreset)) mergedOpts["preset"] = subPreset;
-        else if (req.Options.TryGetValue("preset", out var topPreset)) mergedOpts["preset"] = topPreset;
+        else if (topOptions.TryGetValue("preset", out var topPreset)) mergedOpts["preset"] = topPreset;
 
         if (!string.IsNullOrWhiteSpace(subRulesPath)) mergedOpts["rules"] = subRulesPath;
-        else if (!isStandaloneSubPreset && req.Options.TryGetValue("rules", out var topRules)) mergedOpts["rules"] = topRules;
+        else if (!isStandaloneSubPreset && topOptions.TryGetValue("rules", out var topRules)) mergedOpts["rules"] = topRules;
 
         var effRootOpt = !string.IsNullOrWhiteSpace(explicitSubRootNs) ? explicitSubRootNs : rootNamespaceOption;
         if (!string.IsNullOrWhiteSpace(effRootOpt)) mergedOpts["root-namespace"] = effRootOpt;
 
-        var bundle = CliRuleLoader.LoadRules(ctx.YamlProvider, mergedOpts, req.TargetPath);
-        return (CliRuleLoader.CombineAndValidate(bundle.Rules, plugins.Rules), bundle.EffectiveRootNamespace);
+        return mergedOpts;
     }
 
     internal static RuleCheckReport MergeAnalyzerDiagnostics(RuleCheckReport baseReport, IReadOnlyList<AnalyzerDiagnostic> diagnostics) =>

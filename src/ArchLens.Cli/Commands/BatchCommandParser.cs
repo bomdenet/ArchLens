@@ -80,30 +80,11 @@ internal static class BatchCommandParser
 
             if (SubBoolFlags.Contains(key))
             {
-                if (inlineVal is not null && !inlineVal.Equals("true", StringComparison.OrdinalIgnoreCase))
-                    throw new ArgumentException($"Option '--{key}' in batch subcommand '{subCmd}' is a boolean flag and does not accept '={inlineVal}'.");
-                parsed[key] = "true";
+                ApplyBooleanSubFlag(parsed, key, inlineVal, subCmd);
             }
             else if (SubValueFlags.Contains(key))
             {
-                if (parsed.ContainsKey(key))
-                {
-                    var dupHint = key.Equals("preset", StringComparison.OrdinalIgnoreCase)
-                        ? " Pass multiple presets as a comma-separated list (e.g. '--preset clean-architecture,ddd')."
-                        : string.Empty;
-                    throw new ArgumentException($"Option '--{key}' was specified more than once in batch subcommand '{subCmd}'.{dupHint}");
-                }
-                if (inlineVal is not null)
-                {
-                    parsed[key] = inlineVal;
-                    continue;
-                }
-                if (i + 1 >= parts.Length || (parts[i + 1].StartsWith("--", StringComparison.Ordinal) &&
-                    parts[i + 1].Length > 2 && !parts[i + 1].Any(char.IsWhiteSpace)))
-                {
-                    throw new ArgumentException($"Option '--{key}' in batch subcommand '{subCmd}' requires a value.");
-                }
-                parsed[key] = parts[++i];
+                ApplyValueSubFlag(parts, ref i, parsed, key, inlineVal, subCmd);
             }
             else if (TopLevelOnlyFlags.Contains(key))
             {
@@ -117,6 +98,45 @@ internal static class BatchCommandParser
 
         CliOptionsValidator.Validate(subCmd, parsed);
         return parsed;
+    }
+
+    private static void ApplyBooleanSubFlag(
+        Dictionary<string, string> parsed,
+        string key,
+        string? inlineVal,
+        string subCmd)
+    {
+        if (inlineVal is not null && !inlineVal.Equals("true", StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException($"Option '--{key}' in batch subcommand '{subCmd}' is a boolean flag and does not accept '={inlineVal}'.");
+        parsed[key] = "true";
+    }
+
+    private static void ApplyValueSubFlag(
+        string[] parts,
+        ref int i,
+        Dictionary<string, string> parsed,
+        string key,
+        string? inlineVal,
+        string subCmd)
+    {
+        if (parsed.ContainsKey(key))
+        {
+            var dupHint = key.Equals("preset", StringComparison.OrdinalIgnoreCase)
+                ? " Pass multiple presets as a comma-separated list (e.g. '--preset clean-architecture,ddd')."
+                : string.Empty;
+            throw new ArgumentException($"Option '--{key}' was specified more than once in batch subcommand '{subCmd}'.{dupHint}");
+        }
+        if (inlineVal is not null)
+        {
+            parsed[key] = inlineVal;
+            return;
+        }
+        if (i + 1 >= parts.Length || (parts[i + 1].StartsWith("--", StringComparison.Ordinal) &&
+            parts[i + 1].Length > 2 && !parts[i + 1].Any(char.IsWhiteSpace)))
+        {
+            throw new ArgumentException($"Option '--{key}' in batch subcommand '{subCmd}' requires a value.");
+        }
+        parsed[key] = parts[++i];
     }
 
     public static List<string> SplitBatchCommands(string input)

@@ -20,8 +20,7 @@ public static class Lcom4Calculator
         Func<SyntaxTree, SemanticModel> getSemanticModel,
         bool includeGenerated = false)
     {
-        if (type.IsStatic ||
-            type.TypeKind is Microsoft.CodeAnalysis.TypeKind.Interface or Microsoft.CodeAnalysis.TypeKind.Enum or Microsoft.CodeAnalysis.TypeKind.Delegate)
+        if (IsUnsupportedLcomType(type))
         {
             return (0, []);
         }
@@ -51,6 +50,37 @@ public static class Lcom4Calculator
 
         // Computed properties with hand-written bodies act as cohesive connectors between the state they read
         // and the instance methods they invoke.
+        RecordPropertyCalledMethods(propertyCalledMethods, propertyUnderlyingState, stateToMethods);
+
+        for (var methodIdx = 0; methodIdx < methods.Count; methodIdx++)
+        {
+            AnalyzeMethodReferences(
+                type, methods[methodIdx], methodIdx, methodIndices,
+                instanceState, inheritedBaseMethods, propertyUnderlyingState, propertyCalledMethods,
+                fieldPrimaryCtorLinks, getSemanticModel, dsu, stateToMethods, includeGenerated);
+        }
+
+        UnionStateAccessors(dsu, stateToMethods);
+
+        var lcom4 = dsu.CountComponents();
+        if (lcom4 < 2)
+        {
+            return (lcom4, []);
+        }
+
+        var clusters = BuildDeterministicClusters(dsu.Find, methods.Count, i => methods[i].Name);
+        return (lcom4, clusters);
+    }
+
+    private static bool IsUnsupportedLcomType(INamedTypeSymbol type) =>
+        type.IsStatic ||
+        type.TypeKind is Microsoft.CodeAnalysis.TypeKind.Interface or Microsoft.CodeAnalysis.TypeKind.Enum or Microsoft.CodeAnalysis.TypeKind.Delegate;
+
+    private static void RecordPropertyCalledMethods(
+        Dictionary<ISymbol, List<int>> propertyCalledMethods,
+        Dictionary<ISymbol, List<ISymbol>> propertyUnderlyingState,
+        Dictionary<ISymbol, List<int>> stateToMethods)
+    {
         foreach (var (propSym, calledMethods) in propertyCalledMethods)
         {
             foreach (var calledIdx in calledMethods)
@@ -65,15 +95,10 @@ public static class Lcom4Calculator
                 }
             }
         }
+    }
 
-        for (var methodIdx = 0; methodIdx < methods.Count; methodIdx++)
-        {
-            AnalyzeMethodReferences(
-                type, methods[methodIdx], methodIdx, methodIndices,
-                instanceState, inheritedBaseMethods, propertyUnderlyingState, propertyCalledMethods,
-                fieldPrimaryCtorLinks, getSemanticModel, dsu, stateToMethods, includeGenerated);
-        }
-
+    private static void UnionStateAccessors(DisjointSet dsu, Dictionary<ISymbol, List<int>> stateToMethods)
+    {
         foreach (var accessors in stateToMethods.Values)
         {
             for (var i = 1; i < accessors.Count; i++)
@@ -81,15 +106,6 @@ public static class Lcom4Calculator
                 dsu.Union(accessors[0], accessors[i]);
             }
         }
-
-        var lcom4 = dsu.CountComponents();
-        if (lcom4 < 2)
-        {
-            return (lcom4, []);
-        }
-
-        var clusters = BuildDeterministicClusters(dsu.Find, methods.Count, i => methods[i].Name);
-        return (lcom4, clusters);
     }
 
     private static (List<IMethodSymbol> NonTrivial, int TotalDeclared) CollectInstanceMethods(INamedTypeSymbol type, bool includeGenerated)
@@ -98,31 +114,8 @@ public static class Lcom4Calculator
         var totalDeclared = 0;
         foreach (var m in type.GetMembers().OfType<IMethodSymbol>())
         {
-            if (m.MethodKind is not (MethodKind.Ordinary or MethodKind.ExplicitInterfaceImplementation))
-            {
-                continue;
-            }
-            if (m.IsStatic || m.IsAbstract || m.IsExtern || m.IsImplicitlyDeclared)
-            {
-                continue;
-            }
-
-            if (m.PartialDefinitionPart is null && m.PartialImplementationPart is null &&
-                m.DeclaringSyntaxReferences.All(r => r.GetSyntax() is MethodDeclarationSyntax { Body: null, ExpressionBody: null }))
-            {
-                continue;
-            }
-
-            var impl = m.PartialImplementationPart ?? m;
-            if (impl.DeclaringSyntaxReferences.Length == 0)
-            {
-                continue;
-            }
-
-            if (!includeGenerated &&
-                impl.DeclaringSyntaxReferences.All(r =>
-                    GeneratedCodeClassifier.IsGeneratedSyntaxTree(r.SyntaxTree) ||
-                    GeneratedCodeClassifier.IsGeneratedSyntaxNode(r.GetSyntax())))
+            var impl = GetCandidateInstanceMethod(m, includeGenerated);
+            if (impl is null)
             {
                 continue;
             }
@@ -137,6 +130,42 @@ public static class Lcom4Calculator
         }
         return (result, totalDeclared);
     }
+
+    private static IMethodSymbol? GetCandidateInstanceMethod(IMethodSymbol m, bool includeGenerated)
+    {
+        if (m.MethodKind is not (MethodKind.Ordinary or MethodKind.ExplicitInterfaceImplementation))
+        {
+            return null;
+        }
+        if (m.IsStatic || m.IsAbstract || m.IsExtern || m.IsImplicitlyDeclared)
+        {
+            return null;
+        }
+
+        if (m.PartialDefinitionPart is null && m.PartialImplementationPart is null &&
+            m.DeclaringSyntaxReferences.All(r => r.GetSyntax() is MethodDeclarationSyntax { Body: null, ExpressionBody: null }))
+        {
+            return null;
+        }
+
+        var impl = m.PartialImplementationPart ?? m;
+        if (impl.DeclaringSyntaxReferences.Length == 0)
+        {
+            return null;
+        }
+
+        if (!includeGenerated && IsGeneratedInstanceMethod(impl))
+        {
+            return null;
+        }
+
+        return impl;
+    }
+
+    private static bool IsGeneratedInstanceMethod(IMethodSymbol impl) =>
+        impl.DeclaringSyntaxReferences.All(r =>
+            GeneratedCodeClassifier.IsGeneratedSyntaxTree(r.SyntaxTree) ||
+            GeneratedCodeClassifier.IsGeneratedSyntaxNode(r.GetSyntax()));
 
     public static int CalculateWithRazorCodeBlock(
         INamedTypeSymbol type,
@@ -158,8 +187,7 @@ public static class Lcom4Calculator
             return CalculateWithClusters(type, getSemanticModel, includeGenerated);
         }
 
-        if (type.IsStatic ||
-            type.TypeKind is Microsoft.CodeAnalysis.TypeKind.Interface or Microsoft.CodeAnalysis.TypeKind.Enum or Microsoft.CodeAnalysis.TypeKind.Delegate)
+        if (IsUnsupportedLcomType(type))
         {
             return (0, []);
         }
@@ -194,34 +222,7 @@ public static class Lcom4Calculator
         var stateNameToMethods = new Dictionary<string, List<int>>(StringComparer.Ordinal);
         var methodNameToIndices = new Dictionary<string, List<int>>(StringComparer.Ordinal);
 
-        void AddMethodName(string name, int idx)
-        {
-            if (!methodNameToIndices.TryGetValue(name, out var list))
-            {
-                list = [];
-                methodNameToIndices[name] = list;
-            }
-            list.Add(idx);
-        }
-
-        void AddStateUse(string stateName, int idx)
-        {
-            if (!stateNameToMethods.TryGetValue(stateName, out var list))
-            {
-                list = [];
-                stateNameToMethods[stateName] = list;
-            }
-            list.Add(idx);
-        }
-
-        for (var i = 0; i < csharpMethods.Count; i++)
-        {
-            AddMethodName(csharpMethods[i].Name, i);
-        }
-        for (var i = 0; i < extraRazorMethods.Count; i++)
-        {
-            AddMethodName(extraRazorMethods[i].Name, csharpMethods.Count + i);
-        }
+        RegisterMethodNames(csharpMethods, extraRazorMethods, methodNameToIndices);
 
         // First run exact Roslyn analysis for C# partial methods
         var methodIndices = BuildMethodIndexMap(csharpMethods);
@@ -229,21 +230,72 @@ public static class Lcom4Calculator
         var (propertyUnderlyingState, propertyCalledMethods, fieldPrimaryCtorLinks) =
             CollectMemberLinks(type, instanceState, methodIndices, getSemanticModel, includeGenerated);
         var stateToMethods = new Dictionary<ISymbol, List<int>>(SymbolEqualityComparer.Default);
-        foreach (var (propSym, calledMethods) in propertyCalledMethods)
+        RecordPropertyCalledMethods(propertyCalledMethods, propertyUnderlyingState, stateToMethods);
+
+        AnalyzeCsharpMethodsAndRazorReferences(
+            type, csharpMethods, methodIndices, instanceState, inheritedBaseMethods,
+            propertyUnderlyingState, propertyCalledMethods, fieldPrimaryCtorLinks, getSemanticModel,
+            dsu, stateToMethods, includeGenerated, allStateNames, methodNameToIndices, stateNameToMethods);
+
+        RegisterCsharpStateAccesses(stateToMethods, dsu, stateNameToMethods);
+        ConnectRazorMethodUses(extraRazorMethods, csharpMethods.Count, allStateNames, methodNameToIndices, stateNameToMethods, dsu);
+        UnionStateNameAccessors(dsu, stateNameToMethods);
+
+        var lcom4 = dsu.CountComponents();
+        if (lcom4 < 2)
         {
-            foreach (var calledIdx in calledMethods)
-            {
-                RecordStateAccess(stateToMethods, propSym, calledIdx);
-                if (propertyUnderlyingState.TryGetValue(propSym, out var underlying))
-                {
-                    foreach (var backing in underlying)
-                    {
-                        RecordStateAccess(stateToMethods, backing, calledIdx);
-                    }
-                }
-            }
+            return (lcom4, []);
         }
 
+        var clusters = BuildDeterministicClusters(
+            dsu.Find,
+            totalMethodCount,
+            i => i < csharpMethods.Count ? csharpMethods[i].Name : extraRazorMethods[i - csharpMethods.Count].Name);
+        return (lcom4, clusters);
+    }
+
+    private static void AddIndexForName(Dictionary<string, List<int>> map, string name, int idx)
+    {
+        if (!map.TryGetValue(name, out var list))
+        {
+            list = [];
+            map[name] = list;
+        }
+        list.Add(idx);
+    }
+
+    private static void RegisterMethodNames(
+        List<IMethodSymbol> csharpMethods,
+        List<(string Name, IReadOnlySet<string> Uses)> extraRazorMethods,
+        Dictionary<string, List<int>> methodNameToIndices)
+    {
+        for (var i = 0; i < csharpMethods.Count; i++)
+        {
+            AddIndexForName(methodNameToIndices, csharpMethods[i].Name, i);
+        }
+        for (var i = 0; i < extraRazorMethods.Count; i++)
+        {
+            AddIndexForName(methodNameToIndices, extraRazorMethods[i].Name, csharpMethods.Count + i);
+        }
+    }
+
+    private static void AnalyzeCsharpMethodsAndRazorReferences(
+        INamedTypeSymbol type,
+        List<IMethodSymbol> csharpMethods,
+        Dictionary<ISymbol, int> methodIndices,
+        HashSet<ISymbol> instanceState,
+        HashSet<ISymbol> inheritedBaseMethods,
+        Dictionary<ISymbol, List<ISymbol>> propertyUnderlyingState,
+        Dictionary<ISymbol, List<int>> propertyCalledMethods,
+        Dictionary<ISymbol, List<ISymbol>> fieldPrimaryCtorLinks,
+        Func<SyntaxTree, SemanticModel> getSemanticModel,
+        DisjointSet dsu,
+        Dictionary<ISymbol, List<int>> stateToMethods,
+        bool includeGenerated,
+        HashSet<string> allStateNames,
+        Dictionary<string, List<int>> methodNameToIndices,
+        Dictionary<string, List<int>> stateNameToMethods)
+    {
         for (var methodIdx = 0; methodIdx < csharpMethods.Count; methodIdx++)
         {
             AnalyzeMethodReferences(
@@ -261,7 +313,7 @@ public static class Lcom4Calculator
                     var text = id.Identifier.ValueText;
                     if (allStateNames.Contains(text))
                     {
-                        AddStateUse(text, methodIdx);
+                        AddIndexForName(stateNameToMethods, text, methodIdx);
                     }
                     if (methodNameToIndices.TryGetValue(text, out var targets))
                     {
@@ -270,7 +322,13 @@ public static class Lcom4Calculator
                 }
             }
         }
+    }
 
+    private static void RegisterCsharpStateAccesses(
+        Dictionary<ISymbol, List<int>> stateToMethods,
+        DisjointSet dsu,
+        Dictionary<string, List<int>> stateNameToMethods)
+    {
         foreach (var (sym, accessors) in stateToMethods)
         {
             for (var i = 1; i < accessors.Count; i++)
@@ -279,19 +337,28 @@ public static class Lcom4Calculator
             }
             foreach (var accIdx in accessors)
             {
-                AddStateUse(sym.Name, accIdx);
+                AddIndexForName(stateNameToMethods, sym.Name, accIdx);
             }
         }
+    }
 
-        // Now connect Razor @code methods via shared state names and direct calls
+    // Now connect Razor @code methods via shared state names and direct calls
+    private static void ConnectRazorMethodUses(
+        List<(string Name, IReadOnlySet<string> Uses)> extraRazorMethods,
+        int csharpMethodCount,
+        HashSet<string> allStateNames,
+        Dictionary<string, List<int>> methodNameToIndices,
+        Dictionary<string, List<int>> stateNameToMethods,
+        DisjointSet dsu)
+    {
         for (var i = 0; i < extraRazorMethods.Count; i++)
         {
-            var idx = csharpMethods.Count + i;
+            var idx = csharpMethodCount + i;
             foreach (var u in extraRazorMethods[i].Uses)
             {
                 if (allStateNames.Contains(u))
                 {
-                    AddStateUse(u, idx);
+                    AddIndexForName(stateNameToMethods, u, idx);
                 }
                 if (methodNameToIndices.TryGetValue(u, out var targets))
                 {
@@ -299,7 +366,10 @@ public static class Lcom4Calculator
                 }
             }
         }
+    }
 
+    private static void UnionStateNameAccessors(DisjointSet dsu, Dictionary<string, List<int>> stateNameToMethods)
+    {
         foreach (var accessors in stateNameToMethods.Values)
         {
             for (var i = 1; i < accessors.Count; i++)
@@ -307,18 +377,6 @@ public static class Lcom4Calculator
                 dsu.Union(accessors[0], accessors[i]);
             }
         }
-
-        var lcom4 = dsu.CountComponents();
-        if (lcom4 < 2)
-        {
-            return (lcom4, []);
-        }
-
-        var clusters = BuildDeterministicClusters(
-            dsu.Find,
-            totalMethodCount,
-            i => i < csharpMethods.Count ? csharpMethods[i].Name : extraRazorMethods[i - csharpMethods.Count].Name);
-        return (lcom4, clusters);
     }
 
     internal static IReadOnlyList<IReadOnlyList<string>> BuildDeterministicClusters(
@@ -374,8 +432,7 @@ public static class Lcom4Calculator
 
     internal static bool IsTrivialNoOpSyntax(MethodDeclarationSyntax decl)
     {
-        if (decl.Body is not null && decl.ExpressionBody is null &&
-            decl.Body.Statements.All(s => s is EmptyStatementSyntax))
+        if (IsEmptyOrAllEmptyBody(decl))
         {
             return true;
         }
@@ -390,34 +447,42 @@ public static class Lcom4Calculator
             }
         }
 
-        if (returnedExpr is not null)
-        {
-            var text = returnedExpr.ToString().Trim();
-            if (text is "Task.CompletedTask" or "System.Threading.Tasks.Task.CompletedTask"
-                or "ValueTask.CompletedTask" or "System.Threading.Tasks.ValueTask.CompletedTask"
-                or "default" or "null" or "true" or "false" or "\"\"" or "string.Empty"
-                || text.StartsWith("default(", StringComparison.Ordinal))
-            {
-                return true;
-            }
-
-            if ((text.EndsWith(".Instance", StringComparison.Ordinal) || text.EndsWith(".Empty", StringComparison.Ordinal)) &&
-                returnedExpr is MemberAccessExpressionSyntax ma &&
-                ma.Expression is not ThisExpressionSyntax &&
-                ma.Expression is not BaseExpressionSyntax)
-            {
-                var recvText = ma.Expression.ToString().Trim();
-                // Only treat static type singletons/sentinels (e.g. Guid.Empty, ImmutableArray<int>.Empty, Foo.Instance)
-                // as trivial no-ops — never instance fields/properties like `this.Empty` or `_holder.Empty`.
-                if (recvText.Length > 0 && char.IsUpper(recvText[0]))
-                {
-                    return true;
-                }
-            }
-        }
-
-        return false;
+        return returnedExpr is not null && IsTrivialReturnedExpression(returnedExpr);
     }
+
+    private static bool IsEmptyOrAllEmptyBody(MethodDeclarationSyntax decl) =>
+        decl.Body is not null && decl.ExpressionBody is null &&
+        decl.Body.Statements.All(s => s is EmptyStatementSyntax);
+
+    private static bool IsTrivialReturnedExpression(ExpressionSyntax returnedExpr)
+    {
+        var text = returnedExpr.ToString().Trim();
+        if (IsTrivialLiteralExpression(text))
+        {
+            return true;
+        }
+        return IsStaticSentinelExpression(returnedExpr, text);
+    }
+
+    private static bool IsTrivialLiteralExpression(string text) =>
+        text is "Task.CompletedTask" or "System.Threading.Tasks.Task.CompletedTask"
+            or "ValueTask.CompletedTask" or "System.Threading.Tasks.ValueTask.CompletedTask"
+            or "default" or "null" or "true" or "false" or "\"\"" or "string.Empty"
+            || text.StartsWith("default(", StringComparison.Ordinal);
+
+    private static bool IsStaticSentinelExpression(ExpressionSyntax expression, string text)
+    {
+        // Only treat static type singletons/sentinels (e.g. Guid.Empty, ImmutableArray<int>.Empty, Foo.Instance)
+        // as trivial no-ops — never instance fields/properties like `this.Empty` or `_holder.Empty`.
+        return (text.EndsWith(".Instance", StringComparison.Ordinal) ||
+                text.EndsWith(".Empty", StringComparison.Ordinal)) &&
+               expression is MemberAccessExpressionSyntax ma &&
+               ma.Expression is not ThisExpressionSyntax &&
+               ma.Expression is not BaseExpressionSyntax &&
+               IsUpperStartIdentifier(ma.Expression.ToString().Trim());
+    }
+
+    private static bool IsUpperStartIdentifier(string text) => text.Length > 0 && char.IsUpper(text[0]);
 
     private static Dictionary<ISymbol, int> BuildMethodIndexMap(List<IMethodSymbol> methods)
     {
@@ -442,15 +507,7 @@ public static class Lcom4Calculator
         for (var current = type; current is not null && current.SpecialType is not (SpecialType.System_Object or SpecialType.System_ValueType); current = current.BaseType)
         {
             var isSelf = SymbolEqualityComparer.Default.Equals(current, type);
-            var backingFieldProps = new HashSet<ISymbol>(SymbolEqualityComparer.Default);
-            foreach (var f in current.GetMembers().OfType<IFieldSymbol>())
-            {
-                if (!f.IsStatic && !f.IsConst && f.AssociatedSymbol is IPropertySymbol assocProp)
-                {
-                    backingFieldProps.Add(assocProp.OriginalDefinition);
-                }
-            }
-
+            var backingFieldProps = CollectBackingFieldProperties(current);
             foreach (var member in current.GetMembers())
             {
                 if (!isSelf && member.DeclaredAccessibility == Accessibility.Private)
@@ -458,30 +515,7 @@ public static class Lcom4Calculator
                     continue;
                 }
 
-                if (member is IFieldSymbol { IsStatic: false, IsConst: false } field)
-                {
-                    state.Add(NormalizeSymbol(field)!);
-                    if (isSelf || field.DeclaringSyntaxReferences.Length > 0)
-                    {
-                        hasStoredState = true;
-                    }
-                }
-                else if (member is IPropertySymbol { IsStatic: false } prop)
-                {
-                    state.Add(NormalizeSymbol(prop)!);
-                    if (backingFieldProps.Contains(prop.OriginalDefinition))
-                    {
-                        hasStoredState = true;
-                    }
-                }
-                else if (member is IEventSymbol { IsStatic: false } ev)
-                {
-                    state.Add(NormalizeSymbol(ev)!);
-                    if (isSelf || ev.DeclaringSyntaxReferences.Length > 0)
-                    {
-                        hasStoredState = true;
-                    }
-                }
+                CollectInstanceStateMember(member, isSelf, backingFieldProps, state, ref hasStoredState);
             }
         }
 
@@ -499,6 +533,52 @@ public static class Lcom4Calculator
         }
 
         return (state, hasStoredState);
+    }
+
+    private static HashSet<ISymbol> CollectBackingFieldProperties(INamedTypeSymbol current)
+    {
+        var backingFieldProps = new HashSet<ISymbol>(SymbolEqualityComparer.Default);
+        foreach (var f in current.GetMembers().OfType<IFieldSymbol>())
+        {
+            if (!f.IsStatic && !f.IsConst && f.AssociatedSymbol is IPropertySymbol assocProp)
+            {
+                backingFieldProps.Add(assocProp.OriginalDefinition);
+            }
+        }
+        return backingFieldProps;
+    }
+
+    private static void CollectInstanceStateMember(
+        ISymbol member,
+        bool isSelf,
+        HashSet<ISymbol> backingFieldProps,
+        HashSet<ISymbol> state,
+        ref bool hasStoredState)
+    {
+        if (member is IFieldSymbol { IsStatic: false, IsConst: false } field)
+        {
+            state.Add(NormalizeSymbol(field)!);
+            if (isSelf || field.DeclaringSyntaxReferences.Length > 0)
+            {
+                hasStoredState = true;
+            }
+        }
+        else if (member is IPropertySymbol { IsStatic: false } prop)
+        {
+            state.Add(NormalizeSymbol(prop)!);
+            if (backingFieldProps.Contains(prop.OriginalDefinition))
+            {
+                hasStoredState = true;
+            }
+        }
+        else if (member is IEventSymbol { IsStatic: false } ev)
+        {
+            state.Add(NormalizeSymbol(ev)!);
+            if (isSelf || ev.DeclaringSyntaxReferences.Length > 0)
+            {
+                hasStoredState = true;
+            }
+        }
     }
 
     private static HashSet<ISymbol> CollectInheritedInstanceMethods(INamedTypeSymbol type)
@@ -540,93 +620,142 @@ public static class Lcom4Calculator
 
         foreach (var prop in type.GetMembers().OfType<IPropertySymbol>())
         {
-            var effectiveProp = prop.PartialImplementationPart ?? prop;
-            if (effectiveProp.IsStatic || effectiveProp.DeclaringSyntaxReferences.Length == 0)
-            {
-                continue;
-            }
-
-            var propKey = NormalizeSymbol(prop)!;
-            foreach (var syntaxRef in effectiveProp.DeclaringSyntaxReferences)
-            {
-                if (!includeGenerated && GeneratedCodeClassifier.IsGeneratedSyntaxTree(syntaxRef.SyntaxTree))
-                {
-                    continue;
-                }
-
-                var syntax = syntaxRef.GetSyntax();
-                var semanticModel = getSemanticModel(syntaxRef.SyntaxTree);
-                foreach (var node in EnumerateIdentifierNodesSkippingNameof(syntax))
-                {
-                    var sym = NormalizeSymbol(semanticModel.GetSymbolInfo(node).Symbol);
-                    if (sym is null)
-                    {
-                        continue;
-                    }
-
-                    if (methodIndices.TryGetValue(sym, out var calledMethodIdx))
-                    {
-                        if (!methodLinks.TryGetValue(propKey, out var mList))
-                        {
-                            mList = [];
-                            methodLinks[propKey] = mList;
-                        }
-                        if (!mList.Contains(calledMethodIdx))
-                        {
-                            mList.Add(calledMethodIdx);
-                        }
-                    }
-                    else if (!SymbolEqualityComparer.Default.Equals(sym, propKey) && instanceState.Contains(sym))
-                    {
-                        if (!stateLinks.TryGetValue(propKey, out var sList))
-                        {
-                            sList = [];
-                            stateLinks[propKey] = sList;
-                        }
-                        sList.Add(sym);
-                    }
-                }
-            }
+            CollectPropertyMemberLinks(prop, instanceState, methodIndices, getSemanticModel, includeGenerated, stateLinks, methodLinks);
         }
 
         // Link instance fields initialized directly from primary constructor parameters so methods using
         // the field and methods using the captured parameter share the same state cluster.
         foreach (var field in type.GetMembers().OfType<IFieldSymbol>())
         {
-            if (field.IsStatic || field.IsConst || field.IsImplicitlyDeclared || field.DeclaringSyntaxReferences.Length == 0)
+            CollectFieldPrimaryCtorLinks(field, instanceState, getSemanticModel, includeGenerated, fieldCtorLinks);
+        }
+
+        return (stateLinks, methodLinks, fieldCtorLinks);
+    }
+
+    private static void CollectPropertyMemberLinks(
+        IPropertySymbol prop,
+        HashSet<ISymbol> instanceState,
+        Dictionary<ISymbol, int> methodIndices,
+        Func<SyntaxTree, SemanticModel> getSemanticModel,
+        bool includeGenerated,
+        Dictionary<ISymbol, List<ISymbol>> stateLinks,
+        Dictionary<ISymbol, List<int>> methodLinks)
+    {
+        var effectiveProp = prop.PartialImplementationPart ?? prop;
+        if (effectiveProp.IsStatic || effectiveProp.DeclaringSyntaxReferences.Length == 0)
+        {
+            return;
+        }
+
+        var propKey = NormalizeSymbol(prop)!;
+        foreach (var syntaxRef in effectiveProp.DeclaringSyntaxReferences)
+        {
+            if (!includeGenerated && GeneratedCodeClassifier.IsGeneratedSyntaxTree(syntaxRef.SyntaxTree))
             {
                 continue;
             }
 
-            var fieldKey = NormalizeSymbol(field)!;
-            foreach (var syntaxRef in field.DeclaringSyntaxReferences)
+            var syntax = syntaxRef.GetSyntax();
+            var semanticModel = getSemanticModel(syntaxRef.SyntaxTree);
+            foreach (var node in EnumerateIdentifierNodesSkippingNameof(syntax))
             {
-                if (!includeGenerated && GeneratedCodeClassifier.IsGeneratedSyntaxTree(syntaxRef.SyntaxTree))
-                {
-                    continue;
-                }
-
-                if (syntaxRef.GetSyntax() is VariableDeclaratorSyntax { Initializer: not null } declarator)
-                {
-                    var semanticModel = getSemanticModel(syntaxRef.SyntaxTree);
-                    foreach (var node in EnumerateIdentifierNodesSkippingNameof(declarator.Initializer))
-                    {
-                        var sym = NormalizeSymbol(semanticModel.GetSymbolInfo(node).Symbol);
-                        if (sym is IParameterSymbol && instanceState.Contains(sym))
-                        {
-                            if (!fieldCtorLinks.TryGetValue(fieldKey, out var list))
-                            {
-                                list = [];
-                                fieldCtorLinks[fieldKey] = list;
-                            }
-                            list.Add(sym);
-                        }
-                    }
-                }
+                RecordPropertyIdentifierLink(node, semanticModel, propKey, instanceState, methodIndices, stateLinks, methodLinks);
             }
         }
+    }
 
-        return (stateLinks, methodLinks, fieldCtorLinks);
+    private static void RecordPropertyIdentifierLink(
+        SyntaxNode node,
+        SemanticModel semanticModel,
+        ISymbol propKey,
+        HashSet<ISymbol> instanceState,
+        Dictionary<ISymbol, int> methodIndices,
+        Dictionary<ISymbol, List<ISymbol>> stateLinks,
+        Dictionary<ISymbol, List<int>> methodLinks)
+    {
+        var sym = NormalizeSymbol(semanticModel.GetSymbolInfo(node).Symbol);
+        if (sym is null)
+        {
+            return;
+        }
+
+        if (methodIndices.TryGetValue(sym, out var calledMethodIdx))
+        {
+            AddMethodLink(methodLinks, propKey, calledMethodIdx);
+        }
+        else if (!SymbolEqualityComparer.Default.Equals(sym, propKey) && instanceState.Contains(sym))
+        {
+            AddStateLink(stateLinks, propKey, sym);
+        }
+    }
+
+    private static void AddMethodLink(Dictionary<ISymbol, List<int>> methodLinks, ISymbol propKey, int calledMethodIdx)
+    {
+        if (!methodLinks.TryGetValue(propKey, out var mList))
+        {
+            mList = [];
+            methodLinks[propKey] = mList;
+        }
+        if (!mList.Contains(calledMethodIdx))
+        {
+            mList.Add(calledMethodIdx);
+        }
+    }
+
+    private static void AddStateLink(Dictionary<ISymbol, List<ISymbol>> links, ISymbol key, ISymbol symbol)
+    {
+        if (!links.TryGetValue(key, out var list))
+        {
+            list = [];
+            links[key] = list;
+        }
+        list.Add(symbol);
+    }
+
+    private static void CollectFieldPrimaryCtorLinks(
+        IFieldSymbol field,
+        HashSet<ISymbol> instanceState,
+        Func<SyntaxTree, SemanticModel> getSemanticModel,
+        bool includeGenerated,
+        Dictionary<ISymbol, List<ISymbol>> fieldCtorLinks)
+    {
+        if (field.IsStatic || field.IsConst || field.IsImplicitlyDeclared || field.DeclaringSyntaxReferences.Length == 0)
+        {
+            return;
+        }
+
+        var fieldKey = NormalizeSymbol(field)!;
+        foreach (var syntaxRef in field.DeclaringSyntaxReferences)
+        {
+            if (!includeGenerated && GeneratedCodeClassifier.IsGeneratedSyntaxTree(syntaxRef.SyntaxTree))
+            {
+                continue;
+            }
+
+            if (syntaxRef.GetSyntax() is VariableDeclaratorSyntax { Initializer: not null } declarator)
+            {
+                var semanticModel = getSemanticModel(syntaxRef.SyntaxTree);
+                CollectFieldInitializerLinks(declarator.Initializer, fieldKey, instanceState, semanticModel, fieldCtorLinks);
+            }
+        }
+    }
+
+    private static void CollectFieldInitializerLinks(
+        SyntaxNode initializer,
+        ISymbol fieldKey,
+        HashSet<ISymbol> instanceState,
+        SemanticModel semanticModel,
+        Dictionary<ISymbol, List<ISymbol>> fieldCtorLinks)
+    {
+        foreach (var node in EnumerateIdentifierNodesSkippingNameof(initializer))
+        {
+            var sym = NormalizeSymbol(semanticModel.GetSymbolInfo(node).Symbol);
+            if (sym is IParameterSymbol && instanceState.Contains(sym))
+            {
+                AddStateLink(fieldCtorLinks, fieldKey, sym);
+            }
+        }
     }
 
     private static void AnalyzeMethodReferences(
@@ -653,105 +782,184 @@ public static class Lcom4Calculator
 
             var syntax = syntaxRef.GetSyntax();
             var semanticModel = getSemanticModel(syntaxRef.SyntaxTree);
-
             foreach (var node in EnumerateIdentifierNodesSkippingNameof(syntax))
             {
-                var rawSymbol = semanticModel.GetSymbolInfo(node).Symbol;
-                if (rawSymbol is IMethodSymbol rawMethod)
-                {
-                    var directOrig = (rawMethod.ReducedFrom ?? rawMethod).OriginalDefinition;
-                    if (methodIndices.TryGetValue(directOrig, out var directCalledIdx))
-                    {
-                        if (directCalledIdx != methodIdx)
-                        {
-                            dsu.Union(methodIdx, directCalledIdx);
-                        }
-                        continue;
-                    }
-                }
+                AnalyzeMethodIdentifierNode(
+                    type, methodIdx, node, semanticModel, methodIndices, instanceState, inheritedBaseMethods,
+                    propertyUnderlyingState, propertyCalledMethods, fieldPrimaryCtorLinks, dsu, stateToMethods);
+            }
+        }
+    }
 
-                var symbol = NormalizeSymbol(rawSymbol);
-                if (symbol is null)
-                {
-                    continue;
-                }
+    private static void AnalyzeMethodIdentifierNode(
+        INamedTypeSymbol type,
+        int methodIdx,
+        SyntaxNode node,
+        SemanticModel semanticModel,
+        Dictionary<ISymbol, int> methodIndices,
+        HashSet<ISymbol> instanceState,
+        HashSet<ISymbol> inheritedBaseMethods,
+        Dictionary<ISymbol, List<ISymbol>> propertyUnderlyingState,
+        Dictionary<ISymbol, List<int>> propertyCalledMethods,
+        Dictionary<ISymbol, List<ISymbol>> fieldPrimaryCtorLinks,
+        DisjointSet dsu,
+        Dictionary<ISymbol, List<int>> stateToMethods)
+    {
+        var rawSymbol = semanticModel.GetSymbolInfo(node).Symbol;
+        if (rawSymbol is IMethodSymbol rawMethod &&
+            TryUnionDirectMethodCall(rawMethod, methodIdx, methodIndices, dsu))
+        {
+            return;
+        }
 
-                // Map interface calls on 'this' (implicit or cast of 'this') to explicit interface implementations if present;
-                // never map calls on another receiver like `_inner.DoA()` in a decorator class.
-                if (symbol is IMethodSymbol { ContainingType.TypeKind: Microsoft.CodeAnalysis.TypeKind.Interface } ifaceMethod &&
-                    IsReceiverThisOrImplicit(node))
-                {
-                    var impl = type.FindImplementationForInterfaceMember(ifaceMethod);
-                    if (impl is not null)
-                    {
-                        symbol = impl.OriginalDefinition;
-                    }
-                }
+        var symbol = ResolveMappedIdentifierSymbol(type, node, rawSymbol);
+        if (symbol is null)
+        {
+            return;
+        }
 
-                if (methodIndices.TryGetValue(symbol, out var calledIdx) && calledIdx != methodIdx)
-                {
-                    dsu.Union(methodIdx, calledIdx);
-                }
-                else if (instanceState.Contains(symbol))
-                {
-                    RecordStateAccess(stateToMethods, symbol, methodIdx);
-                    if (propertyUnderlyingState.ContainsKey(symbol))
-                    {
-                        var visitedState = new HashSet<ISymbol>(SymbolEqualityComparer.Default) { symbol };
-                        var stateQueue = new Queue<ISymbol>();
-                        stateQueue.Enqueue(symbol);
-                        while (stateQueue.Count > 0)
-                        {
-                            var currState = stateQueue.Dequeue();
-                            if (propertyUnderlyingState.TryGetValue(currState, out var underlying))
-                            {
-                                foreach (var backing in underlying)
-                                {
-                                    if (visitedState.Add(backing))
-                                    {
-                                        RecordStateAccess(stateToMethods, backing, methodIdx);
-                                        stateQueue.Enqueue(backing);
-                                    }
-                                }
-                            }
-                            if (propertyCalledMethods.TryGetValue(currState, out var propMethods))
-                            {
-                                foreach (var propMethodIdx in propMethods)
-                                {
-                                    dsu.Union(methodIdx, propMethodIdx);
-                                }
-                            }
-                            if (fieldPrimaryCtorLinks.TryGetValue(currState, out var ctorParams))
-                            {
-                                foreach (var paramSym in ctorParams)
-                                {
-                                    RecordStateAccess(stateToMethods, paramSym, methodIdx);
-                                }
-                            }
-                        }
-                    }
-                    else
-                    {
-                        if (propertyCalledMethods.TryGetValue(symbol, out var propMethods))
-                        {
-                            foreach (var propMethodIdx in propMethods)
-                            {
-                                dsu.Union(methodIdx, propMethodIdx);
-                            }
-                        }
-                        if (fieldPrimaryCtorLinks.TryGetValue(symbol, out var ctorParams))
-                        {
-                            foreach (var paramSym in ctorParams)
-                            {
-                                RecordStateAccess(stateToMethods, paramSym, methodIdx);
-                            }
-                        }
-                    }
-                }
-                else if (inheritedBaseMethods.Contains(symbol))
-                {
-                    RecordStateAccess(stateToMethods, symbol, methodIdx);
-                }
+        if (methodIndices.TryGetValue(symbol, out var calledIdx) && calledIdx != methodIdx)
+        {
+            dsu.Union(methodIdx, calledIdx);
+        }
+        else if (instanceState.Contains(symbol))
+        {
+            HandleInstanceStateSymbol(
+                symbol, methodIdx, propertyUnderlyingState, propertyCalledMethods,
+                fieldPrimaryCtorLinks, dsu, stateToMethods);
+        }
+        else if (inheritedBaseMethods.Contains(symbol))
+        {
+            RecordStateAccess(stateToMethods, symbol, methodIdx);
+        }
+    }
+
+    private static bool TryUnionDirectMethodCall(
+        IMethodSymbol rawMethod,
+        int methodIdx,
+        Dictionary<ISymbol, int> methodIndices,
+        DisjointSet dsu)
+    {
+        var directOrig = (rawMethod.ReducedFrom ?? rawMethod).OriginalDefinition;
+        if (!methodIndices.TryGetValue(directOrig, out var directCalledIdx))
+        {
+            return false;
+        }
+        if (directCalledIdx != methodIdx)
+        {
+            dsu.Union(methodIdx, directCalledIdx);
+        }
+        return true;
+    }
+
+    private static ISymbol? ResolveMappedIdentifierSymbol(INamedTypeSymbol type, SyntaxNode node, ISymbol? rawSymbol)
+    {
+        var symbol = NormalizeSymbol(rawSymbol);
+        if (symbol is null)
+        {
+            return null;
+        }
+
+        // Map interface calls on 'this' (implicit or cast of 'this') to explicit interface implementations if present;
+        // never map calls on another receiver like `_inner.DoA()` in a decorator class.
+        if (symbol is IMethodSymbol { ContainingType.TypeKind: Microsoft.CodeAnalysis.TypeKind.Interface } ifaceMethod &&
+            IsReceiverThisOrImplicit(node))
+        {
+            var impl = type.FindImplementationForInterfaceMember(ifaceMethod);
+            if (impl is not null)
+            {
+                return impl.OriginalDefinition;
+            }
+        }
+        return symbol;
+    }
+
+    private static void HandleInstanceStateSymbol(
+        ISymbol symbol,
+        int methodIdx,
+        Dictionary<ISymbol, List<ISymbol>> propertyUnderlyingState,
+        Dictionary<ISymbol, List<int>> propertyCalledMethods,
+        Dictionary<ISymbol, List<ISymbol>> fieldPrimaryCtorLinks,
+        DisjointSet dsu,
+        Dictionary<ISymbol, List<int>> stateToMethods)
+    {
+        RecordStateAccess(stateToMethods, symbol, methodIdx);
+        if (propertyUnderlyingState.ContainsKey(symbol))
+        {
+            PropagateNestedStateAccesses(
+                symbol, methodIdx, propertyUnderlyingState, propertyCalledMethods,
+                fieldPrimaryCtorLinks, dsu, stateToMethods);
+        }
+        else
+        {
+            ApplyDirectPropertyAndCtorLinks(
+                symbol, methodIdx, propertyCalledMethods, fieldPrimaryCtorLinks, dsu, stateToMethods);
+        }
+    }
+
+    private static void PropagateNestedStateAccesses(
+        ISymbol symbol,
+        int methodIdx,
+        Dictionary<ISymbol, List<ISymbol>> propertyUnderlyingState,
+        Dictionary<ISymbol, List<int>> propertyCalledMethods,
+        Dictionary<ISymbol, List<ISymbol>> fieldPrimaryCtorLinks,
+        DisjointSet dsu,
+        Dictionary<ISymbol, List<int>> stateToMethods)
+    {
+        var visitedState = new HashSet<ISymbol>(SymbolEqualityComparer.Default) { symbol };
+        var stateQueue = new Queue<ISymbol>();
+        stateQueue.Enqueue(symbol);
+        while (stateQueue.Count > 0)
+        {
+            var currState = stateQueue.Dequeue();
+            PropagateStateUnderlying(currState, visitedState, stateQueue, methodIdx, propertyUnderlyingState, stateToMethods);
+            ApplyDirectPropertyAndCtorLinks(
+                currState, methodIdx, propertyCalledMethods, fieldPrimaryCtorLinks, dsu, stateToMethods);
+        }
+    }
+
+    private static void PropagateStateUnderlying(
+        ISymbol currState,
+        HashSet<ISymbol> visitedState,
+        Queue<ISymbol> stateQueue,
+        int methodIdx,
+        Dictionary<ISymbol, List<ISymbol>> propertyUnderlyingState,
+        Dictionary<ISymbol, List<int>> stateToMethods)
+    {
+        if (!propertyUnderlyingState.TryGetValue(currState, out var underlying))
+        {
+            return;
+        }
+        foreach (var backing in underlying)
+        {
+            if (visitedState.Add(backing))
+            {
+                RecordStateAccess(stateToMethods, backing, methodIdx);
+                stateQueue.Enqueue(backing);
+            }
+        }
+    }
+
+    private static void ApplyDirectPropertyAndCtorLinks(
+        ISymbol symbol,
+        int methodIdx,
+        Dictionary<ISymbol, List<int>> propertyCalledMethods,
+        Dictionary<ISymbol, List<ISymbol>> fieldPrimaryCtorLinks,
+        DisjointSet dsu,
+        Dictionary<ISymbol, List<int>> stateToMethods)
+    {
+        if (propertyCalledMethods.TryGetValue(symbol, out var propMethods))
+        {
+            foreach (var propMethodIdx in propMethods)
+            {
+                dsu.Union(methodIdx, propMethodIdx);
+            }
+        }
+        if (fieldPrimaryCtorLinks.TryGetValue(symbol, out var ctorParams))
+        {
+            foreach (var paramSym in ctorParams)
+            {
+                RecordStateAccess(stateToMethods, paramSym, methodIdx);
             }
         }
     }

@@ -189,22 +189,13 @@ public static class ArchitecturePresets
 
         // Omit CLEAN-002 (or CLEAN-001) when explicit layers: defines a 2/3-tier Clean Architecture
         // that intentionally omits a separate Application (or Domain) layer, preventing vacuous warnings.
-        var includeClean001 = !(hasExplicitLayers && hasExplicitApp && hasExplicitOuter && !hasExplicitDomain);
-        var includeClean002 = !(hasExplicitLayers && hasExplicitDomain && hasExplicitOuter && !hasExplicitApp);
+        var includeClean001 = ShouldIncludeClean001(hasExplicitLayers, hasExplicitApp, hasExplicitOuter, hasExplicitDomain);
+        var includeClean002 = ShouldIncludeClean002(hasExplicitLayers, hasExplicitDomain, hasExplicitOuter, hasExplicitApp);
 
         var domainPatterns = LayerPatterns(root, layerMapping, "Domain");
         var appPatterns = LayerPatterns(root, layerMapping, "Application");
-
-        var outerFromDomainLayers = new List<string>(3);
-        if (!hasExplicitLayers || hasExplicitApp || !hasExplicitOuter) outerFromDomainLayers.Add("Application");
-        if (!hasExplicitLayers || hasExplicitInfra || !hasExplicitPres) outerFromDomainLayers.Add("Infrastructure");
-        if (!hasExplicitLayers || hasExplicitPres || !hasExplicitInfra) outerFromDomainLayers.Add("Presentation");
-        var outerFromDomain = LayerPatterns(root, layerMapping, [.. outerFromDomainLayers]);
-
-        var outerFromAppLayers = new List<string>(2);
-        if (!hasExplicitLayers || hasExplicitInfra || !hasExplicitPres) outerFromAppLayers.Add("Infrastructure");
-        if (!hasExplicitLayers || hasExplicitPres || !hasExplicitInfra) outerFromAppLayers.Add("Presentation");
-        var outerFromApp = LayerPatterns(root, layerMapping, [.. outerFromAppLayers]);
+        var outerFromDomain = LayerPatterns(root, layerMapping, [.. DomainOuterLayers(hasExplicitLayers, hasExplicitApp, hasExplicitInfra, hasExplicitPres, hasExplicitOuter)]);
+        var outerFromApp = LayerPatterns(root, layerMapping, [.. ApplicationOuterLayers(hasExplicitLayers, hasExplicitInfra, hasExplicitPres)]);
 
         // Avoid misclassifying nested Models/Entities subfolders inside outer layers (e.g. Application.Common.Models) as Domain
         // unless the user explicitly mapped 'domain' in layers:.
@@ -245,6 +236,53 @@ public static class ArchitecturePresets
         rules.Add(new MaxMetricRule("CLEAN-006", "Keep cognitive complexity readable", "Methods should keep cognitive complexity <= 30.", RuleSeverity.Warning, "max_method_cognitive_complexity", 30, GlobalTargetPattern(root), excludePatterns: excludePatterns));
         rules.Add(new MaxMetricRule("CLEAN-007", "Prevent low-cohesion classes", "Classes should keep LCOM4 <= 3 (excludes EF DbContext/Migrations).", RuleSeverity.Warning, "lcom4", 3, GlobalTargetPattern(root), excludePatterns: excludePatterns));
         return rules;
+    }
+
+    private static bool ShouldIncludeClean001(
+        bool hasExplicitLayers,
+        bool hasExplicitApp,
+        bool hasExplicitOuter,
+        bool hasExplicitDomain) =>
+        !(hasExplicitLayers && hasExplicitApp && hasExplicitOuter && !hasExplicitDomain);
+
+    private static bool ShouldIncludeClean002(
+        bool hasExplicitLayers,
+        bool hasExplicitDomain,
+        bool hasExplicitOuter,
+        bool hasExplicitApp) =>
+        !(hasExplicitLayers && hasExplicitDomain && hasExplicitOuter && !hasExplicitApp);
+
+    private static List<string> DomainOuterLayers(
+        bool hasExplicitLayers,
+        bool hasExplicitApp,
+        bool hasExplicitInfra,
+        bool hasExplicitPres,
+        bool hasExplicitOuter)
+    {
+        var layers = new List<string>(3);
+        if (!hasExplicitLayers || hasExplicitApp || !hasExplicitOuter) layers.Add("Application");
+        AddSharedOuterLayers(layers, hasExplicitLayers, hasExplicitInfra, hasExplicitPres);
+        return layers;
+    }
+
+    private static List<string> ApplicationOuterLayers(
+        bool hasExplicitLayers,
+        bool hasExplicitInfra,
+        bool hasExplicitPres)
+    {
+        var layers = new List<string>(2);
+        AddSharedOuterLayers(layers, hasExplicitLayers, hasExplicitInfra, hasExplicitPres);
+        return layers;
+    }
+
+    private static void AddSharedOuterLayers(
+        List<string> layers,
+        bool hasExplicitLayers,
+        bool hasExplicitInfra,
+        bool hasExplicitPres)
+    {
+        if (!hasExplicitLayers || hasExplicitInfra || !hasExplicitPres) layers.Add("Infrastructure");
+        if (!hasExplicitLayers || hasExplicitPres || !hasExplicitInfra) layers.Add("Presentation");
     }
 
     private static IReadOnlyList<IArchitectureRule> CreateVerticalSliceRules(
@@ -565,51 +603,82 @@ public static class ArchitecturePresets
         var patterns = new List<string>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        void AddPattern(string p)
-        {
-            if (!string.IsNullOrWhiteSpace(p) && seen.Add(p)) patterns.Add(p);
-        }
-
         foreach (var layer in layers)
         {
-            var matchedOverride = false;
-            if (LegacyLayerSubKeys.TryGetValue(layer, out var subKeys))
+            var mappedPatterns = GetExplicitLayerPatterns(layerMapping, layer);
+            if (mappedPatterns.Count > 0)
             {
-                foreach (var sub in subKeys)
-                {
-                    if (TryGetMappedLayerPatterns(layerMapping, sub, out var subMapped) && subMapped.Count > 0)
-                    {
-                        foreach (var p in subMapped) AddPattern(p);
-                        matchedOverride = true;
-                    }
-                }
-            }
-            else if (TryGetMappedLayerPatterns(layerMapping, layer, out var mapped) && mapped.Count > 0)
-            {
-                foreach (var p in mapped) AddPattern(p);
-                matchedOverride = true;
-            }
-
-            if (matchedOverride)
-            {
+                AddDistinctPatterns(patterns, seen, mappedPatterns);
                 continue;
             }
 
-            var aliases = DefaultLayerAliases.TryGetValue(layer, out var expanded) ? expanded : [layer];
-            foreach (var alias in aliases)
-            {
-                if (root is null)
-                {
-                    AddPattern($"{alias}.*");
-                    AddPattern($"*.{alias}.*");
-                }
-                else
-                {
-                    AddPattern($"{root}.{alias}.*");
-                }
-            }
+            AddAliasPatterns(patterns, seen, root, layer);
         }
         return patterns;
+    }
+
+    private static IReadOnlyList<string> GetExplicitLayerPatterns(
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? layerMapping,
+        string layer)
+    {
+        var collected = new List<string>();
+        if (LegacyLayerSubKeys.TryGetValue(layer, out var subKeys))
+        {
+            foreach (var sub in subKeys)
+            {
+                if (TryGetMappedLayerPatterns(layerMapping, sub, out var subMapped) && subMapped.Count > 0)
+                {
+                    collected.AddRange(subMapped);
+                }
+            }
+            return collected;
+        }
+
+        if (TryGetMappedLayerPatterns(layerMapping, layer, out var mapped) && mapped.Count > 0)
+        {
+            collected.AddRange(mapped);
+        }
+        return collected;
+    }
+
+    private static void AddAliasPatterns(
+        List<string> patterns,
+        HashSet<string> seen,
+        string? root,
+        string layer)
+    {
+        var aliases = DefaultLayerAliases.TryGetValue(layer, out var expanded) ? expanded : [layer];
+        foreach (var alias in aliases)
+        {
+            if (root is null)
+            {
+                AddDistinctPattern(patterns, seen, $"{alias}.*");
+                AddDistinctPattern(patterns, seen, $"*.{alias}.*");
+            }
+            else
+            {
+                AddDistinctPattern(patterns, seen, $"{root}.{alias}.*");
+            }
+        }
+    }
+
+    private static void AddDistinctPatterns(
+        List<string> patterns,
+        HashSet<string> seen,
+        IReadOnlyList<string> source)
+    {
+        foreach (var pattern in source)
+        {
+            AddDistinctPattern(patterns, seen, pattern);
+        }
+    }
+
+    private static void AddDistinctPattern(List<string> patterns, HashSet<string> seen, string pattern)
+    {
+        if (!string.IsNullOrWhiteSpace(pattern) && seen.Add(pattern))
+        {
+            patterns.Add(pattern);
+        }
     }
 
     private static bool TryGetMappedLayerPatterns(
@@ -713,46 +782,105 @@ public sealed class SliceIsolationRule : IArchitectureRule
 
         foreach (var edge in graph.Edges)
         {
-            if (edge.Kind == DependencyKind.ProjectReference) continue;
-
-            var from = graph.FindNode(edge.FromId);
-            var to = graph.FindNode(edge.ToId);
-            if (from is not { Kind: NodeKind.Type } || to is not { Kind: NodeKind.Type }) continue;
-            if (_excludePatterns is { Count: > 0 } && GlobMatcher.MatchesAny(from.FullName, _excludePatterns)) continue;
-
-            if (!MatchesRoot(from.Namespace) || !MatchesRoot(to.Namespace)) continue;
-
-            var fromSlicePath = ExtractSlice(from.Namespace, _markers, out _, out _, out var fromMarker);
-            var toSlicePath = ExtractSlice(to.Namespace, _markers, out var toSliceName, out var toSubSegment, out _);
-            if (fromSlicePath is null || toSlicePath is null) continue;
-            if (string.Equals(fromSlicePath, toSlicePath, StringComparison.OrdinalIgnoreCase)) continue;
-
-            // Allow references into shared/contract peer slices directly under the marker (e.g. *.Modules.Contracts.* or *.Features.Shared.*)
-            if (toSliceName is not null &&
-                _allowedPublicSubNamespaces.Any(a => !string.IsNullOrWhiteSpace(a) && GlobMatcher.IsMatch(toSliceName, a)))
+            var violation = EvaluateEdge(graph, edge, seenPairs);
+            if (violation is not null)
             {
-                continue;
+                yield return violation;
             }
-
-            // Allow references into explicitly public contract sub-namespaces (e.g. *.Modules.Billing.Contracts.*)
-            if (toSubSegment is not null &&
-                _allowedPublicSubNamespaces.Any(a => !string.IsNullOrWhiteSpace(a) && GlobMatcher.IsMatch(toSubSegment, a)))
-            {
-                continue;
-            }
-
-            if (!seenPairs.Add((from.Id, to.Id))) continue;
-
-            var markerLabel = (fromMarker ?? _markers[0]).ToLowerInvariant();
-            yield return new RuleViolation(
-                RuleId: Id,
-                RuleName: Name,
-                Severity: Severity,
-                Message: $"Cross-{markerLabel} boundary violation: '{from.FullName}' ({fromSlicePath}) depends on internal type '{to.FullName}' ({toSlicePath}). Only [{string.Join(", ", _allowedPublicSubNamespaces)}] sub-namespaces are allowed across boundaries.",
-                NodeId: from.Id,
-                TargetNodeId: to.Id,
-                Location: edge.Location ?? from.Location);
         }
+    }
+
+    private RuleViolation? EvaluateEdge(
+        CodeGraph graph,
+        DependencyEdge edge,
+        HashSet<(string From, string To)> seenPairs)
+    {
+        if (!TryResolveCandidateEdge(graph, edge, out var from, out var to))
+        {
+            return null;
+        }
+
+        var fromSlicePath = ExtractSlice(from.Namespace, _markers, out _, out _, out var fromMarker);
+        var toSlicePath = ExtractSlice(to.Namespace, _markers, out var toSliceName, out var toSubSegment, out _);
+        if (fromSlicePath is null || toSlicePath is null)
+        {
+            return null;
+        }
+        if (string.Equals(fromSlicePath, toSlicePath, StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        // Allow references into shared/contract peer slices and explicitly public contract sub-namespaces.
+        if (IsAllowedPublicSubNamespace(toSliceName) || IsAllowedPublicSubNamespace(toSubSegment))
+        {
+            return null;
+        }
+
+        if (!seenPairs.Add((from.Id, to.Id)))
+        {
+            return null;
+        }
+
+        var markerLabel = (fromMarker ?? _markers[0]).ToLowerInvariant();
+        return new RuleViolation(
+            RuleId: Id,
+            RuleName: Name,
+            Severity: Severity,
+            Message: $"Cross-{markerLabel} boundary violation: '{from.FullName}' ({fromSlicePath}) depends on internal type '{to.FullName}' ({toSlicePath}). Only [{string.Join(", ", _allowedPublicSubNamespaces)}] sub-namespaces are allowed across boundaries.",
+            NodeId: from.Id,
+            TargetNodeId: to.Id,
+            Location: edge.Location ?? from.Location);
+    }
+
+    private bool TryResolveCandidateEdge(
+        CodeGraph graph,
+        DependencyEdge edge,
+        out CodeNode from,
+        out CodeNode to)
+    {
+        from = null!;
+        to = null!;
+        if (edge.Kind == DependencyKind.ProjectReference)
+        {
+            return false;
+        }
+
+        var fromNode = graph.FindNode(edge.FromId);
+        var toNode = graph.FindNode(edge.ToId);
+        if (fromNode is not { Kind: NodeKind.Type } || toNode is not { Kind: NodeKind.Type })
+        {
+            return false;
+        }
+        if (_excludePatterns is { Count: > 0 } && GlobMatcher.MatchesAny(fromNode.FullName, _excludePatterns))
+        {
+            return false;
+        }
+        if (!MatchesRoot(fromNode.Namespace) || !MatchesRoot(toNode.Namespace))
+        {
+            return false;
+        }
+
+        from = fromNode;
+        to = toNode;
+        return true;
+    }
+
+    private bool IsAllowedPublicSubNamespace(string? candidate)
+    {
+        if (candidate is null)
+        {
+            return false;
+        }
+
+        foreach (var allowed in _allowedPublicSubNamespaces)
+        {
+            if (!string.IsNullOrWhiteSpace(allowed) && GlobMatcher.IsMatch(candidate, allowed))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     private bool MatchesRoot(string? ns)

@@ -4,25 +4,10 @@ namespace ArchLens.Extraction.Roslyn;
 
 internal static partial class RazorTextParser
 {
-    [GeneratedRegex(@"(?:@""(?:""""|[^""])*""|""(?:\\.|[^""\\\r\n])*"")", RegexOptions.CultureInvariant)]
-    private static partial Regex CSharpStringLiteralRegex();
-
-    [GeneratedRegex(@"@(?:code|functions)\s*\{", RegexOptions.CultureInvariant)]
-    private static partial Regex CodeBlockStartRegex();
-
-    [GeneratedRegex(@"^\s*@namespace\s+([A-Za-z_][A-Za-z0-9_\.]*)", RegexOptions.Multiline | RegexOptions.CultureInvariant)]
-    private static partial Regex NamespaceDirectiveRegex();
-
-    [GeneratedRegex(@"^\s*@typeparam\s+([A-Za-z_][A-Za-z0-9_]*)", RegexOptions.Multiline | RegexOptions.CultureInvariant)]
-    private static partial Regex TypeParamDirectiveRegex();
-
-    [GeneratedRegex(@"^\s*@using\s+(?:static\s+)?(?:[A-Za-z_][A-Za-z0-9_]*\s*=\s*)?([A-Za-z_][A-Za-z0-9_\.]*)", RegexOptions.Multiline | RegexOptions.CultureInvariant)]
-    private static partial Regex UsingDirectiveRegex();
-
     internal static List<(string Body, int StartLine)> ExtractCodeBlocks(string stripped)
     {
         var blocks = new List<(string Body, int StartLine)>();
-        foreach (Match m in CodeBlockStartRegex().Matches(stripped))
+        foreach (Match m in RazorRegexes.CodeBlockStartRegex().Matches(stripped))
         {
             var openBrace = m.Index + m.Length - 1;
             var endBrace = FindMatchingCodeBlockBrace(stripped, openBrace);
@@ -40,7 +25,7 @@ internal static partial class RazorTextParser
     internal static string BlankCodeBlocksPreservingLines(string stripped)
     {
         var chars = stripped.ToCharArray();
-        foreach (Match m in CodeBlockStartRegex().Matches(stripped))
+        foreach (Match m in RazorRegexes.CodeBlockStartRegex().Matches(stripped))
         {
             var openBrace = m.Index + m.Length - 1;
             var endBrace = FindMatchingCodeBlockBrace(stripped, openBrace);
@@ -62,27 +47,11 @@ internal static partial class RazorTextParser
         var i = openBrace;
         while (i < text.Length)
         {
+            if (TrySkipLineComment(text, ref i)) continue;
+            if (TrySkipBlockComment(text, ref i)) continue;
+            if (TrySkipCSharpStringOrChar(text, ref i)) continue;
+
             var c = text[i];
-
-            if (c == '/' && i + 1 < text.Length && text[i + 1] == '/')
-            {
-                i += 2;
-                while (i < text.Length && text[i] != '\n') i++;
-                continue;
-            }
-            if (c == '/' && i + 1 < text.Length && text[i + 1] == '*')
-            {
-                i += 2;
-                while (i + 1 < text.Length && !(text[i] == '*' && text[i + 1] == '/')) i++;
-                i = i + 1 < text.Length ? i + 2 : text.Length;
-                continue;
-            }
-
-            if (TrySkipCSharpStringOrChar(text, ref i))
-            {
-                continue;
-            }
-
             if (c == '{')
             {
                 depth++;
@@ -100,10 +69,52 @@ internal static partial class RazorTextParser
         return -1;
     }
 
+    private static bool TrySkipLineComment(string text, ref int i)
+    {
+        if (text[i] != '/' || i + 1 >= text.Length || text[i + 1] != '/')
+        {
+            return false;
+        }
+        i += 2;
+        while (i < text.Length && text[i] != '\n') i++;
+        return true;
+    }
+
+    private static bool TrySkipBlockComment(string text, ref int i)
+    {
+        if (text[i] != '/' || i + 1 >= text.Length || text[i + 1] != '*')
+        {
+            return false;
+        }
+        i += 2;
+        while (i + 1 < text.Length && !(text[i] == '*' && text[i + 1] == '/')) i++;
+        i = i + 1 < text.Length ? i + 2 : text.Length;
+        return true;
+    }
+
     internal static bool TrySkipCSharpStringOrChar(string text, ref int i)
     {
-        var c = text[i];
+        if (TrySkipRawStringLiteral(text, ref i))
+        {
+            return true;
+        }
 
+        var c = text[i];
+        if (c == '\'')
+        {
+            return TrySkipCharLiteral(text, ref i);
+        }
+
+        if (!TryReadStringLiteralHeader(text, ref i, out var isVerbatim, out var isInterpolated))
+        {
+            return false;
+        }
+        return TrySkipStringLiteralBody(text, ref i, isVerbatim, isInterpolated);
+    }
+
+    private static bool TrySkipRawStringLiteral(string text, ref int i)
+    {
+        var c = text[i];
         // Raw string literal: one or more '$' followed by 3+ '"' or bare 3+ '"'
         if (c is '$' or '"')
         {
@@ -129,48 +140,65 @@ internal static partial class RazorTextParser
                 return true;
             }
         }
+        return false;
+    }
 
-        // Verbatim, interpolated, and regular string literals (tracking { ... } holes for C# 11+ interpolated strings)
-        var isVerbatim = false;
-        var isInterpolated = false;
-        if (c == '@' && i + 1 < text.Length && text[i + 1] == '"')
+    private static bool TrySkipCharLiteral(string text, ref int i)
+    {
+        i++;
+        while (i < text.Length)
+        {
+            if (text[i] == '\\') { i += 2; continue; }
+            if (text[i] == '\'') { i++; return true; }
+            if (text[i] == '\n') { return true; }
+            i++;
+        }
+        return true;
+    }
+
+    private static bool TryReadStringLiteralHeader(
+        string text,
+        ref int i,
+        out bool isVerbatim,
+        out bool isInterpolated)
+    {
+        isVerbatim = false;
+        isInterpolated = false;
+        var c = text[i];
+        if (c == '@' && IsAt(text, i + 1, '"'))
         {
             isVerbatim = true;
             i += 2;
+            return true;
         }
-        else if ((c == '$' && i + 2 < text.Length && text[i + 1] == '@' && text[i + 2] == '"') ||
-                 (c == '@' && i + 2 < text.Length && text[i + 1] == '$' && text[i + 2] == '"'))
+        if ((c == '$' && IsAt(text, i + 1, '@') && IsAt(text, i + 2, '"')) ||
+            (c == '@' && IsAt(text, i + 1, '$') && IsAt(text, i + 2, '"')))
         {
             isVerbatim = true;
             isInterpolated = true;
             i += 3;
+            return true;
         }
-        else if (c == '$' && i + 1 < text.Length && text[i + 1] == '"')
+        if (c == '$' && IsAt(text, i + 1, '"'))
         {
             isInterpolated = true;
             i += 2;
-        }
-        else if (c == '"')
-        {
-            i += 1;
-        }
-        else if (c == '\'')
-        {
-            i++;
-            while (i < text.Length)
-            {
-                if (text[i] == '\\') { i += 2; continue; }
-                if (text[i] == '\'') { i++; return true; }
-                if (text[i] == '\n') { return true; }
-                i++;
-            }
             return true;
         }
-        else
+        if (c == '"')
         {
-            return false;
+            i += 1;
+            return true;
         }
+        return false;
+    }
 
+    private static bool IsAt(string text, int index, char value) =>
+        index >= 0 && index < text.Length && text[index] == value;
+
+    // Verbatim, interpolated, and regular string literals (tracking { ... } holes for C# 11+ interpolated strings)
+    private static bool TrySkipStringLiteralBody(string text, ref int i, bool isVerbatim, bool isInterpolated)
+    {
         while (i < text.Length)
         {
             if (isInterpolated && text[i] == '{')
@@ -181,17 +209,7 @@ internal static partial class RazorTextParser
                     continue;
                 }
                 i++;
-                var holeDepth = 1;
-                while (i < text.Length && holeDepth > 0)
-                {
-                    if (TrySkipCSharpStringOrChar(text, ref i))
-                    {
-                        continue;
-                    }
-                    if (text[i] == '{') holeDepth++;
-                    else if (text[i] == '}') holeDepth--;
-                    i++;
-                }
+                SkipInterpolatedHole(text, ref i);
                 continue;
             }
 
@@ -213,14 +231,28 @@ internal static partial class RazorTextParser
                 i++;
             }
         }
-
         return true;
+    }
+
+    private static void SkipInterpolatedHole(string text, ref int i)
+    {
+        var holeDepth = 1;
+        while (i < text.Length && holeDepth > 0)
+        {
+            if (TrySkipCSharpStringOrChar(text, ref i))
+            {
+                continue;
+            }
+            if (text[i] == '{') holeDepth++;
+            else if (text[i] == '}') holeDepth--;
+            i++;
+        }
     }
 
 
     internal static string StripNonRazorStringLiteralsPreservingLines(string text)
     {
-        return CSharpStringLiteralRegex().Replace(text, m =>
+        return RazorRegexes.CSharpStringLiteralRegex().Replace(text, m =>
         {
             // Keep HTML attribute values that contain Razor `@` expressions (e.g. title="@L10n[GameVisuals.Key()]")
             if (m.Value.Contains('@', StringComparison.Ordinal))
@@ -253,7 +285,7 @@ internal static partial class RazorTextParser
 
     internal static string ResolveComponentNamespace(string content, string filePath, string projectDir, string rootNamespace)
     {
-        var nsMatch = NamespaceDirectiveRegex().Match(content);
+        var nsMatch = RazorRegexes.NamespaceDirectiveRegex().Match(content);
         if (nsMatch.Success)
         {
             return nsMatch.Groups[1].Value.Trim();
@@ -340,7 +372,7 @@ internal static partial class RazorTextParser
     internal static List<string> ExtractUsings(string content)
     {
         var result = new List<string>();
-        foreach (Match m in UsingDirectiveRegex().Matches(content))
+        foreach (Match m in RazorRegexes.UsingDirectiveRegex().Matches(content))
         {
             var ns = m.Groups[1].Value.Trim();
             if (!string.IsNullOrWhiteSpace(ns))
@@ -354,7 +386,7 @@ internal static partial class RazorTextParser
     internal static List<string> ExtractTypeParameters(string content)
     {
         var result = new List<string>();
-        foreach (Match m in TypeParamDirectiveRegex().Matches(content))
+        foreach (Match m in RazorRegexes.TypeParamDirectiveRegex().Matches(content))
         {
             var name = m.Groups[1].Value.Trim();
             if (!string.IsNullOrWhiteSpace(name) && !result.Contains(name, StringComparer.Ordinal))
@@ -369,11 +401,24 @@ internal static partial class RazorTextParser
     {
         if (string.IsNullOrEmpty(content)) return content;
 
-        // First identify @code/@functions block ranges (quote- and C#-comment-aware) so we strip
-        // C# // and /* */ comments only inside C# code blocks without corrupting URLs like https:// in markup or strings.
         var chars = content.ToCharArray();
+        var codeRanges = FindCodeBlockRanges(content);
+
+        foreach (var (start, end) in codeRanges)
+        {
+            StripCSharpCommentsInRange(content, chars, start, end);
+        }
+
+        StripMarkupComments(content, chars, codeRanges);
+        return new string(chars);
+    }
+
+    private static List<(int Start, int End)> FindCodeBlockRanges(string content)
+    {
+        // Identify @code/@functions block ranges (quote- and C#-comment-aware) so C# comments are
+        // stripped only inside code blocks without corrupting URLs like https:// in markup or strings.
         var codeRanges = new List<(int Start, int End)>();
-        foreach (Match m in CodeBlockStartRegex().Matches(content))
+        foreach (Match m in RazorRegexes.CodeBlockStartRegex().Matches(content))
         {
             var openBrace = m.Index + m.Length - 1;
             var endBrace = FindMatchingCodeBlockBrace(content, openBrace);
@@ -382,94 +427,115 @@ internal static partial class RazorTextParser
                 codeRanges.Add((openBrace + 1, endBrace));
             }
         }
+        return codeRanges;
+    }
 
-        // Strip Razor comments (@* ... *@) and HTML comments (<!-- ... -->) outside C# string literals
-        static void BlankRangePreservingNewlines(char[] buffer, int start, int endExclusive)
+    private static void StripCSharpCommentsInRange(string content, char[] chars, int start, int end)
+    {
+        var i = start;
+        while (i < end)
         {
-            for (var k = start; k < endExclusive && k < buffer.Length; k++)
-            {
-                if (buffer[k] != '\n' && buffer[k] != '\r')
-                {
-                    buffer[k] = ' ';
-                }
-            }
+            if (TryBlankCSharpLineComment(content, chars, ref i, end)) continue;
+            if (TryBlankCSharpBlockComment(content, chars, ref i, end)) continue;
+            if (TrySkipCSharpStringOrChar(content, ref i)) continue;
+            i++;
         }
+    }
 
-        bool IsInsideCodeBlock(int idx)
+    private static bool TryBlankCSharpLineComment(string content, char[] chars, ref int i, int end)
+    {
+        if (content[i] != '/' || i + 1 >= end || content[i + 1] != '/')
         {
-            foreach (var (s, e) in codeRanges)
-            {
-                if (idx >= s && idx < e) return true;
-            }
             return false;
         }
+        var cStart = i;
+        i += 2;
+        while (i < end && content[i] != '\n') i++;
+        BlankRangePreservingNewlines(chars, cStart, i);
+        return true;
+    }
 
-        // Strip C# comments inside @code / @functions blocks while preserving string/char literals
-        foreach (var (start, end) in codeRanges)
+    private static bool TryBlankCSharpBlockComment(string content, char[] chars, ref int i, int end)
+    {
+        if (content[i] != '/' || i + 1 >= end || content[i + 1] != '*')
         {
-            var i = start;
-            while (i < end)
-            {
-                if (content[i] == '/' && i + 1 < end && content[i + 1] == '/')
-                {
-                    var cStart = i;
-                    i += 2;
-                    while (i < end && content[i] != '\n') i++;
-                    BlankRangePreservingNewlines(chars, cStart, i);
-                    continue;
-                }
-                if (content[i] == '/' && i + 1 < end && content[i + 1] == '*')
-                {
-                    var cStart = i;
-                    i += 2;
-                    while (i + 1 < end && !(content[i] == '*' && content[i + 1] == '/')) i++;
-                    i = i + 1 < end ? i + 2 : end;
-                    BlankRangePreservingNewlines(chars, cStart, i);
-                    continue;
-                }
-                if (TrySkipCSharpStringOrChar(content, ref i))
-                {
-                    continue;
-                }
-                i++;
-            }
+            return false;
         }
+        var cStart = i;
+        i += 2;
+        while (i + 1 < end && !(content[i] == '*' && content[i + 1] == '/')) i++;
+        i = i + 1 < end ? i + 2 : end;
+        BlankRangePreservingNewlines(chars, cStart, i);
+        return true;
+    }
 
-        // Strip @* ... *@ and <!-- ... --> in markup regions (outside C# code blocks)
+    private static void StripMarkupComments(string content, char[] chars, List<(int Start, int End)> codeRanges)
+    {
         var pos = 0;
         while (pos < content.Length)
         {
-            if (IsInsideCodeBlock(pos))
+            if (IsInsideCodeBlock(codeRanges, pos))
             {
                 pos++;
                 continue;
             }
-
-            if (content[pos] == '@' && pos + 1 < content.Length && content[pos + 1] == '*')
-            {
-                var cStart = pos;
-                pos += 2;
-                while (pos + 1 < content.Length && !(content[pos] == '*' && content[pos + 1] == '@')) pos++;
-                pos = pos + 1 < content.Length ? pos + 2 : content.Length;
-                BlankRangePreservingNewlines(chars, cStart, pos);
-                continue;
-            }
-
-            if (content[pos] == '<' && pos + 3 < content.Length &&
-                content[pos + 1] == '!' && content[pos + 2] == '-' && content[pos + 3] == '-')
-            {
-                var cStart = pos;
-                pos += 4;
-                while (pos + 2 < content.Length && !(content[pos] == '-' && content[pos + 1] == '-' && content[pos + 2] == '>')) pos++;
-                pos = pos + 2 < content.Length ? pos + 3 : content.Length;
-                BlankRangePreservingNewlines(chars, cStart, pos);
-                continue;
-            }
-
+            if (TryStripRazorMarkupComment(content, chars, ref pos)) continue;
+            if (TryStripHtmlMarkupComment(content, chars, ref pos)) continue;
             pos++;
         }
+    }
 
-        return new string(chars);
+    private static bool IsInsideCodeBlock(List<(int Start, int End)> codeRanges, int idx)
+    {
+        foreach (var (s, e) in codeRanges)
+        {
+            if (idx >= s && idx < e) return true;
+        }
+        return false;
+    }
+
+    private static bool TryStripRazorMarkupComment(string content, char[] chars, ref int pos)
+    {
+        if (content[pos] != '@' || pos + 1 >= content.Length || content[pos + 1] != '*')
+        {
+            return false;
+        }
+        var cStart = pos;
+        pos += 2;
+        while (pos + 1 < content.Length && !(content[pos] == '*' && content[pos + 1] == '@')) pos++;
+        pos = pos + 1 < content.Length ? pos + 2 : content.Length;
+        BlankRangePreservingNewlines(chars, cStart, pos);
+        return true;
+    }
+
+    private static bool TryStripHtmlMarkupComment(string content, char[] chars, ref int pos)
+    {
+        if (content[pos] != '<' || pos + 3 >= content.Length ||
+            content[pos + 1] != '!' || content[pos + 2] != '-' || content[pos + 3] != '-')
+        {
+            return false;
+        }
+        var cStart = pos;
+        pos += 4;
+        while (pos + 2 < content.Length &&
+               !(content[pos] == '-' && content[pos + 1] == '-' && content[pos + 2] == '>'))
+        {
+            pos++;
+        }
+        pos = pos + 2 < content.Length ? pos + 3 : content.Length;
+        BlankRangePreservingNewlines(chars, cStart, pos);
+        return true;
+    }
+
+    private static void BlankRangePreservingNewlines(char[] buffer, int start, int endExclusive)
+    {
+        for (var k = start; k < endExclusive && k < buffer.Length; k++)
+        {
+            if (buffer[k] != '\n' && buffer[k] != '\r')
+            {
+                buffer[k] = ' ';
+            }
+        }
     }
 
     internal static int ComputeLineNumber(string text, int index)

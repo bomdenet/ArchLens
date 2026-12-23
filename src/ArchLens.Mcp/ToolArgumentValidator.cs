@@ -119,50 +119,75 @@ internal static class ToolArgumentValidator
     {
         if (coreType == typeof(int))
         {
-            if (jsonVal.ValueKind != JsonValueKind.Number)
+            var intError = ValidateIntegerJsonType(toolName, paramName, jsonVal, ref normalizedIntegralArgs, providedArgs);
+            if (intError is not null)
             {
-                return new ValidationError(
-                    $"Invalid type for parameter '{paramName}' on '{toolName}': expected JSON integer, got {jsonVal.ValueKind.ToString().ToLowerInvariant()}.",
-                    "Pass a 32-bit JSON integer (not a quoted string) for integer parameters.");
-            }
-
-            if (!jsonVal.TryGetInt32(out _))
-            {
-                var rawText = jsonVal.GetRawText();
-                if (jsonVal.TryGetDecimal(out var decVal))
-                {
-                    if (decVal != decimal.Truncate(decVal))
-                    {
-                        return new ValidationError(
-                            $"Invalid type for parameter '{paramName}' on '{toolName}': expected JSON integer, got non-integer number '{rawText}'.",
-                            "Pass a whole 32-bit JSON integer for integer parameters.");
-                    }
-
-                    if (decVal < int.MinValue || decVal > int.MaxValue)
-                    {
-                        return new ValidationError(
-                            $"Value '{rawText}' for parameter '{paramName}' on '{toolName}' is out of 32-bit integer range ({int.MinValue}..{int.MaxValue}).",
-                            "Pass a 32-bit signed integer within range.");
-                    }
-
-                    normalizedIntegralArgs ??= new Dictionary<string, JsonElement>(providedArgs);
-                    normalizedIntegralArgs[paramName] = JsonSerializer.SerializeToElement((int)decVal);
-                }
-                else if (jsonVal.TryGetDouble(out var dblVal) && double.IsFinite(dblVal) && Math.Truncate(dblVal) == dblVal)
-                {
-                    return new ValidationError(
-                        $"Value '{rawText}' for parameter '{paramName}' on '{toolName}' is out of 32-bit integer range ({int.MinValue}..{int.MaxValue}).",
-                        "Pass a 32-bit signed integer within range.");
-                }
-                else
-                {
-                    return new ValidationError(
-                        $"Invalid type for parameter '{paramName}' on '{toolName}': expected JSON integer, got non-integer number '{rawText}'.",
-                        "Pass a 32-bit JSON integer for integer parameters.");
-                }
+                return intError;
             }
         }
 
+        return ValidateScalarJsonType(toolName, paramName, coreType, jsonVal);
+    }
+
+    private static ValidationError? ValidateIntegerJsonType(
+        string toolName,
+        string paramName,
+        JsonElement jsonVal,
+        ref Dictionary<string, JsonElement>? normalizedIntegralArgs,
+        IDictionary<string, JsonElement> providedArgs)
+    {
+        if (jsonVal.ValueKind != JsonValueKind.Number)
+        {
+            return new ValidationError(
+                $"Invalid type for parameter '{paramName}' on '{toolName}': expected JSON integer, got {jsonVal.ValueKind.ToString().ToLowerInvariant()}.",
+                "Pass a 32-bit JSON integer (not a quoted string) for integer parameters.");
+        }
+
+        if (jsonVal.TryGetInt32(out _))
+        {
+            return null;
+        }
+
+        var rawText = jsonVal.GetRawText();
+        if (jsonVal.TryGetDecimal(out var decVal))
+        {
+            if (decVal != decimal.Truncate(decVal))
+            {
+                return new ValidationError(
+                    $"Invalid type for parameter '{paramName}' on '{toolName}': expected JSON integer, got non-integer number '{rawText}'.",
+                    "Pass a whole 32-bit JSON integer for integer parameters.");
+            }
+
+            if (decVal < int.MinValue || decVal > int.MaxValue)
+            {
+                return new ValidationError(
+                    $"Value '{rawText}' for parameter '{paramName}' on '{toolName}' is out of 32-bit integer range ({int.MinValue}..{int.MaxValue}).",
+                    "Pass a 32-bit signed integer within range.");
+            }
+
+            normalizedIntegralArgs ??= new Dictionary<string, JsonElement>(providedArgs);
+            normalizedIntegralArgs[paramName] = JsonSerializer.SerializeToElement((int)decVal);
+            return null;
+        }
+
+        if (jsonVal.TryGetDouble(out var dblVal) && double.IsFinite(dblVal) && Math.Truncate(dblVal) == dblVal)
+        {
+            return new ValidationError(
+                $"Value '{rawText}' for parameter '{paramName}' on '{toolName}' is out of 32-bit integer range ({int.MinValue}..{int.MaxValue}).",
+                "Pass a 32-bit signed integer within range.");
+        }
+
+        return new ValidationError(
+            $"Invalid type for parameter '{paramName}' on '{toolName}': expected JSON integer, got non-integer number '{rawText}'.",
+            "Pass a 32-bit JSON integer for integer parameters.");
+    }
+
+    private static ValidationError? ValidateScalarJsonType(
+        string toolName,
+        string paramName,
+        Type coreType,
+        JsonElement jsonVal)
+    {
         if (coreType == typeof(bool) &&
             jsonVal.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
         {

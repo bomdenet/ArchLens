@@ -222,55 +222,91 @@ public sealed class ArchLensTools(
         string? backend = null,
         [Description("Include test-only symbols in candidates.")] bool includeTestOnly = false,
         CancellationToken cancellationToken = default) =>
-        McpToolInputParser.ExecuteSafeAsync(path, async () =>
-        {
-            McpToolInputParser.RequirePositive(maxItems, "maxItems");
-            McpToolInputParser.RequireNonNegative(offset, "offset");
-            var nodeScope = McpToolInputParser.ParseDeadCodeScope(scope);
-            McpToolInputParser.ValidateFilterGlob(filter);
-            var yamlProvider = ruleProviders.OfType<YamlRuleSetProvider>().FirstOrDefault();
-            string? explicitRulesFullPath = null;
-            if (!string.IsNullOrWhiteSpace(rulesPath))
-            {
-                explicitRulesFullPath = McpWorkspacePaths.ResolveWorkspaceRulesPath(rulesPath, path);
-                if (!File.Exists(explicitRulesFullPath))
-                    throw new InvalidDataException($"Rules file not found: '{explicitRulesFullPath}'.");
-                if (yamlProvider is not null && !yamlProvider.CanLoad(explicitRulesFullPath))
-                    throw new InvalidDataException($"Unsupported rules file format '{explicitRulesFullPath}'. Expected a .yaml or .yml file.");
-            }
+        McpToolInputParser.ExecuteSafeAsync(path, () => AnalyzeDeadCodeCoreAsync(
+            path, scope, profile, treatPublicApiAsEntryPoint, filter, maxItems, offset, summaryOnly,
+            rulesPath, includeTests, refresh, targetFramework, backend, includeTestOnly, cancellationToken), cancellationToken);
 
-            var opts = new ExtractionOptions(
-                IncludeTestProjects: includeTests,
-                IncludeMethods: nodeScope == NodeKind.Method,
-                TargetFramework: McpToolInputParser.NormalizeTfm(targetFramework),
-                Backend: backend,
-                ScanTestReferences: !includeTests);
-            var snapshot = await sessions.GetOrLoadAsync(path, refresh, opts, cancellationToken);
-            using var plugins = McpRuleLoader.LoadRepoPlugins(_pluginOptions, snapshot.Graph.RootPath, out _);
-            var clampedMax = Math.Clamp(maxItems, 1, 200);
-            var effectiveProfile = !string.IsNullOrWhiteSpace(profile)
-                ? profile
-                : treatPublicApiAsEntryPoint.HasValue ? null : "auto";
-            IReadOnlyList<DeadCodeAcknowledgement>? acknowledged = null;
-            IReadOnlyList<string>? excludePatterns = null;
-            var effectiveConfigPath = explicitRulesFullPath
-                ?? YamlRuleSetProvider.DiscoverConfigFile(path)
-                ?? YamlRuleSetProvider.DiscoverConfigFile(snapshot.Graph.RootPath);
-            if (effectiveConfigPath is not null && yamlProvider is not null)
-            {
-                var loaded = yamlProvider.LoadDeadCodeAcknowledgements(effectiveConfigPath, nodeScope == NodeKind.Method ? null : nodeScope);
-                if (loaded.Count > 0) acknowledged = loaded;
-                var loadedExcludes = yamlProvider.LoadDeadCodeExcludes(effectiveConfigPath, nodeScope);
-                if (loadedExcludes.Count > 0) excludePatterns = loadedExcludes;
-            }
-            var report = analyzer.AnalyzeDeadCode(
-                snapshot.Graph, nodeScope, treatPublicApiAsEntryPoint ?? true, filter, int.MaxValue,
-                plugins.EntryPointDetectors.Count > 0 ? plugins.EntryPointDetectors : null,
-                testsExcluded: !includeTests, profile: effectiveProfile, acknowledged: acknowledged,
-                treatPublicApiOverride: treatPublicApiAsEntryPoint, excludePatterns: excludePatterns, includeTestOnly: includeTestOnly);
-            return McpResponseFormatter.Ok(McpResponseFormatter.FormatDeadCode(
-                report, snapshot.Graph.LoadStatus, offset, clampedMax, summaryOnly, includeTestOnly));
-        }, cancellationToken);
+    private async Task<CallToolResult> AnalyzeDeadCodeCoreAsync(
+        string path,
+        string scope,
+        string? profile,
+        bool? treatPublicApiAsEntryPoint,
+        string? filter,
+        int maxItems,
+        int offset,
+        bool summaryOnly,
+        string? rulesPath,
+        bool includeTests,
+        bool refresh,
+        string? targetFramework,
+        string? backend,
+        bool includeTestOnly,
+        CancellationToken cancellationToken)
+    {
+        McpToolInputParser.RequirePositive(maxItems, "maxItems");
+        McpToolInputParser.RequireNonNegative(offset, "offset");
+        var nodeScope = McpToolInputParser.ParseDeadCodeScope(scope);
+        McpToolInputParser.ValidateFilterGlob(filter);
+        var (explicitRulesFullPath, yamlProvider) = ResolveDeadCodeRulesPath(path, rulesPath);
+
+        var opts = new ExtractionOptions(
+            IncludeTestProjects: includeTests,
+            IncludeMethods: nodeScope == NodeKind.Method,
+            TargetFramework: McpToolInputParser.NormalizeTfm(targetFramework),
+            Backend: backend,
+            ScanTestReferences: !includeTests);
+        var snapshot = await sessions.GetOrLoadAsync(path, refresh, opts, cancellationToken);
+        using var plugins = McpRuleLoader.LoadRepoPlugins(_pluginOptions, snapshot.Graph.RootPath, out _);
+        var clampedMax = Math.Clamp(maxItems, 1, 200);
+        var effectiveProfile = !string.IsNullOrWhiteSpace(profile)
+            ? profile
+            : treatPublicApiAsEntryPoint.HasValue ? null : "auto";
+        var effectiveConfigPath = explicitRulesFullPath
+            ?? YamlRuleSetProvider.DiscoverConfigFile(path)
+            ?? YamlRuleSetProvider.DiscoverConfigFile(snapshot.Graph.RootPath);
+        var (acknowledged, excludePatterns) = LoadDeadCodeFilters(effectiveConfigPath, yamlProvider, nodeScope);
+        var report = analyzer.AnalyzeDeadCode(
+            snapshot.Graph, nodeScope, treatPublicApiAsEntryPoint ?? true, filter, int.MaxValue,
+            plugins.EntryPointDetectors.Count > 0 ? plugins.EntryPointDetectors : null,
+            testsExcluded: !includeTests, profile: effectiveProfile, acknowledged: acknowledged,
+            treatPublicApiOverride: treatPublicApiAsEntryPoint, excludePatterns: excludePatterns, includeTestOnly: includeTestOnly);
+        return McpResponseFormatter.Ok(McpResponseFormatter.FormatDeadCode(
+            report, snapshot.Graph.LoadStatus, offset, clampedMax, summaryOnly, includeTestOnly));
+    }
+
+    private (string? ExplicitRulesFullPath, YamlRuleSetProvider? YamlProvider) ResolveDeadCodeRulesPath(
+        string path,
+        string? rulesPath)
+    {
+        var yamlProvider = ruleProviders.OfType<YamlRuleSetProvider>().FirstOrDefault();
+        string? explicitRulesFullPath = null;
+        if (!string.IsNullOrWhiteSpace(rulesPath))
+        {
+            explicitRulesFullPath = McpWorkspacePaths.ResolveWorkspaceRulesPath(rulesPath, path);
+            if (!File.Exists(explicitRulesFullPath))
+                throw new InvalidDataException($"Rules file not found: '{explicitRulesFullPath}'.");
+            if (yamlProvider is not null && !yamlProvider.CanLoad(explicitRulesFullPath))
+                throw new InvalidDataException($"Unsupported rules file format '{explicitRulesFullPath}'. Expected a .yaml or .yml file.");
+        }
+        return (explicitRulesFullPath, yamlProvider);
+    }
+
+    private static (IReadOnlyList<DeadCodeAcknowledgement>? Acknowledged, IReadOnlyList<string>? ExcludePatterns) LoadDeadCodeFilters(
+        string? effectiveConfigPath,
+        YamlRuleSetProvider? yamlProvider,
+        NodeKind nodeScope)
+    {
+        IReadOnlyList<DeadCodeAcknowledgement>? acknowledged = null;
+        IReadOnlyList<string>? excludePatterns = null;
+        if (effectiveConfigPath is not null && yamlProvider is not null)
+        {
+            var loaded = yamlProvider.LoadDeadCodeAcknowledgements(effectiveConfigPath, nodeScope == NodeKind.Method ? null : nodeScope);
+            if (loaded.Count > 0) acknowledged = loaded;
+            var loadedExcludes = yamlProvider.LoadDeadCodeExcludes(effectiveConfigPath, nodeScope);
+            if (loadedExcludes.Count > 0) excludePatterns = loadedExcludes;
+        }
+        return (acknowledged, excludePatterns);
+    }
 
     [McpServerTool(Name = "query", Title = "SQL Query", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
     [Description("Use for custom read-only SQL questions over the C#/.NET graph: nodes, edges, metrics, projects, DI registrations, analyzer diagnostics, custom metrics, and schema_info.")]
@@ -286,71 +322,111 @@ public sealed class ArchLensTools(
         string? targetFramework = null,
         string? backend = null,
         CancellationToken cancellationToken = default) =>
-        McpToolInputParser.ExecuteSafeAsync(path, async () =>
-        {
-            McpToolInputParser.RequirePositive(maxRows, "maxRows");
-            if (includeSchema && string.IsNullOrWhiteSpace(sql))
-            {
-                return McpResponseFormatter.Ok(new
-                {
-                    tables = GraphSqlQueryEngine.GetCompactSchema(),
-                    note = "PRAGMA is disabled in read-only mode. Query 'SELECT * FROM schema_info' or use the tables/columns listed above."
-                });
-            }
-            if (string.IsNullOrWhiteSpace(path) && string.IsNullOrWhiteSpace(sql))
-                throw new ArgumentException("Provide 'path' and 'sql' to query a graph, or set includeSchema: true to inspect the SQL schema without loading a project.");
-            if (string.IsNullOrWhiteSpace(path))
-            {
-                GraphSqlQueryEngine.ValidateReadOnlySql(sql!);
-                if (GraphSqlQueryEngine.IsSchemaInfoOnlyQuery(sql!))
-                {
-                    var schemaResult = sqlEngine.Execute(EmptyGraph, sql!, maxRows, cancellationToken: cancellationToken);
-                    return McpResponseFormatter.Ok(new
-                    {
-                        schemaResult.Columns, schemaResult.Rows, schemaResult.RowCount, schemaResult.Truncated,
-                        schema = includeSchema ? GraphSqlQueryEngine.GetCompactSchema() : null
-                    });
-                }
-                throw new ArgumentException("Parameter 'path' is required when executing a SQL query against graph tables (omit 'path' only for includeSchema: true or queries against 'schema_info').");
-            }
-            if (string.IsNullOrWhiteSpace(sql))
-                throw new ArgumentException("Parameter 'sql' is required (or pass includeSchema: true to inspect the schema).");
-            if (includeAnalyzers)
-                McpWorkspacePaths.EnsureRoslynBackendForAnalyzers(path, backend, "query with includeAnalyzers: true");
+        McpToolInputParser.ExecuteSafeAsync(path, () => QueryGraphSqlCoreAsync(
+            path, sql, includeSchema, maxRows, includeMethods, includeTests, includeAnalyzers,
+            refresh, targetFramework, backend, cancellationToken), cancellationToken);
 
-            GraphSqlQueryEngine.ValidateReadOnlySql(sql);
-            var opts = new ExtractionOptions(
-                IncludeTestProjects: includeTests, IncludeMethods: includeMethods,
-                TargetFramework: McpToolInputParser.NormalizeTfm(targetFramework),
-                IncludeAnalyzerDiagnostics: includeAnalyzers,
-                AnalyzerCategories: includeAnalyzers ? ["all"] : null,
-                Backend: backend);
-            var snapshot = await sessions.GetOrLoadAsync(path, refresh, opts, cancellationToken);
-            using var plugins = McpRuleLoader.LoadRepoPlugins(_pluginOptions, snapshot.Graph.RootPath, out _);
-            var result = sqlEngine.Execute(snapshot.Graph, sql, maxRows, plugins.MetricCalculators, cancellationToken: cancellationToken);
-            string? emptyHint = null;
-            if (result.RowCount == 0)
-            {
-                if (!includeAnalyzers && sql.Contains("analyzer_diagnostics", StringComparison.OrdinalIgnoreCase))
-                    emptyHint = "0 rows returned. The 'analyzer_diagnostics' table is empty by default (includeAnalyzers: false); pass includeAnalyzers: true to populate Roslyn analyzer diagnostics.";
-                else if (!includeMethods && (sql.Contains("'method'", StringComparison.OrdinalIgnoreCase) || sql.Contains("containing_type_id", StringComparison.OrdinalIgnoreCase)))
-                    emptyHint = "0 rows returned. Method nodes are excluded by default (includeMethods: false); pass includeMethods: true to query Method nodes and call edges.";
-            }
-            var capNote = maxRows > 500 ? $"Requested maxRows ({maxRows}) exceeded the 500-row ceiling; results were capped at 500 rows." : null;
-            var note = (emptyHint, capNote) switch
-            {
-                (not null, not null) => $"{emptyHint} {capNote}",
-                (not null, null) => emptyHint,
-                (null, not null) => capNote,
-                _ => null
-            };
+    private async Task<CallToolResult> QueryGraphSqlCoreAsync(
+        string? path,
+        string? sql,
+        bool includeSchema,
+        int maxRows,
+        bool includeMethods,
+        bool includeTests,
+        bool includeAnalyzers,
+        bool refresh,
+        string? targetFramework,
+        string? backend,
+        CancellationToken cancellationToken)
+    {
+        McpToolInputParser.RequirePositive(maxRows, "maxRows");
+        var schemaOnlyResult = TryHandleSchemaOnlyQuery(path, sql, includeSchema, maxRows, cancellationToken);
+        if (schemaOnlyResult is not null)
+        {
+            return schemaOnlyResult;
+        }
+        if (string.IsNullOrWhiteSpace(sql))
+            throw new ArgumentException("Parameter 'sql' is required (or pass includeSchema: true to inspect the schema).");
+        if (includeAnalyzers)
+            McpWorkspacePaths.EnsureRoslynBackendForAnalyzers(path!, backend, "query with includeAnalyzers: true");
+
+        GraphSqlQueryEngine.ValidateReadOnlySql(sql);
+        var opts = new ExtractionOptions(
+            IncludeTestProjects: includeTests, IncludeMethods: includeMethods,
+            TargetFramework: McpToolInputParser.NormalizeTfm(targetFramework),
+            IncludeAnalyzerDiagnostics: includeAnalyzers,
+            AnalyzerCategories: includeAnalyzers ? ["all"] : null,
+            Backend: backend);
+        var snapshot = await sessions.GetOrLoadAsync(path!, refresh, opts, cancellationToken);
+        using var plugins = McpRuleLoader.LoadRepoPlugins(_pluginOptions, snapshot.Graph.RootPath, out _);
+        var result = sqlEngine.Execute(snapshot.Graph, sql, maxRows, plugins.MetricCalculators, cancellationToken: cancellationToken);
+        var note = BuildQueryNote(result.RowCount, sql, includeAnalyzers, includeMethods, maxRows);
+        return McpResponseFormatter.Ok(new
+        {
+            result.Columns, result.Rows, result.RowCount, result.Truncated, note,
+            loadStatus = McpResponseFormatter.FormatCompactLoadStatus(snapshot.Graph.LoadStatus),
+            schema = includeSchema ? GraphSqlQueryEngine.GetCompactSchema() : null
+        });
+    }
+
+    private CallToolResult? TryHandleSchemaOnlyQuery(
+        string? path,
+        string? sql,
+        bool includeSchema,
+        int maxRows,
+        CancellationToken cancellationToken)
+    {
+        if (includeSchema && string.IsNullOrWhiteSpace(sql))
+        {
             return McpResponseFormatter.Ok(new
             {
-                result.Columns, result.Rows, result.RowCount, result.Truncated, note,
-                loadStatus = McpResponseFormatter.FormatCompactLoadStatus(snapshot.Graph.LoadStatus),
-                schema = includeSchema ? GraphSqlQueryEngine.GetCompactSchema() : null
+                tables = GraphSqlQueryEngine.GetCompactSchema(),
+                note = "PRAGMA is disabled in read-only mode. Query 'SELECT * FROM schema_info' or use the tables/columns listed above."
             });
-        }, cancellationToken);
+        }
+        if (string.IsNullOrWhiteSpace(path) && string.IsNullOrWhiteSpace(sql))
+            throw new ArgumentException("Provide 'path' and 'sql' to query a graph, or set includeSchema: true to inspect the SQL schema without loading a project.");
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            GraphSqlQueryEngine.ValidateReadOnlySql(sql!);
+            if (GraphSqlQueryEngine.IsSchemaInfoOnlyQuery(sql!))
+            {
+                var schemaResult = sqlEngine.Execute(EmptyGraph, sql!, maxRows, cancellationToken: cancellationToken);
+                return McpResponseFormatter.Ok(new
+                {
+                    schemaResult.Columns, schemaResult.Rows, schemaResult.RowCount, schemaResult.Truncated,
+                    schema = includeSchema ? GraphSqlQueryEngine.GetCompactSchema() : null
+                });
+            }
+            throw new ArgumentException("Parameter 'path' is required when executing a SQL query against graph tables (omit 'path' only for includeSchema: true or queries against 'schema_info').");
+        }
+        return null;
+    }
+
+    private static string? BuildQueryNote(
+        int rowCount,
+        string sql,
+        bool includeAnalyzers,
+        bool includeMethods,
+        int maxRows)
+    {
+        string? emptyHint = null;
+        if (rowCount == 0)
+        {
+            if (!includeAnalyzers && sql.Contains("analyzer_diagnostics", StringComparison.OrdinalIgnoreCase))
+                emptyHint = "0 rows returned. The 'analyzer_diagnostics' table is empty by default (includeAnalyzers: false); pass includeAnalyzers: true to populate Roslyn analyzer diagnostics.";
+            else if (!includeMethods && (sql.Contains("'method'", StringComparison.OrdinalIgnoreCase) || sql.Contains("containing_type_id", StringComparison.OrdinalIgnoreCase)))
+                emptyHint = "0 rows returned. Method nodes are excluded by default (includeMethods: false); pass includeMethods: true to query Method nodes and call edges.";
+        }
+        var capNote = maxRows > 500 ? $"Requested maxRows ({maxRows}) exceeded the 500-row ceiling; results were capped at 500 rows." : null;
+        return (emptyHint, capNote) switch
+        {
+            (not null, not null) => $"{emptyHint} {capNote}",
+            (not null, null) => emptyHint,
+            (null, not null) => capNote,
+            _ => null
+        };
+    }
 
     [McpServerTool(Name = "export_diagram", Title = "Export Diagram", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
     [Description("Use when the user asks for an architecture diagram: export C#/.NET dependencies as raw Mermaid, DOT, or Structurizr DSL, with cycles highlighted.")]

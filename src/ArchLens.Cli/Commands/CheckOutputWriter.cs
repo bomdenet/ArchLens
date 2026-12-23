@@ -147,6 +147,16 @@ internal static class CheckOutputWriter
         foreach (var wsWarn in workspaceWarnings)
             w.WriteLine($"  Warning: {wsWarn}");
 
+        RenderLoadStatus(w, snapshot);
+        RenderReportMetadata(w, report);
+
+        if (summaryOnly) return;
+
+        RenderViolations(w, report);
+    }
+
+    private static void RenderLoadStatus(TextWriter w, ArchitectureSnapshot snapshot)
+    {
         if (snapshot.Graph.LoadStatus is { Degraded: true } degradedLs)
         {
             w.WriteLine($"  Load Status: backend={degradedLs.Backend}, projectsLoaded={degradedLs.ProjectsLoaded}/{degradedLs.ProjectsExpected}, degraded=True");
@@ -157,7 +167,10 @@ internal static class CheckOutputWriter
         {
             w.WriteLine($"  Note: {approxLs.Note}");
         }
+    }
 
+    private static void RenderReportMetadata(TextWriter w, RuleCheckReport report)
+    {
         if (!string.IsNullOrWhiteSpace(report.Note))
             w.WriteLine($"  Warning: {report.Note}");
         if (report.SkippedDegradedProjects is { Count: > 0 })
@@ -180,16 +193,16 @@ internal static class CheckOutputWriter
         }
         if (report.AcknowledgedViolationCount > 0)
             w.WriteLine($"  Acknowledged metric violations: {report.AcknowledgedViolationCount}");
+    }
 
-        if (!summaryOnly)
+    private static void RenderViolations(TextWriter w, RuleCheckReport report)
+    {
+        foreach (var ack in report.AcknowledgedViolations ?? [])
+            w.WriteLine($"  Acknowledged [{ack.Violation.RuleId}] {ack.Violation.Message} Reason: {ack.Reason}");
+        foreach (var v in report.Violations)
         {
-            foreach (var ack in report.AcknowledgedViolations ?? [])
-                w.WriteLine($"  Acknowledged [{ack.Violation.RuleId}] {ack.Violation.Message} Reason: {ack.Reason}");
-            foreach (var v in report.Violations)
-            {
-                var loc = v.Location is not null ? $" at {v.Location.ToShortString()}" : string.Empty;
-                w.WriteLine($"  [{v.Severity}] {v.RuleId}: {v.Message}{loc}");
-            }
+            var loc = v.Location is not null ? $" at {v.Location.ToShortString()}" : string.Empty;
+            w.WriteLine($"  [{v.Severity}] {v.RuleId}: {v.Message}{loc}");
         }
     }
 

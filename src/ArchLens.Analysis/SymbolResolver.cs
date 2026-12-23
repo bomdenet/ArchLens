@@ -25,34 +25,90 @@ internal static class SymbolResolver
         }
 
         var methods = graph.GetNodes(NodeKind.Method).ToList();
-        var byFull = methods.Where(m => m.FullName.Equals(query, StringComparison.OrdinalIgnoreCase)).ToList();
-        if (byFull.Count == 1) return (byFull[0], []);
-        if (byFull.Count > 1) return (null, byFull.OrderBy(m => m.FullName, StringComparer.Ordinal).ToList());
-
-        var byFullNoParams = methods.Where(m => m.FullName.StartsWith(query + "(", StringComparison.OrdinalIgnoreCase)).ToList();
-        if (byFullNoParams.Count == 1) return (byFullNoParams[0], []);
-        if (byFullNoParams.Count > 1) return (null, byFullNoParams.OrderBy(m => m.FullName, StringComparer.Ordinal).ToList());
-
-        var byName = methods.Where(m => m.Name.Equals(query, StringComparison.OrdinalIgnoreCase)).ToList();
-        if (byName.Count == 1) return (byName[0], []);
-        if (byName.Count > 1) return (null, byName.OrderBy(m => m.FullName, StringComparer.Ordinal).ToList());
-
-        var bySuffix = methods.Where(m => m.FullName.EndsWith("." + query, StringComparison.OrdinalIgnoreCase) ||
-                                          MethodHeader(m.FullName).EndsWith("." + query, StringComparison.OrdinalIgnoreCase)).ToList();
-        if (bySuffix.Count == 1) return (bySuffix[0], []);
-        if (bySuffix.Count > 1) return (null, bySuffix.OrderBy(m => m.FullName, StringComparer.Ordinal).ToList());
-
-        var byStrippedHeader = methods.Where(m =>
-            StripGenericParameters(MethodHeader(m.FullName)).Equals(query, StringComparison.OrdinalIgnoreCase) ||
-            StripGenericParameters(MethodHeader(m.FullName)).EndsWith("." + query, StringComparison.OrdinalIgnoreCase)).ToList();
-        if (byStrippedHeader.Count == 1) return (byStrippedHeader[0], []);
-        if (byStrippedHeader.Count > 1) return (null, byStrippedHeader.OrderBy(m => m.FullName, StringComparer.Ordinal).ToList());
-
-        var byContains = methods.Where(m => MethodHeader(m.FullName).Contains(query, StringComparison.OrdinalIgnoreCase)).ToList();
-        if (byContains.Count == 1) return (byContains[0], []);
-        if (byContains.Count > 1) return (null, byContains.OrderBy(m => m.FullName, StringComparer.Ordinal).ToList());
+        var resolved = TryResolveMethod(methods, query);
+        if (resolved is not null)
+        {
+            return resolved.Value;
+        }
 
         return (null, []);
+    }
+
+    private static (CodeNode? Match, IReadOnlyList<CodeNode> AmbiguousCandidates)? TryResolveMethod(
+        List<CodeNode> methods,
+        string query)
+    {
+        if (TryResolveBy(methods,
+                m => m.FullName.Equals(query, StringComparison.OrdinalIgnoreCase),
+                out var match, out var ambiguous))
+        {
+            return (match, ambiguous);
+        }
+
+        if (TryResolveBy(methods,
+                m => m.FullName.StartsWith(query + "(", StringComparison.OrdinalIgnoreCase),
+                out match, out ambiguous))
+        {
+            return (match, ambiguous);
+        }
+
+        if (TryResolveBy(methods,
+                m => m.Name.Equals(query, StringComparison.OrdinalIgnoreCase),
+                out match, out ambiguous))
+        {
+            return (match, ambiguous);
+        }
+
+        if (TryResolveBy(methods,
+                m => m.FullName.EndsWith("." + query, StringComparison.OrdinalIgnoreCase) ||
+                     MethodHeader(m.FullName).EndsWith("." + query, StringComparison.OrdinalIgnoreCase),
+                out match, out ambiguous))
+        {
+            return (match, ambiguous);
+        }
+
+        if (TryResolveBy(methods,
+                m => StripGenericParameters(MethodHeader(m.FullName)).Equals(query, StringComparison.OrdinalIgnoreCase) ||
+                     StripGenericParameters(MethodHeader(m.FullName)).EndsWith("." + query, StringComparison.OrdinalIgnoreCase),
+                out match, out ambiguous))
+        {
+            return (match, ambiguous);
+        }
+
+        if (TryResolveBy(methods,
+                m => MethodHeader(m.FullName).Contains(query, StringComparison.OrdinalIgnoreCase),
+                out match, out ambiguous))
+        {
+            return (match, ambiguous);
+        }
+
+        return null;
+    }
+
+    private static bool TryResolveBy(
+        List<CodeNode> methods,
+        Func<CodeNode, bool> predicate,
+        out CodeNode? match,
+        out IReadOnlyList<CodeNode> ambiguous)
+    {
+        var matches = methods.Where(predicate).ToList();
+        if (matches.Count == 1)
+        {
+            match = matches[0];
+            ambiguous = [];
+            return true;
+        }
+
+        if (matches.Count > 1)
+        {
+            match = null;
+            ambiguous = matches.OrderBy(m => m.FullName, StringComparer.Ordinal).ToList();
+            return true;
+        }
+
+        match = null;
+        ambiguous = [];
+        return false;
     }
 
     public static (CodeNode? Match, IReadOnlyList<CodeNode> AmbiguousCandidates) ResolveTypeNodeWithAmbiguity(CodeGraph graph, string query)

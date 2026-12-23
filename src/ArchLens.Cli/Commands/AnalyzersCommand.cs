@@ -93,6 +93,22 @@ internal static class AnalyzersCommand
 
     internal static void RenderText(TextWriter w, ArchitectureSnapshot snapshot, AnalyzerDiagnosticsReport report, bool summaryOnly = false)
     {
+        RenderHeader(w, snapshot, report);
+        RenderRuleSummary(w, report);
+        RenderCategorySummary(w, report);
+        RenderProjectSummary(w, report);
+
+        if (summaryOnly)
+        {
+            return;
+        }
+
+        RenderDiagnostics(w, report);
+        RenderTruncatedNotice(w, report);
+    }
+
+    private static void RenderHeader(TextWriter w, ArchitectureSnapshot snapshot, AnalyzerDiagnosticsReport report)
+    {
         var profilePart = !string.IsNullOrWhiteSpace(report.Profile) ? $", profile={report.Profile}" : string.Empty;
         w.WriteLine($"Roslyn Analyzers [snapshot: {snapshot.SnapshotId}{profilePart}]: {report.TotalDiagnostics} diagnostics ({report.ErrorCount} errors, {report.WarningCount} warnings, {report.InfoCount} info)");
         CliFormatting.WriteLoadStatusTextNotice(w, snapshot.Graph.LoadStatus);
@@ -100,61 +116,63 @@ internal static class AnalyzersCommand
         {
             w.WriteLine($"Note: {report.Note}");
         }
+    }
 
-        if (report.RuleSummary is { Count: > 0 })
+    private static void RenderRuleSummary(TextWriter w, AnalyzerDiagnosticsReport report)
+    {
+        if (report.RuleSummary is not { Count: > 0 }) return;
+        w.WriteLine("\nRule Summary:");
+        w.WriteLine("  Rule       | Severity | Count | Projects | Category        | Title");
+        w.WriteLine("  -----------|----------|-------|----------|-----------------|----------------------------------------");
+        foreach (var rs in report.RuleSummary)
         {
-            w.WriteLine("\nRule Summary:");
-            w.WriteLine("  Rule       | Severity | Count | Projects | Category        | Title");
-            w.WriteLine("  -----------|----------|-------|----------|-----------------|----------------------------------------");
-            foreach (var rs in report.RuleSummary)
-            {
-                w.WriteLine($"  {rs.Id,-10} | {rs.Severity,-8} | {rs.Count,5} | {rs.ProjectCount,8} | {rs.Category,-15} | {rs.Title}");
-            }
+            w.WriteLine($"  {rs.Id,-10} | {rs.Severity,-8} | {rs.Count,5} | {rs.ProjectCount,8} | {rs.Category,-15} | {rs.Title}");
         }
+    }
 
-        if (report.ByCategory is { Count: > 0 })
+    private static void RenderCategorySummary(TextWriter w, AnalyzerDiagnosticsReport report)
+    {
+        if (report.ByCategory is not { Count: > 0 }) return;
+        var catParts = report.ByCategory
+            .OrderByDescending(kv => kv.Value)
+            .ThenBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase)
+            .Select(kv => $"{kv.Key}={kv.Value}");
+        w.WriteLine($"\nBy Category: {string.Join(", ", catParts)}");
+    }
+
+    private static void RenderProjectSummary(TextWriter w, AnalyzerDiagnosticsReport report)
+    {
+        if (report.ByProject is not { Count: > 0 }) return;
+        var projParts = report.ByProject
+            .OrderByDescending(kv => kv.Value)
+            .ThenBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase)
+            .Select(kv => $"{kv.Key}={kv.Value}");
+        w.WriteLine($"By Project: {string.Join(", ", projParts)}");
+    }
+
+    private static void RenderDiagnostics(TextWriter w, AnalyzerDiagnosticsReport report)
+    {
+        if (report.Diagnostics.Count == 0) return;
+        var showProjectTag = (report.ByProject is { Count: > 1 }) ||
+            report.Diagnostics
+                .Select(d => d.ProjectName)
+                .Where(p => !string.IsNullOrWhiteSpace(p))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Skip(1)
+                .Any();
+        w.WriteLine("\nDiagnostics:");
+        foreach (var d in report.Diagnostics)
         {
-            var catParts = report.ByCategory
-                .OrderByDescending(kv => kv.Value)
-                .ThenBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase)
-                .Select(kv => $"{kv.Key}={kv.Value}");
-            w.WriteLine($"\nBy Category: {string.Join(", ", catParts)}");
+            var projTag = showProjectTag && !string.IsNullOrWhiteSpace(d.ProjectName)
+                ? $"[{d.ProjectName}] "
+                : string.Empty;
+            var loc = d.Location is not null ? $" at {d.Location.ToShortString()}" : string.Empty;
+            w.WriteLine($"  [{d.Severity}] {projTag}{d.Id} ({d.Category}): {d.Message}{loc}");
         }
+    }
 
-        if (report.ByProject is { Count: > 0 })
-        {
-            var projParts = report.ByProject
-                .OrderByDescending(kv => kv.Value)
-                .ThenBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase)
-                .Select(kv => $"{kv.Key}={kv.Value}");
-            w.WriteLine($"By Project: {string.Join(", ", projParts)}");
-        }
-
-        if (summaryOnly)
-        {
-            return;
-        }
-
-        if (report.Diagnostics.Count > 0)
-        {
-            var showProjectTag = (report.ByProject is { Count: > 1 }) ||
-                report.Diagnostics
-                    .Select(d => d.ProjectName)
-                    .Where(p => !string.IsNullOrWhiteSpace(p))
-                    .Distinct(StringComparer.OrdinalIgnoreCase)
-                    .Skip(1)
-                    .Any();
-            w.WriteLine("\nDiagnostics:");
-            foreach (var d in report.Diagnostics)
-            {
-                var projTag = showProjectTag && !string.IsNullOrWhiteSpace(d.ProjectName)
-                    ? $"[{d.ProjectName}] "
-                    : string.Empty;
-                var loc = d.Location is not null ? $" at {d.Location.ToShortString()}" : string.Empty;
-                w.WriteLine($"  [{d.Severity}] {projTag}{d.Id} ({d.Category}): {d.Message}{loc}");
-            }
-        }
-
+    private static void RenderTruncatedNotice(TextWriter w, AnalyzerDiagnosticsReport report)
+    {
         if (report.Truncated || report.TotalDiagnostics > report.Diagnostics.Count)
         {
             w.WriteLine($"  ... ({report.TotalDiagnostics - report.Diagnostics.Count} more diagnostic(s) truncated; showing {report.Diagnostics.Count} of {report.TotalDiagnostics}; pass --top or --max-per-rule to adjust)");

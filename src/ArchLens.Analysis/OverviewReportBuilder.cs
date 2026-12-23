@@ -73,76 +73,19 @@ internal static class OverviewReportBuilder
         var adj = graph.BuildAdjacency(scope);
         var rawCycles = CycleDetector.FindCycles(graph, scope);
 
-        var filteredNodes = adj.Keys
-            .Where(k => GlobMatcher.IsMatch(k, filterPattern))
-            .OrderByDescending(k => adj[k].Count)
-            .ThenBy(k => k, StringComparer.Ordinal)
-            .ToList();
+        var filteredNodes = RankFilteredNodes(adj, filterPattern);
         var filteredSet = filteredNodes.ToHashSet(StringComparer.Ordinal);
-
-        var scopedCycles = string.IsNullOrWhiteSpace(filterPattern)
-            ? rawCycles
-            : rawCycles.Where(c => c.Nodes.Any(filteredSet.Contains)).ToList();
-
-        Dictionary<string, int>? suppressedCycles = null;
-        IReadOnlyList<CycleInfo> allCycles;
-        if (!includeSuppressedCycles && scope is NodeKind.Namespace or NodeKind.Type)
-        {
-            var actionable = new List<CycleInfo>(scopedCycles.Count);
-            var suppressed = new Dictionary<string, int>(StringComparer.Ordinal);
-            foreach (var cycle in scopedCycles)
-            {
-                var reason = CycleDetector.GetDefaultSuppressionReason(graph, cycle, adj);
-                if (reason is not null)
-                {
-                    suppressed[reason] = suppressed.GetValueOrDefault(reason, 0) + 1;
-                }
-                else
-                {
-                    actionable.Add(cycle);
-                }
-            }
-            allCycles = actionable;
-            if (suppressed.Count > 0) suppressedCycles = suppressed;
-        }
-        else
-        {
-            allCycles = scopedCycles;
-        }
+        var scopedCycles = FilterCyclesByNodes(rawCycles, filterPattern, filteredSet);
+        var allCycles = ResolveCycles(
+            graph, scope, scopedCycles, adj, includeSuppressedCycles, out var suppressedCycles);
 
         var clampedNodes = Math.Max(1, maxNodes);
         var nodesTruncated = filteredNodes.Count > clampedNodes;
         var selectedSet = filteredNodes.Take(clampedNodes).ToHashSet(StringComparer.Ordinal);
 
-        var totalEdgesInScope = 0;
-        foreach (var from in filteredSet)
-        {
-            foreach (var to in adj[from])
-            {
-                if (filteredSet.Contains(to))
-                {
-                    totalEdgesInScope++;
-                }
-            }
-        }
-
-        var allSelectedEdges = new List<DependencyGraphEdgeDto>();
-        foreach (var from in selectedSet.OrderBy(x => x, StringComparer.Ordinal))
-        {
-            foreach (var to in adj[from].OrderBy(x => x, StringComparer.Ordinal))
-            {
-                if (selectedSet.Contains(to))
-                {
-                    allSelectedEdges.Add(new DependencyGraphEdgeDto(from, to));
-                }
-            }
-        }
-
-        var edgesTruncated = (maxEdges.HasValue && allSelectedEdges.Count > Math.Max(0, maxEdges.Value)) ||
-                             allSelectedEdges.Count < totalEdgesInScope;
-        var returnedEdges = maxEdges.HasValue && allSelectedEdges.Count > Math.Max(0, maxEdges.Value)
-            ? allSelectedEdges.Take(Math.Max(0, maxEdges!.Value)).ToList()
-            : allSelectedEdges;
+        var totalEdgesInScope = CountEdgesInScope(filteredSet, adj);
+        var allSelectedEdges = BuildSelectedEdges(selectedSet, adj);
+        var (returnedEdges, edgesTruncated) = TruncateEdges(allSelectedEdges, totalEdgesInScope, maxEdges);
 
         var returnedCycles = includeCycles
             ? allCycles.Take(Math.Max(0, maxCycles)).ToList()
@@ -169,6 +112,105 @@ internal static class OverviewReportBuilder
             SuppressedCycles: suppressedCycles,
             TotalNodesBeforeFilter: isFiltered && filteredNodes.Count != adj.Count ? adj.Count : null,
             Note: graphNote);
+    }
+
+    private static List<string> RankFilteredNodes(
+        Dictionary<string, HashSet<string>> adjacency,
+        string? filterPattern) =>
+        adjacency.Keys
+            .Where(k => GlobMatcher.IsMatch(k, filterPattern))
+            .OrderByDescending(k => adjacency[k].Count)
+            .ThenBy(k => k, StringComparer.Ordinal)
+            .ToList();
+
+    private static IReadOnlyList<CycleInfo> FilterCyclesByNodes(
+        IReadOnlyList<CycleInfo> rawCycles,
+        string? filterPattern,
+        HashSet<string> filteredSet) =>
+        string.IsNullOrWhiteSpace(filterPattern)
+            ? rawCycles
+            : rawCycles.Where(c => c.Nodes.Any(filteredSet.Contains)).ToList();
+
+    private static IReadOnlyList<CycleInfo> ResolveCycles(
+        CodeGraph graph,
+        NodeKind scope,
+        IReadOnlyList<CycleInfo> scopedCycles,
+        Dictionary<string, HashSet<string>> adjacency,
+        bool includeSuppressedCycles,
+        out Dictionary<string, int>? suppressedCycles)
+    {
+        suppressedCycles = null;
+        if (includeSuppressedCycles || scope is not (NodeKind.Namespace or NodeKind.Type))
+        {
+            return scopedCycles;
+        }
+
+        var actionable = new List<CycleInfo>(scopedCycles.Count);
+        var suppressed = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var cycle in scopedCycles)
+        {
+            var reason = CycleDetector.GetDefaultSuppressionReason(graph, cycle, adjacency);
+            if (reason is not null)
+            {
+                suppressed[reason] = suppressed.GetValueOrDefault(reason, 0) + 1;
+            }
+            else
+            {
+                actionable.Add(cycle);
+            }
+        }
+        if (suppressed.Count > 0) suppressedCycles = suppressed;
+        return actionable;
+    }
+
+    private static int CountEdgesInScope(
+        HashSet<string> filteredSet,
+        Dictionary<string, HashSet<string>> adjacency)
+    {
+        var total = 0;
+        foreach (var from in filteredSet)
+        {
+            foreach (var to in adjacency[from])
+            {
+                if (filteredSet.Contains(to))
+                {
+                    total++;
+                }
+            }
+        }
+        return total;
+    }
+
+    private static List<DependencyGraphEdgeDto> BuildSelectedEdges(
+        HashSet<string> selectedSet,
+        Dictionary<string, HashSet<string>> adjacency)
+    {
+        var edges = new List<DependencyGraphEdgeDto>();
+        foreach (var from in selectedSet.OrderBy(x => x, StringComparer.Ordinal))
+        {
+            foreach (var to in adjacency[from].OrderBy(x => x, StringComparer.Ordinal))
+            {
+                if (selectedSet.Contains(to))
+                {
+                    edges.Add(new DependencyGraphEdgeDto(from, to));
+                }
+            }
+        }
+        return edges;
+    }
+
+    private static (List<DependencyGraphEdgeDto> ReturnedEdges, bool EdgesTruncated) TruncateEdges(
+        List<DependencyGraphEdgeDto> allSelectedEdges,
+        int totalEdgesInScope,
+        int? maxEdges)
+    {
+        var maxAllowed = maxEdges.HasValue ? Math.Max(0, maxEdges.Value) : 0;
+        var exceedsLimit = maxEdges.HasValue && allSelectedEdges.Count > maxAllowed;
+        var edgesTruncated = exceedsLimit || allSelectedEdges.Count < totalEdgesInScope;
+        var returnedEdges = exceedsLimit
+            ? allSelectedEdges.Take(maxAllowed).ToList()
+            : allSelectedEdges;
+        return (returnedEdges, edgesTruncated);
     }
 
     public static SymbolInspectionReport? InspectSymbol(
