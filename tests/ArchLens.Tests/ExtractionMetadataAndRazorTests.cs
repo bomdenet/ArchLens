@@ -13,7 +13,7 @@ using Microsoft.CodeAnalysis.Text;
 
 namespace ArchLens.Tests;
 
-public sealed class V0161ExtractionTests
+public sealed class ExtractionMetadataAndRazorTests
 {
     private static string CreateTempDir(string prefix)
     {

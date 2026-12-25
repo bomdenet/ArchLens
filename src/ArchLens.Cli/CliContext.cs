@@ -77,78 +77,14 @@ internal sealed class CliContext : IDisposable
             : (MetadataExtractor.CanHandle(targetPath) ? MetadataExtractor : RoslynExtractor);
     }
 
-    public static string ResolveCliTargetRoot(string targetPath)
-    {
-        if (string.IsNullOrWhiteSpace(targetPath))
-        {
-            return Directory.GetCurrentDirectory();
-        }
+    public static string ResolveCliTargetRoot(string targetPath) =>
+        CliTargetResolver.ResolveTargetRoot(targetPath);
 
-        try
-        {
-            var resolved = RoslynCodeGraphExtractor.ResolveTargetFile(targetPath);
-            if (!string.IsNullOrWhiteSpace(resolved) && File.Exists(resolved))
-            {
-                return Path.GetDirectoryName(resolved) ?? Directory.GetCurrentDirectory();
-            }
-        }
-        catch
-        {
-            // Fall back to direct path directory when targetPath is not a Roslyn source target.
-        }
+    public int EmitError(string errorCode, string message, string? details = null, GraphLoadStatus? loadStatus = null, bool writeSarif = true, int exitCode = 2) =>
+        CliErrorWriter.EmitError(Request, JsonOpts, WriteOutput, errorCode, message, details, loadStatus, writeSarif, exitCode);
 
-        var full = Path.GetFullPath(targetPath);
-        return Directory.Exists(full)
-            ? full
-            : Path.GetDirectoryName(full) ?? Directory.GetCurrentDirectory();
-    }
-
-    public int EmitError(string errorCode, string message, string? details = null, GraphLoadStatus? loadStatus = null, bool writeSarif = true, int exitCode = 2)
-    {
-        var req = Request;
-        if (writeSarif && req.SarifOutput && req.Command is "check" or "diff" or "analyzers")
-        {
-            var sarifErrs = string.IsNullOrWhiteSpace(details) ? new[] { message } : new[] { message, details };
-            TryWriteFailureSarif(sarifErrs);
-        }
-
-        if (req.JsonOutput && !req.SarifOutput)
-        {
-            var payload = JsonSerializer.Serialize(new
-            {
-                error = errorCode,
-                message,
-                details = string.IsNullOrWhiteSpace(details) ? null : details,
-                loadStatus
-            }, JsonOpts);
-            WriteMachineErrorJson(payload);
-        }
-
-        Console.Error.WriteLine(message.StartsWith("Error:", StringComparison.OrdinalIgnoreCase) ? message : $"Error: {message}");
-        if (!string.IsNullOrWhiteSpace(details))
-        {
-            Console.Error.WriteLine($"Details: {details}");
-        }
-        return exitCode;
-    }
-
-    public int HandleUnhandledException(Exception ex)
-    {
-        var friendlyMsg = CliFormatting.FormatFriendlyErrorMessage(ex);
-        CliFormatting.WriteFriendlyError(ex);
-        if (Request.SarifOutput && Request.Command is "check" or "diff" or "analyzers")
-        {
-            TryWriteFailureSarif([friendlyMsg]);
-        }
-
-        if (Request.JsonOutput && !Request.SarifOutput)
-        {
-            var errorCode = CliFormatting.ClassifyErrorCode(ex);
-            var payload = JsonSerializer.Serialize(new { error = errorCode, message = friendlyMsg }, JsonOpts);
-            WriteMachineErrorJson(payload);
-        }
-        return 2;
-    }
+    public int HandleUnhandledException(Exception ex) =>
+        CliErrorWriter.HandleUnhandledException(Request, JsonOpts, WriteOutput, ex);
 
     public bool TryValidatePluginsDirectory(out int errorExitCode)
     {
@@ -319,40 +255,6 @@ internal sealed class CliContext : IDisposable
             return Path.Combine(full, defaultFileName);
         }
         return full;
-    }
-
-    private void WriteMachineErrorJson(string payload)
-    {
-        // For baseline/init, --output designates the generated artifact (.archlens-baseline.json / .archlens.yaml), not the JSON error envelope.
-        var writeToFile = !string.IsNullOrWhiteSpace(Request.OutputFile) &&
-                          Request.Command is not ("baseline" or "init");
-        if (!writeToFile)
-        {
-            Console.Out.WriteLine(payload);
-            return;
-        }
-
-        try
-        {
-            WriteOutput(payload, Request.OutputFile);
-        }
-        catch (Exception ex)
-        {
-            Console.Error.WriteLine($"Warning: Could not write error JSON to '{Request.OutputFile}': {ex.Message}");
-            Console.Out.WriteLine(payload);
-        }
-    }
-
-    private void TryWriteFailureSarif(IReadOnlyList<string> errors)
-    {
-        try
-        {
-            WriteOutput(SarifExporter.Export(toolErrors: errors, executionSuccessful: false), Request.OutputFile);
-        }
-        catch (Exception ex)
-        {
-            Console.Error.WriteLine($"Warning: Could not write failure SARIF to '{Request.OutputFile}': {ex.Message}");
-        }
     }
 
     public void Dispose()

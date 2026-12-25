@@ -133,6 +133,7 @@ internal static class InitPresetsCommand
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
         {
+            ArchLensDiagnostics.Report("cli", $"Failed to validate agent instructions for '{targetDir}'.", ex);
             return ctx.EmitError("agent_instructions_failed", ex.Message, writeSarif: false);
         }
     }
@@ -148,6 +149,7 @@ internal static class InitPresetsCommand
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
         {
+            ArchLensDiagnostics.Report("cli", $"Failed to prepare agent instructions for '{targetDir}'.", ex);
             return ctx.EmitError("agent_instructions_failed", ex.Message, writeSarif: false);
         }
     }
@@ -222,6 +224,7 @@ internal static class InitPresetsCommand
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
         {
+            ArchLensDiagnostics.Report("cli", $"Failed to write agent instructions for '{targetDir}' after writing config '{outPath}'.", ex);
             TryRestoreConfig(outPath, configBackup);
             return ctx.EmitError("agent_instructions_failed", ex.Message, writeSarif: false);
         }
@@ -243,9 +246,10 @@ internal static class InitPresetsCommand
                 File.WriteAllText(outPath, configBackup);
             }
         }
-        catch
+        catch (Exception ex)
         {
             // Best-effort rollback: the primary error already explains the failed agent update.
+            ArchLensDiagnostics.Report("cli", $"Failed to restore config file '{outPath}' after agent update failure.", ex);
         }
     }
 
@@ -258,6 +262,7 @@ internal static class InitPresetsCommand
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
         {
+            ArchLensDiagnostics.Report("cli", $"Failed to write agent instructions for '{targetDir}'.", ex);
             return ctx.EmitError("agent_instructions_failed", ex.Message, writeSarif: false);
         }
 
@@ -289,8 +294,9 @@ internal static class InitPresetsCommand
             var extractor = ctx.ResolveExtractor(targetPath, ctx.Request.Backend);
             return extractor.CanHandle(targetPath);
         }
-        catch
+        catch (Exception ex)
         {
+            ArchLensDiagnostics.Report("cli", $"Failed to inspect target '{targetPath}' for init inference.", ex);
             return false;
         }
     }
@@ -307,8 +313,9 @@ internal static class InitPresetsCommand
             }
             return ctx.Analyzer.SuggestConfig(snapshot.Graph);
         }
-        catch
+        catch (Exception ex)
         {
+            ArchLensDiagnostics.Report("cli", $"Failed to infer configuration for '{req.TargetPath}'.", ex);
             return null;
         }
     }

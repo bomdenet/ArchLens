@@ -143,9 +143,10 @@ internal static class RoslynGraphProjectPhase
             compiledNameByFullPath.TryGetValue(fullRefPath, out var canonicalRef);
             return canonicalRef;
         }
-        catch
+        catch (Exception ex)
         {
             // Ignore malformed relative path
+            ArchLensDiagnostics.Report("roslyn-project", $"Failed to resolve relative project reference '{relativeReference}' from '{projectDir}'.", ex);
             return null;
         }
     }

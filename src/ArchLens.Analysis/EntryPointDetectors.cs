@@ -546,8 +546,8 @@ public sealed class EfCoreAndFrameworkEntryPointDetector : IEntryPointDetector
             EntryPointDetectorHelpers.HasMetadataFlag(node, MetadataKeys.IsMigration) ||
             EntryPointDetectorHelpers.HasMetadataFlag(node, MetadataKeys.IsJsonSerializerContext) ||
             EntryPointDetectorHelpers.HasMetadataFlag(node, MetadataKeys.ReferencedByAssemblyAttribute) ||
-            EntryPointDetectorHelpers.HasMetadataFlag(node, "referencedByRazorView") ||
-            EntryPointDetectorHelpers.HasMetadataFlag(node, "calledByGeneratedCode") ||
+            EntryPointDetectorHelpers.HasMetadataFlag(node, MetadataKeys.ReferencedByRazorView) ||
+            EntryPointDetectorHelpers.HasMetadataFlag(node, MetadataKeys.CalledByGeneratedCode) ||
             EntryPointDetectorHelpers.HasMetadataFlag(node, MetadataKeys.HasRuntimeEntryMethods) ||
             EntryPointDetectorHelpers.HasAnyAttribute(node, FrameworkTypeAttributes) ||
             EntryPointDetectorHelpers.HasAnyBaseTypeOrEdgeContaining(node, graph, FrameworkBaseTypes) ||
@@ -588,8 +588,8 @@ public sealed class EfCoreAndFrameworkEntryPointDetector : IEntryPointDetector
     }
 
     private static bool IsDirectRuntimeEntryMethod(CodeNode node) =>
-        EntryPointDetectorHelpers.HasMetadataFlag(node, "referencedByRazorView") ||
-        EntryPointDetectorHelpers.HasMetadataFlag(node, "calledByGeneratedCode") ||
+        EntryPointDetectorHelpers.HasMetadataFlag(node, MetadataKeys.ReferencedByRazorView) ||
+        EntryPointDetectorHelpers.HasMetadataFlag(node, MetadataKeys.CalledByGeneratedCode) ||
         EntryPointDetectorHelpers.HasAnyAttribute(node, RuntimeEntryMethodAttributes);
 
     private static bool IsSerializerConstructor(CodeNode node) =>

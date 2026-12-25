@@ -12,7 +12,7 @@ using ModelTypeKind = ArchLens.Model.TypeKind;
 
 namespace ArchLens.Tests;
 
-public class Milestone4Tests
+public class PluginsSqlPresetsAndExportTests
 {
     [Fact]
     public void PluginLoader_LoadsCustomRuleMetricAndDetectorFromIsolatedAlc_WithoutLockingDll_AndHandlesPartialFailure()

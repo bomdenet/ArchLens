@@ -3,7 +3,7 @@ using System.Text.Json;
 
 namespace ArchLens.Tests;
 
-public sealed class V016CliTests
+public sealed class CliCommandsTests
 {
     [Fact]
     public async Task SmartInit_AndSuggestConfig_InfersTopology_SupportsStdoutDryRun_AndTemplateOnlyFallback()

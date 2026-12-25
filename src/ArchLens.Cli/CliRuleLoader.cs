@@ -96,7 +96,7 @@ internal static class CliRuleLoader
     }
 
     public static string ValidateRulesFilePath(IConfigurableRuleSetProvider yamlProvider, string rawPath) =>
-        RuleCombinationService.ValidateRulesFilePath(yamlProvider, rawPath);
+        RuleCombinationService.ValidateRulesFilePath(yamlProvider, rawPath, "--rules");
 
     public static bool HasMethodScopedRule(IEnumerable<IArchitectureRule> rules) =>
         rules.Any(r => r switch

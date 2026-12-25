@@ -7,7 +7,7 @@ using Microsoft.CodeAnalysis.CSharp.Syntax;
 
 namespace ArchLens.Tests;
 
-public sealed class V016ExtractionTests
+public sealed class RoslynAndIlExtractionTests
 {
     private static string CreateTempDir(string prefix)
     {

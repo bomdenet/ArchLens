@@ -284,9 +284,10 @@ internal static class MetadataTypeMemberExtractor
                 UpdateConstructorStats(md, decodedSig.Value, stats);
             }
         }
-        catch
+        catch (Exception ex)
         {
             // Ignore malformed generic signature edge cases
+            ArchLensDiagnostics.Report("il-metadata", $"Failed to decode method signature for type '{typeId}'.", ex);
         }
         return decodedSig;
     }
@@ -352,9 +353,10 @@ internal static class MetadataTypeMemberExtractor
                     reader, ilResult, decodedSig, typeId, edgeLoc, ctx,
                     isGeneratedPdbMethod, skipSyntheticExternalDependencies);
             }
-            catch
+            catch (Exception ex)
             {
                 // Skip unreadable IL body
+                ArchLensDiagnostics.Report("il-metadata", $"Failed to analyze IL body for method on type '{typeId}'.", ex);
             }
         }
         return (ilResult, ilByteLength, methodCc);
@@ -808,10 +810,10 @@ internal static class MetadataTypeMemberExtractor
             [MetadataKeys.MethodKind] = isCctor ? "StaticConstructor" : isCtor ? "Constructor" : "Ordinary",
             [MetadataKeys.OutputKind] = outputKind
         };
-        if (isDelegateInvoke) mMeta["isDelegateInvoke"] = "true";
+        if (isDelegateInvoke) mMeta[MetadataKeys.IsDelegateInvoke] = "true";
         if (mAttrs.Count > 0) mMeta[MetadataKeys.Attributes] = string.Join(",", mAttrs);
         if (IsEntryPointMainMethod(mName, md)) mMeta[MetadataKeys.IsEntryPointMain] = "true";
-        if (isEmptyConstructor) mMeta["isEmptyConstructor"] = "true";
+        if (isEmptyConstructor) mMeta[MetadataKeys.IsEmptyConstructor] = "true";
         return mMeta;
     }
 
@@ -1065,7 +1067,10 @@ internal static class MetadataTypeMemberExtractor
                 var fieldType = field.DecodeSignature(new SignatureTypeProvider(), null);
                 MetadataEdgeRecorder.RecordFormattedTypeWithGenericArgs(typeId, fieldType, DependencyKind.FieldOrProperty, null, ctx);
             }
-            catch { }
+            catch (Exception ex)
+            {
+                ArchLensDiagnostics.Report("il-metadata", $"Failed to decode field signature for type '{typeId}'.", ex);
+            }
         }
 
         foreach (var ph in td.GetProperties())
@@ -1077,7 +1082,10 @@ internal static class MetadataTypeMemberExtractor
                 var propType = prop.DecodeSignature(new SignatureTypeProvider(), null).ReturnType;
                 MetadataEdgeRecorder.RecordFormattedTypeWithGenericArgs(typeId, propType, DependencyKind.FieldOrProperty, null, ctx);
             }
-            catch { }
+            catch (Exception ex)
+            {
+                ArchLensDiagnostics.Report("il-metadata", $"Failed to decode property signature for type '{typeId}'.", ex);
+            }
         }
 
         foreach (var eh in td.GetEvents())

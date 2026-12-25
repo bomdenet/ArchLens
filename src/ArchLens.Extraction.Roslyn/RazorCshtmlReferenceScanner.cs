@@ -197,7 +197,10 @@ internal static partial class RazorCshtmlReferenceScanner
                     var dir = Path.GetDirectoryName(f) ?? projectDir;
                     viewImportsByDir[dir] = RazorTextParser.ExtractUsings(File.ReadAllText(f));
                 }
-                catch { }
+                catch (Exception ex)
+                {
+                    ArchLensDiagnostics.Report("razor", $"Failed to read Razor view imports file '{f}'.", ex);
+                }
             }
         }
         return viewImportsByDir;
@@ -223,7 +226,11 @@ internal static partial class RazorCshtmlReferenceScanner
     {
         string content;
         try { content = File.ReadAllText(file); }
-        catch { return; }
+        catch (Exception ex)
+        {
+            ArchLensDiagnostics.Report("razor", $"Failed to read Razor view '{file}'.", ex);
+            return;
+        }
 
         var relCshtmlPath = rootDir is not null
             ? SymbolDependencyExtractor.MakeRelativePath(rootDir, file)
@@ -346,7 +353,7 @@ internal static partial class RazorCshtmlReferenceScanner
         Dictionary<string, int> typeIndexById,
         HashSet<int> markedNodeIndices)
     {
-        foreach (Match m in System.Text.RegularExpressions.Regex.Matches(content, @"@model\s+([A-Za-z_][A-Za-z0-9_.<>,\s]*)", RegexOptions.CultureInvariant))
+        foreach (Match m in ModelDirectiveRegex().Matches(content))
         {
             var resolved = ResolveCshtmlType(m.Groups[1].Value, usings, knownTypeIds, typeIdsBySimpleName);
             if (resolved is not null && typeIndexById.TryGetValue(resolved, out var tidx))
@@ -400,7 +407,7 @@ internal static partial class RazorCshtmlReferenceScanner
         HashSet<int> markedNodeIndices,
         Dictionary<(string From, string To, DependencyKind Kind), (int Weight, SourceLocation? Location)>? edgeAggregator)
     {
-        foreach (Match m in System.Text.RegularExpressions.Regex.Matches(content, @"\b([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>\r\n]+>)?\s*(\()?", RegexOptions.CultureInvariant))
+        foreach (Match m in MemberAccessRegex().Matches(content))
         {
             var receiver = m.Groups[1].Value;
             var member = m.Groups[2].Value;
@@ -745,7 +752,7 @@ internal static partial class RazorCshtmlReferenceScanner
     {
         // Chained calls on Model properties (e.g. @Model.BasketModel.Total())
         if (modelTypes.Count == 0) return;
-        foreach (Match m in System.Text.RegularExpressions.Regex.Matches(content, @"\bModel(?:\.[A-Za-z_][A-Za-z0-9_]*)+\.([A-Za-z_][A-Za-z0-9_]*)\s*\(", RegexOptions.CultureInvariant))
+        foreach (Match m in ChainedModelCallRegex().Matches(content))
         {
             var methodName = m.Groups[1].Value;
             if (methodIndicesByName.TryGetValue(methodName, out var mIndices) && mIndices.Count <= 3)
@@ -792,7 +799,7 @@ internal static partial class RazorCshtmlReferenceScanner
             var updatedMeta = n.Metadata is not null
                 ? new Dictionary<string, string>(n.Metadata, StringComparer.Ordinal)
                 : new Dictionary<string, string>(StringComparer.Ordinal);
-            updatedMeta["referencedByRazorView"] = "true";
+            updatedMeta[MetadataKeys.ReferencedByRazorView] = "true";
             nodes[idx] = n with { Metadata = updatedMeta };
         }
     }
@@ -931,4 +938,13 @@ internal static partial class RazorCshtmlReferenceScanner
 
         return 1;
     }
+
+    [GeneratedRegex(@"@model\s+([A-Za-z_][A-Za-z0-9_.<>,\s]*)", RegexOptions.CultureInvariant)]
+    private static partial Regex ModelDirectiveRegex();
+
+    [GeneratedRegex(@"\b([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>\r\n]+>)?\s*(\()?", RegexOptions.CultureInvariant)]
+    private static partial Regex MemberAccessRegex();
+
+    [GeneratedRegex(@"\bModel(?:\.[A-Za-z_][A-Za-z0-9_]*)+\.([A-Za-z_][A-Za-z0-9_]*)\s*\(", RegexOptions.CultureInvariant)]
+    private static partial Regex ChainedModelCallRegex();
 }

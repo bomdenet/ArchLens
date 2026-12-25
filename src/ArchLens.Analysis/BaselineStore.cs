@@ -518,8 +518,9 @@ public static class BaselineStore
             _ = Load(fullPath);
             return true;
         }
-        catch
+        catch (Exception ex)
         {
+            ArchLensDiagnostics.Report("baseline", $"Failed to validate existing baseline file '{fullPath}' before overwrite.", ex);
             return false;
         }
     }

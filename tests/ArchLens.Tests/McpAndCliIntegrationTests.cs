@@ -11,7 +11,7 @@ using ModelContextProtocol.Protocol;
 
 namespace ArchLens.Tests;
 
-public sealed class V0161McpCliTests
+public sealed class McpAndCliIntegrationTests
 {
     [Fact]
     public async Task InspectSymbol_TypeWithIncludeMethodsFalse_ReturnsLcom4ClustersFromTypeMetadata()

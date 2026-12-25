@@ -111,4 +111,15 @@ internal static class RuleCheckReportAssembler
             .ThenBy(a => a.Symbol, StringComparer.Ordinal)
             .ThenBy(a => a.Violation.NodeId, StringComparer.Ordinal)
             .ToList();
+
+    internal static RuleViolation CreateRuleEvaluationFailure(IArchitectureRule rule, Exception ex)
+    {
+        ArchLensDiagnostics.Report("rules", $"Rule '{rule.Id}' failed during evaluation.", ex);
+        return new RuleViolation(
+            RuleId: rule.Id,
+            RuleName: rule.Name,
+            Severity: RuleSeverity.Error,
+            Message: $"Rule '{rule.Id}' failed during evaluation: {ex.Message}",
+            Details: new Dictionary<string, string>(StringComparer.Ordinal) { ["configError"] = "true" });
+    }
 }

@@ -14,7 +14,7 @@ using TypeKind = ArchLens.Model.TypeKind;
 
 namespace ArchLens.Tests;
 
-public sealed class AuditV0153RegressionTests
+public sealed class ExtractionAndAnalysisRegressionTests
 {
     [Fact]
     public async Task RoslynExtraction_CrossProjectDiFactoryHelper_FluentChainOrder_AndAddDbContextTwoTypeArgs()

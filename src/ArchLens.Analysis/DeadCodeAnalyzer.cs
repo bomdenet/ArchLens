@@ -345,7 +345,7 @@ public sealed class DeadCodeAnalyzer
     private static bool WasTestReferencesScanned(CodeGraph graph) =>
         graph.Nodes.Any(n =>
             EntryPointDetectors.HasMetadataFlag(n, MetadataKeys.TestReferencesScanned) ||
-            EntryPointDetectors.HasMetadataFlag(n, "referencedByTests"));
+            EntryPointDetectors.HasMetadataFlag(n, MetadataKeys.ReferencedByTests));
 
     private static void CollectDirectTestOnlyRoots(
         List<CodeNode> nodes,
@@ -364,7 +364,7 @@ public sealed class DeadCodeAnalyzer
             {
                 continue;
             }
-            if (EntryPointDetectors.HasMetadataFlag(node, "referencedByTests"))
+            if (EntryPointDetectors.HasMetadataFlag(node, MetadataKeys.ReferencedByTests))
             {
                 directTestOnlyRoots.Add(node.Id);
             }
@@ -1500,9 +1500,9 @@ public sealed class DeadCodeAnalyzer
                              EntryPointDetectors.HasMetadataFlag(node, MetadataKeys.ImplementsInterface);
         return (isContractImpl && !inSolutionContractImplMethodIds.Contains(node.Id)) ||
                EntryPointDetectors.HasMetadataFlag(node, MetadataKeys.CalledFromMemberBody) ||
-               EntryPointDetectors.HasMetadataFlag(node, "referencedByDebuggerDisplay") ||
+               EntryPointDetectors.HasMetadataFlag(node, MetadataKeys.ReferencedByDebuggerDisplay) ||
                EntryPointDetectors.HasMetadataFlag(node, MetadataKeys.IsXamlEventHandler) ||
-               EntryPointDetectors.HasMetadataFlag(node, "isDelegateInvoke") ||
+               EntryPointDetectors.HasMetadataFlag(node, MetadataKeys.IsDelegateInvoke) ||
                node.Metadata?.GetValueOrDefault(MetadataKeys.MethodKind) == "StaticConstructor" ||
                string.Equals(node.Name, ".cctor", StringComparison.Ordinal);
     }
@@ -1512,7 +1512,7 @@ public sealed class DeadCodeAnalyzer
         // Parameterless constructors on reachable types (default/empty, serializer/EF, or private factory/union guards)
         // are not actionable dead code.
         if (node.ConstructorParameterCount == 0 ||
-            EntryPointDetectors.HasMetadataFlag(node, "isEmptyConstructor") ||
+            EntryPointDetectors.HasMetadataFlag(node, MetadataKeys.IsEmptyConstructor) ||
             EntryPointDetectors.HasMetadataFlag(node, MetadataKeys.IsCompilerSynthesizedCtor))
         {
             return true;
@@ -1523,7 +1523,7 @@ public sealed class DeadCodeAnalyzer
         var containingType = string.IsNullOrEmpty(node.ContainingTypeId) ? null : graph.FindNode(node.ContainingTypeId);
         return containingType is not null &&
                (containingType.TypeKind == TypeKind.Record || EntryPointDetectors.HasMetadataFlag(containingType, MetadataKeys.IsDataType)) &&
-               (EntryPointDetectors.HasMetadataFlag(node, "isPrimaryConstructor") ||
+               (EntryPointDetectors.HasMetadataFlag(node, MetadataKeys.IsPrimaryConstructor) ||
                 (containingType.TypeKind != TypeKind.Record && node.Accessibility == AccessibilityKind.Public));
     }
 
@@ -1842,8 +1842,9 @@ public sealed class DeadCodeAnalyzer
                     return true;
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                ArchLensDiagnostics.Report("dead-code", $"Entry point detector '{detector.GetType().FullName}' failed.", ex);
                 // Isolate buggy plugin entry-point detectors so built-in analysis continues.
             }
         }

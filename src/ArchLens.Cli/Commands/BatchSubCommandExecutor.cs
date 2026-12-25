@@ -32,6 +32,7 @@ internal static class BatchSubCommandExecutor
             }
             catch (Exception subEx)
             {
+                ArchLensDiagnostics.Report("cli", $"Batch subcommand '{sub}' failed.", subEx);
                 batchResults[resultKey] = new { error = subEx.Message };
                 batchErrors.Add($"[{resultKey}] {subEx.Message}");
                 batchExitCode = 2;

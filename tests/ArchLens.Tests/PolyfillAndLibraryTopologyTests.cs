@@ -4,7 +4,7 @@ using Xunit;
 
 namespace ArchLens.Tests;
 
-public sealed class V0164PolishTests
+public sealed class PolyfillAndLibraryTopologyTests
 {
     [Fact]
     public void DeadCode_CompilerPolyfills_NotFlaggedInTypeOrMethodScope()

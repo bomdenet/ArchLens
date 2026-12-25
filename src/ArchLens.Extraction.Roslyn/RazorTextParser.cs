@@ -1,4 +1,5 @@
 using System.Text.RegularExpressions;
+using ArchLens.Model;
 
 namespace ArchLens.Extraction.Roslyn;
 
@@ -624,9 +625,10 @@ internal static partial class RazorTextParser
                     stack.Push(sub);
                 }
             }
-            catch
+            catch (Exception ex)
             {
                 // Ignore inaccessible directories
+                ArchLensDiagnostics.Report("razor", $"Failed to enumerate '{extension}' files in directory '{dir}'.", ex);
             }
         }
 

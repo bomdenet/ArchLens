@@ -46,7 +46,10 @@ internal static class MetadataTypeClassifier
                 return (new SourceLocation(rel, minLine, firstCol), Math.Max(1, maxLine - minLine + 1));
             }
         }
-        catch { }
+        catch (Exception ex)
+        {
+            ArchLensDiagnostics.Report("il-metadata", "Failed to read method source location from PDB metadata.", ex);
+        }
 
         return (null, 0);
     }
@@ -111,7 +114,10 @@ internal static class MetadataTypeClassifier
                 if (File.Exists(combined)) return combined;
             }
         }
-        catch { }
+        catch (Exception ex)
+        {
+            ArchLensDiagnostics.Report("il-metadata", $"Failed to resolve source document disk path '{rawDocPath}'.", ex);
+        }
         return null;
     }
 
@@ -452,7 +458,10 @@ internal static class MetadataTypeClassifier
                 }
             }
         }
-        catch { }
+        catch (Exception ex)
+        {
+            ArchLensDiagnostics.Report("il-metadata", "Failed to read PDB document path for method.", ex);
+        }
         return null;
     }
 
@@ -500,7 +509,10 @@ internal static class MetadataTypeClassifier
                 }
             }
         }
-        catch { }
+        catch (Exception ex)
+        {
+            ArchLensDiagnostics.Report("il-metadata", $"Failed to inspect source file header for '{diskPath}'.", ex);
+        }
         return false;
     }
 
@@ -733,6 +745,10 @@ internal static class MetadataTypeClassifier
             }
         }
         try { return Path.GetRelativePath(rootDir, path).Replace('\\', '/'); }
-        catch { return normalized; }
+        catch (Exception ex)
+        {
+            ArchLensDiagnostics.Report("il-metadata", $"Failed to compute relative path for '{path}'.", ex);
+            return normalized;
+        }
     }
 }

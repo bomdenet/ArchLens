@@ -8,7 +8,7 @@ using ArchLens.Runtime;
 
 namespace ArchLens.Tests;
 
-public sealed class V0163ExtractionTests
+public sealed class CacheAndPackagingExtractionTests
 {
     private static string CreateTempDir(string prefix)
     {

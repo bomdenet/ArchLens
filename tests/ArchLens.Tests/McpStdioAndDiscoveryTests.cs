@@ -9,7 +9,7 @@ using ArchLens.Runtime;
 
 namespace ArchLens.Tests;
 
-public sealed class V0162ExtractionMcpTests
+public sealed class McpStdioAndDiscoveryTests
 {
     private static string CreateTempDir(string prefix)
     {

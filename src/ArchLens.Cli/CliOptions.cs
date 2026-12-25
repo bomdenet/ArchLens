@@ -156,6 +156,7 @@ internal static class CliOptionsParser
         }
         catch (ArgumentException ex)
         {
+            ArchLensDiagnostics.Report("cli", $"Failed to validate CLI options for command '{command}'.", ex);
             Console.Error.WriteLine($"Error: {ex.Message}");
             Console.Error.WriteLine("Hint: Run 'archlens --help' to inspect valid options and syntax.");
             return new CliParseOutcome(true, 2, null);

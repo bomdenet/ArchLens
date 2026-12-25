@@ -68,8 +68,9 @@ internal static class RoslynTargetResolver
 
             return includePatterns.Any(pattern => GlobMatches(relativePath, pattern));
         }
-        catch
+        catch (Exception ex)
         {
+            ArchLensDiagnostics.Report("target-resolver", $"Failed to evaluate implicit compile items for '{fullPath}' in '{csprojPath}'.", ex);
             return false;
         }
     }
@@ -94,8 +95,9 @@ internal static class RoslynTargetResolver
             document = XDocument.Load(input);
             return true;
         }
-        catch
+        catch (Exception ex)
         {
+            ArchLensDiagnostics.Report("target-resolver", $"Failed to load project input XML '{input}'.", ex);
             document = null;
             return false;
         }
@@ -541,8 +543,9 @@ internal static class RoslynTargetResolver
                 slnFiles.AddRange(Directory.GetFiles(subDir, "*.sln", SearchOption.TopDirectoryOnly));
             }
         }
-        catch
+        catch (Exception ex)
         {
+            ArchLensDiagnostics.Report("target-resolver", $"Failed to inspect shallow source directories under '{rootDir}'.", ex);
             return null;
         }
 
@@ -620,9 +623,10 @@ internal static class RoslynTargetResolver
                     stack.Push(sub);
                 }
             }
-            catch
+            catch (Exception ex)
             {
                 // Skip inaccessible directories during recursive discovery
+                ArchLensDiagnostics.Report("target-resolver", $"Failed to enumerate source directory '{current}'.", ex);
             }
         }
         results.Sort(StringComparer.OrdinalIgnoreCase);

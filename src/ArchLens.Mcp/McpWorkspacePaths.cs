@@ -1,4 +1,5 @@
 using ArchLens.Extraction.Roslyn;
+using ArchLens.Model;
 
 namespace ArchLens.Mcp;
 
@@ -75,9 +76,10 @@ internal static class McpWorkspacePaths
                 return Path.GetDirectoryName(resolvedTarget) ?? Directory.GetCurrentDirectory();
             }
         }
-        catch
+        catch (Exception ex)
         {
             // Fall back to direct path resolution when targetPath is non-Roslyn (e.g. binaries or synthetic tests)
+            ArchLensDiagnostics.Report("mcp", $"Failed to resolve Roslyn source target '{targetPath}'; falling back to direct path resolution.", ex);
         }
 
         var full = Path.GetFullPath(targetPath);
@@ -202,9 +204,10 @@ internal static class McpWorkspacePaths
             {
                 linkTarget = new FileInfo(current).LinkTarget ?? new DirectoryInfo(current).LinkTarget;
             }
-            catch
+            catch (Exception ex)
             {
                 // Ignore inaccessible segments
+                ArchLensDiagnostics.Report("mcp", $"Failed to resolve symbolic link target for '{current}'.", ex);
             }
 
             if (linkTarget is not null)

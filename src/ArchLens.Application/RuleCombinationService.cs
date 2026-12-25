@@ -77,17 +77,20 @@ public static class RuleCombinationService
         string? rootNamespace) =>
         MergePresetRules([], presetTokens, rootNamespace);
 
-    public static string ValidateRulesFilePath(IRuleSetProvider provider, string rawPath)
+    public static string ValidateRulesFilePath(IRuleSetProvider provider, string rawPath, string? optionName = null)
     {
         if (provider is IConfigurableRuleSetProvider configurableProvider)
         {
-            return configurableProvider.ValidateRulesFilePath(rawPath);
+            return configurableProvider.ValidateRulesFilePath(rawPath, optionName);
         }
 
         var trimmed = rawPath.Trim();
         if (string.IsNullOrWhiteSpace(trimmed))
         {
-            throw new ArgumentException("'--rules' path cannot be empty. Pass an existing .archlens.yaml/.yml file or omit '--rules' to auto-discover.");
+            var message = string.IsNullOrWhiteSpace(optionName)
+                ? "Rules file path cannot be empty. Pass an existing .archlens.yaml/.yml file."
+                : $"'{optionName}' path cannot be empty. Pass an existing .archlens.yaml/.yml file or omit '{optionName}' to auto-discover.";
+            throw new ArgumentException(message);
         }
 
         var full = Path.GetFullPath(trimmed);

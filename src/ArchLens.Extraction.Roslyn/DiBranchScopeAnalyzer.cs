@@ -86,8 +86,9 @@ internal static class DiBranchScopeAnalyzer
         {
             return Path.GetRelativePath(rootDir, filePath).Replace('\\', '/');
         }
-        catch
+        catch (Exception ex)
         {
+            ArchLensDiagnostics.Report("di", $"Failed to compute relative path for '{filePath}' from '{rootDir}'.", ex);
             return filePath.Replace('\\', '/');
         }
     }

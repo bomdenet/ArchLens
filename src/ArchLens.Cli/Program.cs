@@ -1,4 +1,5 @@
 using ArchLens.Extraction.Roslyn;
+using ArchLens.Model;
 
 namespace ArchLens.Cli;
 
@@ -21,6 +22,7 @@ internal static class Program
         }
         catch (Exception ex)
         {
+            ArchLensDiagnostics.Report("cli", "Unhandled CLI exception.", ex);
             return ctx.HandleUnhandledException(ex);
         }
     }

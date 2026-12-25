@@ -3,7 +3,7 @@ using ArchLens.Model;
 
 namespace ArchLens.Tests;
 
-public sealed class V016EngineTests
+public sealed class DeadCodeCyclesAndDiEngineTests
 {
     private static CodeNode MakeType(
         string id,

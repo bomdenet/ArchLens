@@ -568,8 +568,9 @@ internal static class RoslynProjectDiagnostics
                 }
             }
         }
-        catch
+        catch (Exception ex)
         {
+            ArchLensDiagnostics.Report("roslyn-diagnostics", $"Failed to read declared project paths from '{resolvedTarget}'.", ex);
             return [];
         }
         return declaredPaths;
@@ -699,13 +700,15 @@ internal static class RoslynProjectDiagnostics
         }
         catch (System.Xml.XmlException ex)
         {
+            ArchLensDiagnostics.Report("roslyn-diagnostics", $"Failed to parse MSBuild document '{fullFile}' as XML.", ex);
             doc = null;
             malformed = true;
             errorMessage = $"MSB4024: The imported project file \"{fullFile}\" could not be loaded. {ex.Message} [{owningCsprojPath}]";
             return false;
         }
-        catch
+        catch (Exception ex)
         {
+            ArchLensDiagnostics.Report("roslyn-diagnostics", $"Failed to load MSBuild document '{fullFile}'.", ex);
             doc = null;
             return false;
         }
@@ -830,8 +833,9 @@ internal static class RoslynProjectDiagnostics
             }
             return RestoreAssetsState.Healthy;
         }
-        catch
+        catch (Exception ex)
         {
+            ArchLensDiagnostics.Report("roslyn-diagnostics", $"Failed to inspect restore assets for project '{projectFilePath}'.", ex);
             return RestoreAssetsState.Unknown;
         }
     }
@@ -888,9 +892,10 @@ internal static class RoslynProjectDiagnostics
                 }
             }
         }
-        catch
+        catch (Exception ex)
         {
             // Ignore unreadable XML
+            ArchLensDiagnostics.Report("roslyn-diagnostics", $"Failed to read MSBuild properties file '{propsFile}'.", ex);
         }
         return null;
     }

@@ -10,7 +10,7 @@ using ModelTypeKind = ArchLens.Model.TypeKind;
 
 namespace ArchLens.Tests;
 
-public sealed class BacklogDefectRegressionTests
+public sealed class CacheEvictionAndExternalDepsTests
 {
     [Fact]
     public void FileChangeTracker_ReusesCachedHashesWhenStampsAreUnchanged()
@@ -704,7 +704,7 @@ public sealed class BacklogDefectRegressionTests
     [Fact]
     public async Task MetadataExtractor_RecordsExternalDependenciesWithoutProjectSources()
     {
-        var assemblyPath = typeof(BacklogDefectRegressionTests).Assembly.Location;
+        var assemblyPath = typeof(CacheEvictionAndExternalDepsTests).Assembly.Location;
         var snapshot = await new ArchLens.Extraction.Metadata.MetadataCodeGraphExtractor().ExtractAsync(assemblyPath);
         Assert.NotEmpty(snapshot.Graph.ExternalDependencies);
         Assert.All(snapshot.Graph.ExternalDependencies, d =>

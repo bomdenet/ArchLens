@@ -56,6 +56,7 @@ internal static class RoslynWorkspaceProjectLoader
             }
             catch (Exception ex)
             {
+                ArchLensDiagnostics.Report("workspace-loader", $"Direct .slnx open failed for '{resolvedTarget}'; falling back to XML project discovery.", ex);
                 diagnostics.Add(new ExtractionDiagnostic(
                     ExtractionDiagnosticSeverity.Info,
                     $"Direct .slnx open fell back to XML project discovery ({ex.Message}).",
@@ -521,9 +522,10 @@ internal static class RoslynWorkspaceProjectLoader
                     return mappedByPath;
                 }
             }
-            catch
+            catch (Exception ex)
             {
                 // Ignore malformed relative path
+                ArchLensDiagnostics.Report("workspace-loader", $"Failed to resolve metadata project reference '{relRef}' from '{projDir}'.", ex);
             }
         }
         return Path.GetFileNameWithoutExtension(relRef.Replace('\\', '/'));

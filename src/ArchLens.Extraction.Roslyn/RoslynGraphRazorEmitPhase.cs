@@ -153,9 +153,10 @@ internal static class RoslynGraphRazorEmitPhase
             var parsedExisting = JsonSerializer.Deserialize<List<MethodSummaryInfo>>(rawExistingTop);
             if (parsedExisting is not null) mergedMethods.AddRange(parsedExisting);
         }
-        catch
+        catch (Exception ex)
         {
             // Ignore malformed method summary metadata
+            ArchLensDiagnostics.Report("razor", "Failed to parse existing method summary metadata.", ex);
         }
     }
 

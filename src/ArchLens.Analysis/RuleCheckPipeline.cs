@@ -109,12 +109,7 @@ internal static class RuleCheckPipeline
             }
             catch (Exception ex)
             {
-                allViolations.Add(new RuleViolation(
-                    RuleId: rule.Id,
-                    RuleName: rule.Name,
-                    Severity: RuleSeverity.Error,
-                    Message: $"Rule '{rule.Id}' failed during evaluation: {ex.Message}",
-                    Details: new Dictionary<string, string>(StringComparer.Ordinal) { ["configError"] = "true" }));
+                allViolations.Add(RuleCheckReportAssembler.CreateRuleEvaluationFailure(rule, ex));
             }
         }
     }

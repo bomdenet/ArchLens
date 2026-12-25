@@ -8,6 +8,7 @@ public static class MetadataKeys
     public const string ActivatorCtorParamTypes = "activatorCtorParamTypes";
     public const string Attributes = "attributes";
     public const string BaseTypes = "baseTypes";
+    public const string CalledByGeneratedCode = "calledByGeneratedCode";
     public const string CalledFromMemberBody = "calledFromMemberBody";
     public const string CalledFromMemberBodyBy = "calledFromMemberBodyBy";
     public const string ContainingType = "containingType";
@@ -25,12 +26,15 @@ public static class MetadataKeys
     public const string IsCompilerSynthesizedCtor = "isCompilerSynthesizedCtor";
     public const string IsDataType = "isDataType";
     public const string IsDbContext = "isDbContext";
+    public const string IsDelegateInvoke = "isDelegateInvoke";
+    public const string IsEmptyConstructor = "isEmptyConstructor";
     public const string IsEntryPointMain = "isEntryPointMain";
     public const string IsJsonSerializerContext = "isJsonSerializerContext";
     public const string IsMigration = "isMigration";
     public const string IsMinimalApiHandler = "isMinimalApiHandler";
     public const string IsOverride = "isOverride";
     public const string IsPackAsTool = "isPackAsTool";
+    public const string IsPrimaryConstructor = "isPrimaryConstructor";
     public const string IsRazorComponent = "isRazorComponent";
     public const string IsReusableLibrary = "isReusableLibrary";
     public const string IsSynthetic = "isSynthetic";
@@ -49,6 +53,9 @@ public static class MetadataKeys
     public const string PeakComplexityMethod = "peakComplexityMethod";
     public const string PeakComplexityMethodName = "peakComplexityMethodName";
     public const string ReferencedByAssemblyAttribute = "referencedByAssemblyAttribute";
+    public const string ReferencedByDebuggerDisplay = "referencedByDebuggerDisplay";
+    public const string ReferencedByRazorView = "referencedByRazorView";
+    public const string ReferencedByTests = "referencedByTests";
     public const string SyntheticKind = "syntheticKind";
     public const string TestReferencesScanned = "testReferencesScanned";
     public const string TopMethods = "topMethods";

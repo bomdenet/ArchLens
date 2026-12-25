@@ -203,9 +203,10 @@ internal static partial class RazorMetadataScanner
                     var dir = Path.GetDirectoryName(file) ?? projectDir;
                     importsByDir[dir] = RazorTextParser.ExtractUsings(text);
                 }
-                catch
+                catch (Exception ex)
                 {
                     // Ignore unreadable _Imports.razor
+                    ArchLensDiagnostics.Report("razor", $"Failed to read Razor imports file '{file}'.", ex);
                 }
             }
         }
@@ -233,8 +234,9 @@ internal static partial class RazorMetadataScanner
         {
             content = File.ReadAllText(file);
         }
-        catch
+        catch (Exception ex)
         {
+            ArchLensDiagnostics.Report("razor", $"Failed to read Razor component file '{file}'.", ex);
             return null;
         }
 

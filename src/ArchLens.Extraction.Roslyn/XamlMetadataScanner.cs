@@ -156,9 +156,10 @@ internal static partial class XamlMetadataScanner
                     classByRelPath[relToProj] = xClass;
                 }
             }
-            catch
+            catch (Exception ex)
             {
                 // Ignore malformed or non-standard XAML files
+                ArchLensDiagnostics.Report("xaml", $"Failed to load XAML file '{file}'.", ex);
             }
         }
         return parsedDocs;
@@ -819,9 +820,10 @@ internal static partial class XamlMetadataScanner
                     stack.Push(sub);
                 }
             }
-            catch
+            catch (Exception ex)
             {
                 // Ignore inaccessible directories
+                ArchLensDiagnostics.Report("xaml", $"Failed to enumerate XAML directory '{dir}'.", ex);
             }
         }
 

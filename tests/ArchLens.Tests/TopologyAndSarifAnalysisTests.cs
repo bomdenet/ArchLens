@@ -8,7 +8,7 @@ using ModelTypeKind = ArchLens.Model.TypeKind;
 
 namespace ArchLens.Tests;
 
-public sealed class V0162AnalysisTests
+public sealed class TopologyAndSarifAnalysisTests
 {
     private static CodeNode MakeType(
         string id,

@@ -1,4 +1,5 @@
 using ArchLens.Analysis;
+using ArchLens.Model;
 
 namespace ArchLens.Cli;
 
@@ -101,9 +102,10 @@ internal static class BatchCommandInspector
             if (CliRuleLoader.HasMethodScopedRule(loaded)) includeMethods = true;
             if (!ctx.Request.IncludeTests && loaded.OfType<NoDeadCodeRule>().Any()) scanTestRefs = true;
         }
-        catch
+        catch (Exception ex)
         {
             // Let subcommand execution surface the exact YAML error cleanly.
+            ArchLensDiagnostics.Report("cli", $"Failed to inspect subcommand rules file '{rulesPath}'.", ex);
         }
     }
 }

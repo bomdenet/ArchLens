@@ -228,8 +228,9 @@ internal static class SymbolDependencyExtractor
                 return null;
             });
         }
-        catch
+        catch (Exception ex)
         {
+            ArchLensDiagnostics.Report("symbol-deps", $"Failed to find nearest project directory for '{filePath}'.", ex);
             return null;
         }
     }

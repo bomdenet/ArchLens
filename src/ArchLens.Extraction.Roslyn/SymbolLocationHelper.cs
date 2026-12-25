@@ -53,8 +53,9 @@ internal static class SymbolLocationHelper
         {
             return Path.GetRelativePath(rootDir, path).Replace('\\', '/');
         }
-        catch
+        catch (Exception ex)
         {
+            ArchLensDiagnostics.Report("symbol-location", $"Failed to compute relative path for '{path}' from '{rootDir}'.", ex);
             return path.Replace('\\', '/');
         }
     }

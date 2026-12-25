@@ -489,15 +489,27 @@ public sealed class GraphSqlQueryEngine : IDisposable
         var handle = conn.Handle!;
         return timeoutCts.Token.Register(() =>
         {
-            try { raw.sqlite3_interrupt(handle); } catch { }
+            try { raw.sqlite3_interrupt(handle); }
+            catch (Exception ex)
+            {
+                ArchLensDiagnostics.Report("query", "Failed to interrupt SQLite query.", ex);
+            }
         });
     }
 
     private static void RemoveQueryGuards(SqliteConnection conn)
     {
         var handle = conn.Handle!;
-        try { raw.sqlite3_progress_handler(handle, 0, null, null); } catch { }
-        try { raw.sqlite3_set_authorizer(handle, (strdelegate_authorizer?)null, null); } catch { }
+        try { raw.sqlite3_progress_handler(handle, 0, null, null); }
+        catch (Exception ex)
+        {
+            ArchLensDiagnostics.Report("query", "Failed to remove SQLite progress handler.", ex);
+        }
+        try { raw.sqlite3_set_authorizer(handle, (strdelegate_authorizer?)null, null); }
+        catch (Exception ex)
+        {
+            ArchLensDiagnostics.Report("query", "Failed to remove SQLite authorizer.", ex);
+        }
     }
 
     private SqlQueryResult ReadQueryResult(
@@ -789,8 +801,9 @@ public sealed class GraphSqlQueryEngine : IDisposable
         {
             return ComputeCalculatorStateFingerprint(calculator);
         }
-        catch
+        catch (Exception ex)
         {
+            ArchLensDiagnostics.Report("query", "Failed to compute custom metric calculator state fingerprint.", ex);
             return $"<unreadable:{calculator.GetType().FullName}>";
         }
     }
@@ -805,8 +818,9 @@ public sealed class GraphSqlQueryEngine : IDisposable
                 .Append('@')
                 .Append(type.Assembly.ManifestModule.ModuleVersionId);
         }
-        catch
+        catch (Exception ex)
         {
+            ArchLensDiagnostics.Report("query", "Failed to read calculator assembly identity.", ex);
             sb.Append(type.Assembly.FullName);
         }
 
@@ -826,8 +840,9 @@ public sealed class GraphSqlQueryEngine : IDisposable
             {
                 value = field.GetValue(calculator);
             }
-            catch
+            catch (Exception ex)
             {
+                ArchLensDiagnostics.Report("query", "Failed to read calculator field value.", ex);
                 value = "<unreadable>";
             }
 
@@ -840,8 +855,9 @@ public sealed class GraphSqlQueryEngine : IDisposable
             {
                 AppendStableValue(sb, value, depth: 0, new HashSet<object>(ReferenceEqualityComparer.Instance));
             }
-            catch
+            catch (Exception ex)
             {
+                ArchLensDiagnostics.Report("query", "Failed to format calculator field value.", ex);
                 sb.Append("<unreadable>");
             }
         }
@@ -1062,8 +1078,9 @@ public sealed class GraphSqlQueryEngine : IDisposable
             {
                 fieldValue = field.GetValue(value);
             }
-            catch
+            catch (Exception ex)
             {
+                ArchLensDiagnostics.Report("query", "Failed to read nested field value.", ex);
                 fieldValue = "<unreadable>";
             }
             if (!first)
@@ -1131,8 +1148,9 @@ public sealed class GraphSqlQueryEngine : IDisposable
                 AppendStableValue(sb, field.GetValue(value), depth + 1, seen);
             }
         }
-        catch
+        catch (Exception ex)
         {
+            ArchLensDiagnostics.Report("query", "Failed to read comparer identity.", ex);
             sb.Append("|comparer=<unreadable>");
         }
     }

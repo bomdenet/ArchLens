@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using ArchLens.Analysis;
+using ArchLens.Model;
 using ModelContextProtocol.Server;
 
 namespace ArchLens.Mcp;
@@ -188,9 +189,10 @@ public static class ArchLensPrompts
                     return true;
                 }
             }
-            catch
+            catch (Exception ex)
             {
                 // Ignore inaccessible directories
+                ArchLensDiagnostics.Report("mcp", $"Failed to inspect directory '{trimmed}' for binary targets.", ex);
             }
         }
 

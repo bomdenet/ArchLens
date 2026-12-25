@@ -168,9 +168,10 @@ internal sealed class RoslynWarmSessionCache
                 session.LastAccessUtcTicks = _timeProvider.GetUtcNow().UtcTicks;
             }
         }
-        catch
+        catch (Exception ex)
         {
             // Warm-session access refresh is best-effort.
+            ArchLensDiagnostics.Report("roslyn", $"Failed to refresh warm-session access timestamp for '{targetPath}'.", ex);
         }
     }
 
@@ -504,14 +505,14 @@ internal static class RoslynIncrementalGraphHelper
             var hasCrossProjectKeys =
                 node.Metadata.ContainsKey(MetadataKeys.ReferencedByAssemblyAttribute) ||
                 node.Metadata.ContainsKey(MetadataKeys.IsMinimalApiHandler) ||
-                node.Metadata.ContainsKey("calledByGeneratedCode") ||
+                node.Metadata.ContainsKey(MetadataKeys.CalledByGeneratedCode) ||
                 node.Metadata.ContainsKey(MetadataKeys.CalledFromMemberBodyBy);
             if (!hasCrossProjectKeys) continue;
 
             var updated = new Dictionary<string, string>(node.Metadata, StringComparer.Ordinal);
             StripProvenanceFlag(updated, MetadataKeys.ReferencedByAssemblyAttribute, "referencedByAssemblyAttributeBy", dirtyProjectNames);
             StripProvenanceFlag(updated, MetadataKeys.IsMinimalApiHandler, "isMinimalApiHandlerBy", dirtyProjectNames);
-            StripProvenanceFlag(updated, "calledByGeneratedCode", "calledByGeneratedCodeBy", dirtyProjectNames);
+            StripProvenanceFlag(updated, MetadataKeys.CalledByGeneratedCode, "calledByGeneratedCodeBy", dirtyProjectNames);
             UpdateCallerProvenance(updated, node, preservedNodeIds);
             preservedNodes[i] = node with { Metadata = updated };
         }
@@ -967,7 +968,7 @@ internal static class RoslynIncrementalExtractionPipeline
             return previousSnapshot;
         }
 
-        var warmResult = await TryExtractFromWarmSessionAsync(
+        var warmResult = await RoslynIncrementalWarmSessionHelper.TryExtractAsync(
             resolvedTarget, rootDir, previousSnapshot, warmCache, changedFilePaths, dirtyProjectNames, options, cancellationToken);
         if (warmResult is not null)
         {
@@ -979,11 +980,14 @@ internal static class RoslynIncrementalExtractionPipeline
             return await RoslynFullExtractionPipeline.ExtractAsync(targetPath, options, warmCache, cancellationToken);
         }
 
-        return await TryExtractFallbackAsync(
+        return await RoslynIncrementalFallbackHelper.TryExtractAsync(
             targetPath, resolvedTarget, rootDir, previousSnapshot, dirtyProjectNames, options, warmCache, cancellationToken);
     }
+}
 
-    private static async Task<ArchitectureSnapshot?> TryExtractFromWarmSessionAsync(
+internal static class RoslynIncrementalWarmSessionHelper
+{
+    internal static async Task<ArchitectureSnapshot?> TryExtractAsync(
         string resolvedTarget,
         string rootDir,
         ArchitectureSnapshot previousSnapshot,
@@ -1008,8 +1012,11 @@ internal static class RoslynIncrementalExtractionPipeline
             warmSession.Release();
         }
     }
+}
 
-    private static async Task<ArchitectureSnapshot> TryExtractFallbackAsync(
+internal static class RoslynIncrementalFallbackHelper
+{
+    internal static async Task<ArchitectureSnapshot> TryExtractAsync(
         string targetPath,
         string resolvedTarget,
         string rootDir,
@@ -1031,7 +1038,7 @@ internal static class RoslynIncrementalExtractionPipeline
         var workspaces = new List<MSBuildWorkspace>();
         try
         {
-            return await TryExtractFallbackWithWorkspacesAsync(
+            return await TryExtractWithWorkspacesAsync(
                 targetPath, resolvedTarget, rootDir, previousSnapshot, state, dirtyProjectNames,
                 dirtyCsprojPaths, diagnostics, workspaces, options, warmCache, cancellationToken);
         }
@@ -1044,7 +1051,7 @@ internal static class RoslynIncrementalExtractionPipeline
         }
     }
 
-    private static async Task<ArchitectureSnapshot> TryExtractFallbackWithWorkspacesAsync(
+    private static async Task<ArchitectureSnapshot> TryExtractWithWorkspacesAsync(
         string targetPath,
         string resolvedTarget,
         string rootDir,
@@ -1081,12 +1088,9 @@ internal static class RoslynIncrementalExtractionPipeline
             accumulation, compiledDirty, projectMetaByPath, dirtyTestProjects, dirtyTestSupportProjects,
             options, rootDir, knownTypeIds, knownMethodIds, diagnostics, cancellationToken);
 
-        var incrementalLoadStatus = RoslynProjectDiagnostics.BuildIncrementalLoadStatus(
-            previousSnapshot.Graph.LoadStatus, selectedDirty, compiledDirty, diagnostics, accumulation.Projects, projectMetaByPath);
-        var mergedDiagnostics = RoslynProjectDiagnostics.MergeIncrementalDiagnostics(
-            previousSnapshot.Graph.Diagnostics, dirtyProjectNames, diagnostics);
-        return RoslynGraphFinalizer.BuildIncrementalSnapshot(
-            resolvedTarget, rootDir, previousSnapshot, options, accumulation, incrementalLoadStatus, mergedDiagnostics);
+        return RoslynIncrementalSnapshotFinalizer.BuildSnapshot(
+            resolvedTarget, rootDir, previousSnapshot, dirtyProjectNames, options,
+            selectedDirty, compiledDirty, projectMetaByPath, accumulation, diagnostics);
     }
 
     private static List<ExtractionDiagnostic> CreateIncrementalDiagnostics(
@@ -1100,6 +1104,29 @@ internal static class RoslynIncrementalExtractionPipeline
                 $"Incremental re-extraction of {dirtyProjectNames.Count}/{totalProjectCount} project(s): {string.Join(", ", dirtyProjectNames.OrderBy(x => x, StringComparer.Ordinal))}.",
                 "IncrementalExtraction")
         ];
+    }
+}
+
+internal static class RoslynIncrementalSnapshotFinalizer
+{
+    internal static ArchitectureSnapshot BuildSnapshot(
+        string resolvedTarget,
+        string rootDir,
+        ArchitectureSnapshot previousSnapshot,
+        HashSet<string> dirtyProjectNames,
+        ExtractionOptions options,
+        IReadOnlyList<SelectedProject> selectedDirty,
+        List<CompiledProject> compiledDirty,
+        Dictionary<string, CsprojMetadata> projectMetaByPath,
+        RoslynGraphAccumulation accumulation,
+        List<ExtractionDiagnostic> diagnostics)
+    {
+        var incrementalLoadStatus = RoslynProjectDiagnostics.BuildIncrementalLoadStatus(
+            previousSnapshot.Graph.LoadStatus, selectedDirty, compiledDirty, diagnostics, accumulation.Projects, projectMetaByPath);
+        var mergedDiagnostics = RoslynProjectDiagnostics.MergeIncrementalDiagnostics(
+            previousSnapshot.Graph.Diagnostics, dirtyProjectNames, diagnostics);
+        return RoslynGraphFinalizer.BuildIncrementalSnapshot(
+            resolvedTarget, rootDir, previousSnapshot, options, accumulation, incrementalLoadStatus, mergedDiagnostics);
     }
 }
 

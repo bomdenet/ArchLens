@@ -38,9 +38,10 @@ internal static class RoslynGraphIndexPhase
                     var fullPreserved = ResolveProjectFullPath(preservedProj.FilePath, state.RootDir);
                     state.CompiledNameByFullPath[fullPreserved] = preservedProj.Name;
                 }
-                catch
+                catch (Exception ex)
                 {
                     // Ignore malformed path
+                    ArchLensDiagnostics.Report("roslyn-index", $"Failed to resolve preserved project path '{preservedProj.FilePath}'.", ex);
                 }
             }
         }
@@ -102,9 +103,10 @@ internal static class RoslynGraphIndexPhase
                     state.ProjectNameByAssemblyName.TryAdd(preservedMeta.AssemblyName, preservedProj.Name);
                 }
             }
-            catch
+            catch (Exception ex)
             {
                 // Ignore malformed path
+                ArchLensDiagnostics.Report("roslyn-index", $"Failed to seed assembly name mapping from '{preservedProj.FilePath}'.", ex);
             }
         }
     }

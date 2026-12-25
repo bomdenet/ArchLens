@@ -505,11 +505,11 @@ internal static class MetadataGraphSnapshotBuilder
         }
         if (context.RazorViewReferencedTypes.Contains(typeId))
         {
-            ensureMeta()["referencedByRazorView"] = "true";
+            ensureMeta()[MetadataKeys.ReferencedByRazorView] = "true";
         }
         if (context.GeneratedCodeReferencedTypes.Contains(typeId))
         {
-            ensureMeta()["calledByGeneratedCode"] = "true";
+            ensureMeta()[MetadataKeys.CalledByGeneratedCode] = "true";
         }
     }
 
@@ -832,7 +832,10 @@ internal static class MetadataAssemblyExtractor
                     MetadataEdgeRecorder.RecordFormattedTypeWithGenericArgs(ownerId, pt, DependencyKind.TypeReference, null, ctx);
                 }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                ArchLensDiagnostics.Report("il-metadata", $"Failed to decode method signature while hoisting Blazor references for '{ownerId}'.", ex);
+            }
 
             if (md.RelativeVirtualAddress == 0) continue;
             try
@@ -844,7 +847,10 @@ internal static class MetadataAssemblyExtractor
                     MetadataTokenResolver.ResolveAndRecordIlToken(reader, ownerId, token, depKind, null, ctx);
                 }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                ArchLensDiagnostics.Report("il-metadata", $"Failed to analyze method IL while hoisting Blazor references for '{ownerId}'.", ex);
+            }
         }
     }
 
@@ -881,7 +887,10 @@ internal static class MetadataAssemblyExtractor
             {
                 RecordTypeRef(reader.GetFieldDefinition(fh).DecodeSignature(provider, null));
             }
-            catch { }
+            catch (Exception ex)
+            {
+                ArchLensDiagnostics.Report("il-metadata", "Failed to decode field signature while collecting referenced types from skipped type.", ex);
+            }
         }
 
         foreach (var mh in td.GetMethods())
@@ -893,7 +902,10 @@ internal static class MetadataAssemblyExtractor
                 RecordTypeRef(sig.ReturnType);
                 foreach (var pt in sig.ParameterTypes) RecordTypeRef(pt);
             }
-            catch { }
+            catch (Exception ex)
+            {
+                ArchLensDiagnostics.Report("il-metadata", "Failed to decode method signature while collecting referenced types from skipped type.", ex);
+            }
 
             if (md.RelativeVirtualAddress == 0) continue;
             try
@@ -905,7 +917,10 @@ internal static class MetadataAssemblyExtractor
                     MetadataTokenResolver.RecordIlTokenTypeReference(reader, token, RecordTypeRef);
                 }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                ArchLensDiagnostics.Report("il-metadata", "Failed to analyze method IL while collecting referenced types from skipped type.", ex);
+            }
         }
     }
 }

@@ -160,8 +160,9 @@ public sealed class MetricsEngine
                         .ToList();
                 }
             }
-            catch (JsonException)
+            catch (JsonException ex)
             {
+                ArchLensDiagnostics.Report("metrics", "Failed to parse top methods metadata.", ex);
                 // Ignore malformed metadata and return empty summary list.
             }
         }
@@ -249,8 +250,9 @@ public sealed class MetricsEngine
                 .ThenBy(c => c[0], StringComparer.Ordinal)
                 .ToList();
         }
-        catch (JsonException)
+        catch (JsonException ex)
         {
+            ArchLensDiagnostics.Report("metrics", "Failed to parse LCOM4 cluster metadata.", ex);
             // Fall through to graph clustering fallback on malformed JSON metadata.
             return [];
         }
@@ -527,8 +529,9 @@ public sealed class MetricsEngine
                     output[calc.MetricName] = values;
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                ArchLensDiagnostics.Report("metrics", $"Custom metric calculator '{calc.MetricName}' failed.", ex);
                 // Isolate faulty custom metric calculators so remaining built-in & plugin metrics succeed.
             }
         }

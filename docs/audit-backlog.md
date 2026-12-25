@@ -36,11 +36,8 @@ Other oversized single-file modules worth splitting further if desired (all now 
 - Consequently, `ArchLens.Extraction.Roslyn` pulled in `Microsoft.Data.Sqlite`, and callers could not use session management, caching, or git-worktree baselines with the IL backend without referencing Roslyn/MSBuild.
 
 ### 2.2 Stringly-Typed Contract in `CodeNode.Metadata`
-- Although [architecture.md](architecture.md) describes `CodeNode.Metadata` as extractor-specific optional metadata, ~40 magic string keys (`isRazorComponent`, `isCompilerSynthesizedCtor`, `topMethods`, `lcom4Clusters`, `diWiringServices`, `ctorParamTypes`, `calledFromMemberBodyBy`, `declarationSpans`, etc.) form a critical, untyped contract between `Extraction.*` and `Analysis`.
-- Symptoms of drift already exist:
-  - `MetricsEngine.CalculateTypeMetrics` checks **two** keys for the same concept (`"peakComplexityMethod"` and `"peakComplexityMethodName"`).
-  - `MetricsEngine.GetTypeMethodSummaries` deserializes a JSON array stuffed into `Metadata["topMethods"]`.
-- **Fix:** Promote stable semantic flags and payloads into typed properties or nested semantic records on `CodeNode`, and centralize any remaining metadata keys in a shared constants class in `ArchLens.Model`.
+- **Partially resolved:** All extractor-to-analysis metadata keys are now centralized in `ArchLens.Model.MetadataKeys` (0 stray string literals remain in `Metadata[...]` / `HasMetadataFlag(...)` / `GetMetadataValue(...)` calls under `src/`).
+- **Still open (optional future improvement):** promote stable semantic flags/payloads (`topMethods`, `lcom4Clusters`, `diWiringServices`, `ctorParamTypes`, `declarationSpans`, etc.) into typed properties or nested records on `CodeNode`.
 
 ### 2.3 Missing Application Layer (Duplication Between CLI and MCP)
 - **Completed in `0.21.0`:** Added `ArchLens.Application` with shared plugin-host, rule-combination, and rule-fingerprint services reused by CLI and MCP; `.archlens.yaml` now enforces `ARCH-012` / `ARCH-013` so `ArchLens.Application` stays independent of extraction, query, and transport adapters.
@@ -64,8 +61,7 @@ Other oversized single-file modules worth splitting further if desired (all now 
 ## 3. Performance, Memory, and Reliability Defects
 
 ### 3.1 Full-Repository SHA-256 Re-Hashing on Every MCP Call (`FileChangeTracker`)
-- **Partially fixed in `5b946e5`:** `FileChangeTracker.ConsumeChangedFiles()` now reuses cached content hashes when file `LastWriteTimeUtc` and `Length` are unchanged, only re-hashing watcher-dirty paths or files whose metadata changed.
-- **Still present:** each cache lookup still performs a full directory metadata scan (`ScanAllFiles()`) to compare stamps; there is no fast path that skips the scan entirely when `FileSystemWatcher` is healthy and its dirty set is empty.
+- **Fixed in `5b946e5` (metadata scan retained intentionally):** `FileChangeTracker.ConsumeChangedFiles()` reuses cached content hashes when file `LastWriteTimeUtc` and `Length` are unchanged, only re-hashing watcher-dirty paths or files whose metadata changed. The lightweight directory metadata scan (`ScanAllFiles()`) is intentionally retained because `extraFiles` outside watched roots and missed OS watcher events on container/network filesystems would otherwise cause stale cache hits.
 
 ### 3.2 Unbounded Memory & Handle Growth in Long-Lived MCP Processes
 - **Fixed in `5b946e5`:** `WorkspaceSessionManager` now bounds cached sessions with LRU/TTL eviction (`DefaultMaxCachedSessions = 8`, 30-minute idle timeout), bounds implicit baseline snapshots (`MaxImplicitBaselineSnapshots = 64`), uses ref-counted per-key locks that dispose semaphores, and disposes trackers and lock containers in `Dispose()`. `RoslynCodeGraphExtractor` bounds warm sessions with LRU/TTL eviction (`DefaultMaxWarmSessions = 4`, 30-minute idle timeout) and releases them in `Dispose()`.
@@ -77,12 +73,10 @@ Other oversized single-file modules worth splitting further if desired (all now 
 - **Fixed in `5b946e5`:** `GraphSqlQueryEngine` caches in-memory SQLite projections keyed by `CodeGraph` instance reference plus custom-metric fingerprint, with an LRU cap (`DefaultMaxCachedProjections = 2`), ref-counted projection disposal, and `Dispose()` cleanup. Empty/schema-only graphs bypass the cache so cheap projections do not evict warmed workspace projections.
 
 ### 3.5 Widespread Silent Exception Swallowing
-- **Completed in `0.23.0`:** Added the opt-in `ArchLensDiagnostics` sink and wired it into the top 6 runtime/extraction files (`SqliteGraphCache`, `FileChangeTracker`, `WorkspaceSessionManager`, `GitWorktreeBaselineExtractor`, `AnalyzerReferenceResolver`, and `MetadataAssemblyDiscovery`), excluding trivial dispose catches and intentional cancellation/rethrow paths.
-- **Still open:** broad `catch` / `catch (Exception)` blocks remain in other files under `src/` (for example `MetadataCodeGraphExtractor.cs` and `RoslynCodeGraphExtractor.cs`); migrate them incrementally to the same diagnostic sink without changing fallback semantics.
-- Over 100 broad `catch` / `catch (Exception)` blocks existed under `src/` before `0.23.0`; failures in cache persistence, PDB reading, watcher initialization, or metadata parsing no longer disappear silently in the six covered files.
+- **Completed in `0.23.0`–`0.23.1`:** Added the opt-in `ArchLensDiagnostics` sink and wired it into all meaningful best-effort fallback `catch` blocks across `src/` (`235` total `catch` blocks; the only unreported catches remaining are trivial `Dispose()`, `StandardInput.Close()`, `Kill()`, `WaitAsync`, the `ArchLensDiagnostics` listener guard, rethrow/cancellation guards, and MCP protocol error responses that return formatted errors directly).
 
 ### 3.6 Hand-Rolled CLI Argument Parser
-- [`src/ArchLens.Cli/CliOptions.cs`](../src/ArchLens.Cli/CliOptions.cs) (938 lines) manually parses tokens against `BooleanFlags`/`ValueFlags` sets and hand-written help text instead of using `System.CommandLine` or `Spectre.Console.Cli`.
+- [`src/ArchLens.Cli/CliOptions.cs`](../src/ArchLens.Cli/CliOptions.cs) (938 lines) manually parses tokens against `BooleanFlags`/`ValueFlags` sets and hand-written help text instead of using `System.CommandLine` or `Spectre.Console.Cli`. *(All methods are already below `CC <= 15` and acyclic.)*
 
 ---
 
@@ -90,7 +84,7 @@ Other oversized single-file modules worth splitting further if desired (all now 
 
 - **Chronological regression dumps instead of feature-oriented test suites:**
   - **Completed in `0.19.3`:** Split the 7,286-line `EvaluationFixesTests.cs` into 6 domain files (`EvaluationAuditAndParityTests`, `EvaluationCoreTests`, `EvaluationCycles1To12Tests`, `EvaluationCycles13To18Tests`, `EvaluationCycles19To23AndFeedbackTests`, `EvaluationRegressionRoundsTests`) plus shared `EvaluationTestHelpers.cs`.
-  - **Still open:** most other test files are still named after release versions or audits (`V016*`, `V0161*`, `V0162*`, `V0163*`, `V0164*`, `AuditV0153RegressionTests`, `DefectFixRegressionTests`, `Milestone1..4Tests`) instead of domain areas (`DeadCodeTests`, `DiAnalysisTests`, `CycleDetectorTests`, `RazorScannerTests`, `CachingTests`).
+  - **Completed in `0.23.1`:** Renamed all 20 remaining version/milestone/audit test files (`V016*`, `Milestone1..4Tests`, `AuditV0153RegressionTests`, `DefectFixRegressionTests`, `BacklogDefectRegressionTests`) to descriptive domain-oriented names (`McpToolsTests`, `CliCommandsTests`, `RoslynAndIlExtractionTests`, `CacheEvictionAndExternalDepsTests`, `PluginsSqlPresetsAndExportTests`, etc.) while preserving all 253 test cases.
   - **Still open:** many tests spin up full `MSBuildWorkspace` instances in temp directories, slowing down the test loop.
 - **Project/build configuration hygiene (addressed in `5b946e5` except where noted):**
   - Duplicated `<TargetFramework>`, `<ImplicitUsings>`, and `<Nullable>` properties were removed from individual `.csproj` files; they remain centralized in [`Directory.Build.props`](../Directory.Build.props).

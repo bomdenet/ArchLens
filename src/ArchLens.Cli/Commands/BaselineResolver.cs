@@ -128,9 +128,10 @@ internal static class BaselineResolver
                 var effRootNs = !string.IsNullOrWhiteSpace(rootNsOpt) ? rootNsOpt : yamlRootNs;
                 return (RuleFingerprintService.ComputeConfigurationFingerprint(fileFp, mergedPresets, effRootNs), CliRuleLoader.HasMethodScopedRule(rules));
             }
-            catch
+            catch (Exception ex)
             {
                 // Keep baseline capture resilient even if an unrelated config YAML is incomplete.
+                ArchLensDiagnostics.Report("cli", $"Failed to compute rule fingerprint from discovered config '{discovered}'.", ex);
             }
         }
 

@@ -54,8 +54,9 @@ public static class GitRefRuleFingerprintResolver
         {
             throw;
         }
-        catch
+        catch (Exception ex)
         {
+            ArchLensDiagnostics.Report("rules-git", "Failed to resolve rule configuration fingerprint from git ref.", ex);
             return null;
         }
     }
@@ -207,7 +208,11 @@ public static class GitRefRuleFingerprintResolver
         }
         finally
         {
-            try { if (File.Exists(tempFile)) File.Delete(tempFile); } catch { }
+            try { if (File.Exists(tempFile)) File.Delete(tempFile); }
+            catch (Exception ex)
+            {
+                ArchLensDiagnostics.Report("rules-git", "Failed to delete temporary rules file.", ex);
+            }
         }
     }
 
@@ -233,7 +238,11 @@ public static class GitRefRuleFingerprintResolver
         using var proc = Process.Start(psi);
         if (proc is null) return (-1, string.Empty);
 
-        try { proc.StandardInput.Close(); } catch { }
+        try { proc.StandardInput.Close(); }
+        catch (Exception ex)
+        {
+            ArchLensDiagnostics.Report("rules-git", "Failed to close git helper standard input.", ex);
+        }
 
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeoutCts.CancelAfter(GitHelperTimeout);
@@ -249,8 +258,16 @@ public static class GitRefRuleFingerprintResolver
         }
         catch (OperationCanceledException)
         {
-            try { proc.Kill(entireProcessTree: true); } catch { }
-            try { await Task.WhenAll(stdoutTask, stderrTask).WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false); } catch { }
+            try { proc.Kill(entireProcessTree: true); }
+            catch (Exception ex)
+            {
+                ArchLensDiagnostics.Report("rules-git", "Failed to kill git helper process.", ex);
+            }
+            try { await Task.WhenAll(stdoutTask, stderrTask).WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false); }
+            catch (Exception ex)
+            {
+                ArchLensDiagnostics.Report("rules-git", "Failed to drain git helper output.", ex);
+            }
             if (cancellationToken.IsCancellationRequested) throw;
             return (-1, string.Empty);
         }

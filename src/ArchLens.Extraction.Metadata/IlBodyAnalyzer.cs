@@ -442,8 +442,9 @@ internal static class IlBodyAnalyzer
             if (string.Equals(name, "<>w__disposeMode", StringComparison.Ordinal)) return 2;
             return 0;
         }
-        catch
+        catch (Exception ex)
         {
+            ArchLensDiagnostics.Report("il-metadata", "Failed to classify state machine control field token.", ex);
             return 0;
         }
     }
@@ -539,8 +540,9 @@ internal static class IlBodyAnalyzer
                 _ => null
             };
         }
-        catch
+        catch (Exception ex)
         {
+            ArchLensDiagnostics.Report("il-metadata", $"Failed to read method name for token '{token.Kind}'.", ex);
             return null;
         }
     }
@@ -755,9 +757,10 @@ internal static class IlBodyAnalyzer
                 return $"{memberName}({string.Join(",", sig.ParameterTypes)})";
             }
         }
-        catch
+        catch (Exception ex)
         {
             // Fall back to bare name on unreadable signature
+            ArchLensDiagnostics.Report("il-metadata", $"Failed to decode signature while formatting local method key for '{memberName}'.", ex);
         }
         return memberName;
     }

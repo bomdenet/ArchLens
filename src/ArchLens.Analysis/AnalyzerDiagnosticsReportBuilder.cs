@@ -342,8 +342,9 @@ internal static class AnalyzerDiagnosticsReportBuilder
             var rel = Path.GetRelativePath(rootPath, Path.GetFullPath(filterPattern)).Replace('\\', '/');
             return rel.StartsWith("..", StringComparison.Ordinal) ? null : rel;
         }
-        catch
+        catch (Exception ex)
         {
+            ArchLensDiagnostics.Report("analyzers", "Failed to normalize analyzer filter path.", ex);
             return null;
         }
     }

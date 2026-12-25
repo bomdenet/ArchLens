@@ -834,11 +834,11 @@ internal static class RoslynTypeGraphExtractor
         if (isReusableLibrary) methodMeta[MetadataKeys.IsReusableLibrary] = "true";
         if (isDelegateInvoke)
         {
-            methodMeta["isDelegateInvoke"] = "true";
+            methodMeta[MetadataKeys.IsDelegateInvoke] = "true";
         }
         if (debuggerDisplayMethods.Contains(impl.Name))
         {
-            methodMeta["referencedByDebuggerDisplay"] = "true";
+            methodMeta[MetadataKeys.ReferencedByDebuggerDisplay] = "true";
         }
 
         var mAttrs = RoslynSymbolMetadataHelper.FormatAttributes(impl);
@@ -973,7 +973,7 @@ internal static class RoslynTypeGraphExtractor
         }
         if (impl.DeclaringSyntaxReferences.Any(r => r.GetSyntax() is Microsoft.CodeAnalysis.CSharp.Syntax.TypeDeclarationSyntax))
         {
-            methodMeta["isPrimaryConstructor"] = "true";
+            methodMeta[MetadataKeys.IsPrimaryConstructor] = "true";
             return;
         }
         if (impl.Parameters.Length != 0)
@@ -983,7 +983,7 @@ internal static class RoslynTypeGraphExtractor
         if (impl.DeclaringSyntaxReferences.Any(r =>
                 r.GetSyntax() is Microsoft.CodeAnalysis.CSharp.Syntax.ConstructorDeclarationSyntax { Body.Statements.Count: 0, ExpressionBody: null }))
         {
-            methodMeta["isEmptyConstructor"] = "true";
+            methodMeta[MetadataKeys.IsEmptyConstructor] = "true";
         }
     }
 

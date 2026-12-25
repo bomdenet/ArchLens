@@ -59,7 +59,10 @@ internal static class MetadataTokenResolver
                         var fType = fd.DecodeSignature(new SignatureTypeProvider(), null);
                         MetadataEdgeRecorder.RecordFormattedTypeWithGenericArgs(sourceTypeId, fType, DependencyKind.TypeReference, location, ctx);
                     }
-                    catch { }
+                    catch (Exception ex)
+                    {
+                        ArchLensDiagnostics.Report("il-metadata", $"Failed to decode field signature for token in source type '{sourceTypeId}'.", ex);
+                    }
                     break;
                 }
 
@@ -84,9 +87,10 @@ internal static class MetadataTokenResolver
                 }
             }
         }
-        catch
+        catch (Exception ex)
         {
             // Ignore unresolvable token edge cases
+            ArchLensDiagnostics.Report("il-metadata", $"Failed to resolve IL token edge case from source type '{sourceTypeId}'.", ex);
         }
     }
 
@@ -137,8 +141,9 @@ internal static class MetadataTokenResolver
                     return null;
             }
         }
-        catch
+        catch (Exception ex)
         {
+            ArchLensDiagnostics.Report("il-metadata", $"Failed to resolve IL token to known method id for handle kind '{token.Kind}'.", ex);
             return null;
         }
     }
@@ -193,8 +198,9 @@ internal static class MetadataTokenResolver
             paramCount = sig.ParameterTypes.Length;
             return $"{ownerTypeId}.{displayName}{genSuffix}({string.Join(", ", sig.ParameterTypes)})";
         }
-        catch
+        catch (Exception ex)
         {
+            ArchLensDiagnostics.Report("il-metadata", $"Failed to decode method signature while formatting method id for '{ownerTypeId}.{displayName}'.", ex);
             paramCount = 0;
             return $"{ownerTypeId}.{displayName}{genSuffix}()";
         }

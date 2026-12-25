@@ -7,7 +7,7 @@ using ArchLens.Runtime;
 
 namespace ArchLens.Tests;
 
-public sealed class Milestone3Tests
+public sealed class MetadataIlAndSessionCacheTests
 {
     [Fact]
     public async Task MetadataIlExtractor_ExtractsCompiledAssembliesWithPdbLocationsMethodGraphAndZeroRuleErrors()

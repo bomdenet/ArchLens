@@ -33,7 +33,10 @@ internal static class MetadataCompilerGeneratedFolder
                 var plus = typeName.LastIndexOf('+');
                 return plus >= 0 ? typeName[(plus + 1)..] : typeName;
             }
-            catch { }
+            catch (Exception ex)
+            {
+                ArchLensDiagnostics.Report("il-metadata", "Failed to decode state machine type name from custom attribute metadata.", ex);
+            }
         }
         return null;
     }
@@ -141,9 +144,10 @@ internal static class MetadataCompilerGeneratedFolder
             RecordIlReferences(asm, ownerTypeId, ilResult.References, loc ?? stats.PrimaryLocation, ctx);
             AccumulateIlContribution(contrib, ilResult);
         }
-        catch
+        catch (Exception ex)
         {
             // Skip unreadable IL body
+            ArchLensDiagnostics.Report("il-metadata", $"Failed to analyze compiler-generated method body for type '{ownerTypeId}'.", ex);
         }
     }
 
@@ -298,9 +302,10 @@ internal static class MetadataCompilerGeneratedFolder
                 ilResult, isAttributedStateMachine, effectiveOrigin, helperName,
                 byStateMachineType, byOriginMethod, stats, loc, lines);
         }
-        catch
+        catch (Exception ex)
         {
             // Skip unreadable IL body
+            ArchLensDiagnostics.Report("il-metadata", $"Failed to analyze nested helper method '{helperName}' for type '{ownerTypeId}'.", ex);
         }
     }
 

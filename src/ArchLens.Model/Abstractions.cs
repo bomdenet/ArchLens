@@ -82,12 +82,18 @@ public interface IConfigurableRuleSetProvider : IRuleSetProvider
 
     bool HasPolicyMetadata(string path);
 
-    string ValidateRulesFilePath(string rawPath)
+    string ValidateRulesFilePath(string rawPath) =>
+        ValidateRulesFilePath(rawPath, optionName: null);
+
+    string ValidateRulesFilePath(string rawPath, string? optionName)
     {
         var trimmed = rawPath.Trim();
         if (string.IsNullOrWhiteSpace(trimmed))
         {
-            throw new ArgumentException("'--rules' path cannot be empty. Pass an existing .archlens.yaml/.yml file or omit '--rules' to auto-discover.");
+            var message = string.IsNullOrWhiteSpace(optionName)
+                ? "Rules file path cannot be empty. Pass an existing .archlens.yaml/.yml file."
+                : $"'{optionName}' path cannot be empty. Pass an existing .archlens.yaml/.yml file or omit '{optionName}' to auto-discover.";
+            throw new ArgumentException(message);
         }
 
         var full = Path.GetFullPath(trimmed);

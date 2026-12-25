@@ -9,7 +9,7 @@ using ModelTypeKind = ArchLens.Model.TypeKind;
 
 namespace ArchLens.Tests;
 
-public sealed class Milestone1Tests
+public sealed class ComplexityLcom4AndIncrementalTests
 {
     [Fact]
     public void CognitiveComplexity_ComputesNestingSwitchBooleanAndRecursionAccurately()

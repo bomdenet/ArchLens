@@ -73,8 +73,9 @@ internal static class CsprojMetadataReader
                 isPackable, generatePackageOnBuild, packageId, packageTags, isBuildAutomationProject,
                 packAsTool, localGeneratePackageOnBuild, localIsPackable);
         }
-        catch
+        catch (Exception ex)
         {
+            ArchLensDiagnostics.Report("csproj", $"Failed to read project metadata from '{csprojPath}'.", ex);
             return new CsprojMetadata(null, [], [], [], null, false, null);
         }
     }
@@ -121,9 +122,10 @@ internal static class CsprojMetadataReader
                     break;
                 }
             }
-            catch
+            catch (Exception ex)
             {
                 // Ignore unreadable props file
+                ArchLensDiagnostics.Report("csproj", $"Failed to read ancestor props file '{propsPath}' for target framework inheritance.", ex);
             }
         }
         return tfms;
@@ -263,8 +265,9 @@ internal static class CsprojMetadataReader
             document = XDocument.Load(path);
             return true;
         }
-        catch
+        catch (Exception ex)
         {
+            ArchLensDiagnostics.Report("csproj", $"Failed to load project XML '{path}'.", ex);
             document = null;
             return false;
         }
@@ -285,8 +288,9 @@ internal static class CsprojMetadataReader
                     break;
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                ArchLensDiagnostics.Report("csproj", $"Failed to read ancestor build props '{propsPath}' while checking GetPathOfFileAbove.", ex);
                 break;
             }
         }
@@ -312,8 +316,9 @@ internal static class CsprojMetadataReader
             {
                 doc = XDocument.Load(fullPath);
             }
-            catch
+            catch (Exception ex)
             {
+                ArchLensDiagnostics.Report("csproj", $"Failed to load project XML '{fullPath}'.", ex);
                 return;
             }
 
@@ -518,9 +523,10 @@ internal static class CsprojMetadataReader
                 }
             }
         }
-        catch
+        catch (Exception ex)
         {
             // Ignore unreadable .editorconfig
+            ArchLensDiagnostics.Report("csproj", $"Failed to inspect .editorconfig '{editorConfigPath}'.", ex);
         }
         return false;
     }
@@ -549,9 +555,10 @@ internal static class CsprojMetadataReader
                 CollectLinkedCompileElement(el, csprojDir, normProjDir, cmp, externalFiles, externalDirs);
             }
         }
-        catch
+        catch (Exception ex)
         {
             // Ignore malformed csproj
+            ArchLensDiagnostics.Report("csproj", $"Failed to read linked compile paths from '{csprojPath}'.", ex);
         }
 
         return (externalFiles, externalDirs);
@@ -1403,8 +1410,9 @@ internal static class CsprojMetadataReader
                 ? Path.GetRelativePath(rootDir, projectFilePath).Replace('\\', '/')
                 : projectFilePath.Replace('\\', '/');
         }
-        catch
+        catch (Exception ex)
         {
+            ArchLensDiagnostics.Report("csproj", $"Failed to compute relative project path for '{projectFilePath}'.", ex);
             return projectFilePath.Replace('\\', '/');
         }
     }

@@ -68,7 +68,7 @@ internal static class RoslynGraphProvenancePhase
             MetadataKeys.IsMinimalApiHandler, "isMinimalApiHandlerBy", ensureMeta);
         MergeByProjectFlag(
             node, rawId, state.GeneratedCalledTypeProjects,
-            "calledByGeneratedCode", "calledByGeneratedCodeBy", ensureMeta);
+            MetadataKeys.CalledByGeneratedCode, "calledByGeneratedCodeBy", ensureMeta);
     }
 
     private static void MergeMethodProvenance(
@@ -82,7 +82,7 @@ internal static class RoslynGraphProvenancePhase
             MetadataKeys.IsMinimalApiHandler, "isMinimalApiHandlerBy", ensureMeta);
         MergeByProjectFlag(
             node, rawId, state.GeneratedCalledMethodProjects,
-            "calledByGeneratedCode", "calledByGeneratedCodeBy", ensureMeta);
+            MetadataKeys.CalledByGeneratedCode, "calledByGeneratedCodeBy", ensureMeta);
         MergeCalledFromMemberBodyProvenance(node, rawId, state, ensureMeta);
     }
 

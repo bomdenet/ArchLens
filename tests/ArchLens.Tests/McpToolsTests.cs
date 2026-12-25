@@ -16,7 +16,7 @@ using ModelContextProtocol.Server;
 
 namespace ArchLens.Tests;
 
-public sealed class V016McpTests
+public sealed class McpToolsTests
 {
     [Fact]
     public void ReadOnlyAnnotations_AndSchemaEnhancer_EnforceEnums()

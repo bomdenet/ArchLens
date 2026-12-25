@@ -595,7 +595,10 @@ public static class SarifExporter
                     {
                         effectivePath = CombineWithRoot(rootPath, effectivePath);
                     }
-                    catch { }
+                    catch (Exception ex)
+                    {
+                        ArchLensDiagnostics.Report("sarif", "Failed to combine relative path with root path.", ex);
+                    }
                     effectiveBaseId = null;
                 }
             }
@@ -634,8 +637,9 @@ public static class SarifExporter
         {
             return Path.IsPathRooted(path);
         }
-        catch
+        catch (Exception ex)
         {
+            ArchLensDiagnostics.Report("sarif", "Failed to determine whether path is rooted.", ex);
             return false;
         }
     }
@@ -755,8 +759,9 @@ public static class SarifExporter
                 {
                     return new Uri(Path.GetFullPath(rawPath)).AbsoluteUri;
                 }
-                catch
+                catch (Exception ex)
                 {
+                    ArchLensDiagnostics.Report("sarif", "Failed to encode absolute artifact URI; falling back to portable encoding.", ex);
                     // Fall through to portable encoding
                 }
             }

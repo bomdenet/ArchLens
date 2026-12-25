@@ -58,8 +58,9 @@ internal static class RoslynAnalyzerRunner
             {
                 normalized = Path.GetFullPath(file.Path);
             }
-            catch
+            catch (Exception ex)
             {
+                ArchLensDiagnostics.Report("analyzers", $"Failed to normalize additional file path '{file.Path}'.", ex);
                 normalized = file.Path;
             }
 
@@ -315,6 +316,7 @@ internal static class RoslynAnalyzerRunner
         }
         catch (Exception ex)
         {
+            ArchLensDiagnostics.Report("analyzers", $"Roslyn analyzer execution failed for project '{projectName}'.", ex);
             extractionDiagnostics.Add(new ExtractionDiagnostic(
                 ExtractionDiagnosticSeverity.Warning,
                 $"Roslyn analyzer execution failed for project '{projectName}': {ex.Message}",
@@ -895,8 +897,9 @@ internal static class RoslynAnalyzerRunner
             {
                 loaded = analyzerLease.GetAnalyzers(analyzerRef, LanguageNames.CSharp);
             }
-            catch
+            catch (Exception ex)
             {
+                ArchLensDiagnostics.Report("analyzers", $"Failed to load analyzers for project '{project.Name}'.", ex);
                 continue;
             }
 

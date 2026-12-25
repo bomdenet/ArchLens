@@ -118,8 +118,9 @@ public sealed class YamlRuleSetProvider : IRuleSetProvider, IConfigurableRuleSet
             var config = Deserializer.Deserialize<ArchLensYamlConfig>(File.ReadAllText(path));
             return string.IsNullOrWhiteSpace(config?.RootNamespace) ? null : config.RootNamespace.Trim();
         }
-        catch
+        catch (Exception ex)
         {
+            ArchLensDiagnostics.Report("rules-yaml", "Failed to load root namespace from YAML configuration.", ex);
             return null;
         }
     }
@@ -133,8 +134,9 @@ public sealed class YamlRuleSetProvider : IRuleSetProvider, IConfigurableRuleSet
             var config = Deserializer.Deserialize<ArchLensYamlConfig>(File.ReadAllText(path));
             return (config?.Acknowledge is { Count: > 0 }) || (config?.Exclude is { Count: > 0 });
         }
-        catch
+        catch (Exception ex)
         {
+            ArchLensDiagnostics.Report("rules-yaml", "Failed to read policy metadata from YAML configuration.", ex);
             return false;
         }
     }

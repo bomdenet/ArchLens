@@ -1628,8 +1628,9 @@ public static class ArchitectureTopologyInferrer
                     return true;
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                ArchLensDiagnostics.Report("topology", "Failed to compute relative project path.", ex);
                 // Ignore malformed paths
             }
         }

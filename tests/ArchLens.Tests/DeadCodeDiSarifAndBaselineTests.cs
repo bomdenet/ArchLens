@@ -6,7 +6,7 @@ using ArchLens.Rules.Yaml;
 
 namespace ArchLens.Tests;
 
-public sealed class Milestone2Tests
+public sealed class DeadCodeDiSarifAndBaselineTests
 {
     [Fact]
     public void DeadCodeAnalyzer_DetectsUnreferencedAndDeadIslandsAcrossBuiltInDetectors()

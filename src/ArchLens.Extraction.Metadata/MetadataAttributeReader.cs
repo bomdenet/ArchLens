@@ -85,8 +85,16 @@ internal static class MetadataAttributeReader
             }
         }
 
-        try { ScanHandleCollection(reader.GetAssemblyDefinition().GetCustomAttributes()); } catch { }
-        try { ScanHandleCollection(reader.GetModuleDefinition().GetCustomAttributes()); } catch { }
+        try { ScanHandleCollection(reader.GetAssemblyDefinition().GetCustomAttributes()); }
+        catch (Exception ex)
+        {
+            ArchLensDiagnostics.Report("il-metadata", "Failed to collect assembly-level custom attributes.", ex);
+        }
+        try { ScanHandleCollection(reader.GetModuleDefinition().GetCustomAttributes()); }
+        catch (Exception ex)
+        {
+            ArchLensDiagnostics.Report("il-metadata", "Failed to collect module-level custom attributes.", ex);
+        }
     }
 
     internal static void ExtractCustomAttributeTypeArguments(
@@ -106,9 +114,10 @@ internal static class MetadataAttributeReader
                 VisitCustomAttributeValue(namedArg.Type, namedArg.Value, onReferencedType);
             }
         }
-        catch
+        catch (Exception ex)
         {
             // Ignore custom attributes whose signatures reference unresolvable external enums/types
+            ArchLensDiagnostics.Report("il-metadata", "Failed to decode custom attribute type arguments.", ex);
         }
     }
 

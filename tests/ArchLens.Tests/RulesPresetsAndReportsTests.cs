@@ -7,7 +7,7 @@ using ModelTypeKind = ArchLens.Model.TypeKind;
 
 namespace ArchLens.Tests;
 
-public sealed class V016RulesReportsTests
+public sealed class RulesPresetsAndReportsTests
 {
     private static CodeNode MakeType(
         string fullName,

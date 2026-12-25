@@ -1182,6 +1182,7 @@ internal static class MetadataAssemblyDiscovery
         }
         catch (Exception ex)
         {
+            ArchLensDiagnostics.Report("il-discovery", $"Failed to open assembly '{dllPath}'.", ex);
             pdbProvider?.Dispose();
             peReader?.Dispose();
             peStream?.Dispose();

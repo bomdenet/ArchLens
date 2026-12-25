@@ -12,7 +12,7 @@ using ModelContextProtocol.Protocol;
 
 namespace ArchLens.Tests;
 
-public sealed class DefectFixRegressionTests
+public sealed class StaticXamlDiAndMcpRegressionTests
 {
     [Fact]
     public async Task Def01_StaticMemberConstAndUsingStaticAccessesEmitTypeEdgesAndPreventFalseDeadCode()

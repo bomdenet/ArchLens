@@ -21,6 +21,7 @@ internal static class McpToolInputParser
         }
         catch (Exception ex)
         {
+            ArchLensDiagnostics.Report("mcp", $"Tool call failed for path '{path}'.", ex);
             return McpResponseFormatter.FromException(ex, path);
         }
     }

@@ -63,8 +63,9 @@ public static class PluginLoader
                 }
             }
         }
-        catch
+        catch (Exception ex)
         {
+            ArchLensDiagnostics.Report("plugins", "Failed to enumerate plugin assemblies.", ex);
             return false;
         }
 
@@ -151,6 +152,7 @@ public static class PluginLoader
         }
         catch (Exception ex)
         {
+            ArchLensDiagnostics.Report("plugins", $"Failed to load plugin '{Path.GetFileName(dllPath)}'.", ex);
             diagnostics.Add($"Failed to load plugin '{Path.GetFileName(dllPath)}': {ex.Message}");
             TryUnload(ctx);
         }
@@ -167,6 +169,7 @@ public static class PluginLoader
         }
         catch (ReflectionTypeLoadException rtle)
         {
+            ArchLensDiagnostics.Report("plugins", $"Failed to load all exported types from plugin '{Path.GetFileName(dllPath)}'.", rtle);
             var exportedTypes = rtle.Types
                 .Where(t => t is not null && (t.IsPublic || t.IsNestedPublic))
                 .Cast<Type>()
@@ -241,6 +244,7 @@ public static class PluginLoader
         }
         catch (Exception typeEx)
         {
+            ArchLensDiagnostics.Report("plugins", $"Failed to instantiate plugin type '{type.FullName}' in '{Path.GetFileName(dllPath)}'.", typeEx);
             var inner = typeEx is TargetInvocationException tie && tie.InnerException is not null
                 ? tie.InnerException
                 : typeEx;
@@ -268,7 +272,11 @@ public static class PluginLoader
 
     private static void TryUnload(PluginAssemblyLoadContext? ctx)
     {
-        try { ctx?.Unload(); } catch { }
+        try { ctx?.Unload(); }
+        catch (Exception ex)
+        {
+            ArchLensDiagnostics.Report("plugins", "Failed to unload plugin assembly load context.", ex);
+        }
     }
 
     internal static bool IsHostAssemblyName(string? name) =>
@@ -379,7 +387,11 @@ public sealed class LoadedPlugins : IDisposable
 
         foreach (var ctx in _contexts)
         {
-            try { ctx.Unload(); } catch { }
+            try { ctx.Unload(); }
+            catch (Exception ex)
+            {
+                ArchLensDiagnostics.Report("plugins", "Failed to unload plugin assembly load context.", ex);
+            }
         }
         _contexts.Clear();
     }

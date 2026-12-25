@@ -51,8 +51,9 @@ internal static class RoslynTestReferenceScanner
         {
             throw;
         }
-        catch
+        catch (Exception ex)
         {
+            ArchLensDiagnostics.Report("test-refs", $"Failed to compile test project '{testProj.NormalizedName}'.", ex);
             return;
         }
 
@@ -330,7 +331,7 @@ internal static class RoslynTestReferenceScanner
             var updatedMeta = n.Metadata is not null
                 ? new Dictionary<string, string>(n.Metadata, StringComparer.Ordinal)
                 : new Dictionary<string, string>(StringComparer.Ordinal);
-            updatedMeta["referencedByTests"] = "true";
+            updatedMeta[MetadataKeys.ReferencedByTests] = "true";
             nodes[i] = n with { Metadata = updatedMeta };
         }
     }
