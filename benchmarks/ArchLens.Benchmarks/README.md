@@ -17,4 +17,4 @@ dotnet run -c Release --project benchmarks/ArchLens.Benchmarks -- --job dry --fi
 
 `Program.cs` enables `--inProcess` by default because `BenchmarkDotNet 0.15.8` does not yet recognize the `net11.0` runtime moniker in its out-of-process `CsProjCoreToolchain` validator.
 
-For ad-hoc CLI phase timings (resolve, workspace load, compile, extraction, cache lookup/persist, finalize), pass `--verbose` to any `archlens` command; timing lines are printed to `stderr` so `stdout` JSON/SARIF/text payloads remain clean.
+For ad-hoc CLI phase timings, pass `--verbose` to any `archlens` command; see [CLI global options](../../docs/cli.md#global-options).

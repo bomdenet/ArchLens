@@ -51,12 +51,12 @@ The project references are listed below. The enforced self-check rules live in [
 | Project | Depends On | Responsibility |
 | :--- | :--- | :--- |
 | `ArchLens.Model` | *(none)* | Canonical graph, DTOs, extension contracts, runtime hooks, unified snapshot serialization DTO. |
-| `ArchLens.Runtime` | `Model` | `WorkspaceSessionManager`, `SqliteGraphCache`, `FileChangeTracker`, `GitWorktreeBaselineExtractor` (SQLite persistence, watchers, git-worktree baselines — zero Roslyn/MSBuild dependencies). |
-| `ArchLens.Analysis` | `Model` | Algorithms (Tarjan SCC, coupling/instability, LCOM4, impact BFS, diff), built-in rules, preset definitions, `PluginLoader` (ALC), Mermaid/DOT/Structurizr/HTML/SARIF export. |
+| `ArchLens.Runtime` | `Model` | `WorkspaceSessionManager`, `SqliteGraphCache`, `FileChangeTracker`, `GitWorktreeBaselineExtractor`, `GitChurnAnalyzer`, `CoverageReportParser` (SQLite persistence, watchers, git-worktree baselines, git churn, Cobertura/OpenCover XML parsing — zero Roslyn/MSBuild dependencies). |
+| `ArchLens.Analysis` | `Model` | Algorithms (Tarjan SCC, coupling/instability, LCOM4, impact BFS, snapshot and public API breaking-change diff), hotspot signal enrichment/scoring (`HotspotSignalEnricher`), built-in rules, presets, `PluginLoader` (ALC), Mermaid/DOT/Structurizr/HTML/SARIF export. |
 | `ArchLens.Rules.Yaml` | `Model`, `Analysis` | Parsing `.archlens.yaml`, selecting and merging presets, custom layers, and dead-code acknowledgements. |
-| `ArchLens.Application` | `Model`, `Analysis`, `Rules.Yaml`, `Runtime` | Shared rule-loading, plugin-host, and rule-fingerprint orchestration services reused by CLI and MCP adapters. |
+| `ArchLens.Application` | `Model`, `Analysis`, `Rules.Yaml`, `Runtime` | Shared rule-loading, plugin-host, rule-fingerprint, and hotspot signal loading (`HotspotSignalLoader`) orchestration services reused by CLI and MCP adapters. |
 | `ArchLens.Query` | `Model`, `Analysis` | Projecting `CodeGraph`, metrics, DI registrations, analyzer diagnostics, and custom metrics into in-memory SQLite. |
-| `ArchLens.Extraction.Roslyn` | `Model` | Loading `.slnx/.sln/.csproj` via Roslyn, incremental `Document` updates, analyzer execution, and `RoslynRuntimeWorkspaceHooks`. |
+| `ArchLens.Extraction.Roslyn` | `Model` | Loading `.slnx/.sln/.csproj` via Roslyn, incremental `Document` updates, source-generator tree/contract extraction (`SourceGeneratorTreeExtractor`, `SourceGeneratorContractAnalyzer`), multi-container DI extraction (MS.DI, Scrutor, Autofac, Lamar, Pure.DI, Jab), analyzer execution, and `RoslynRuntimeWorkspaceHooks`. |
 | `ArchLens.Extraction.Metadata` | `Model` | Fast IL + Portable PDB extractor built on `System.Reflection.Metadata` (no MSBuild/CLR loading). |
 | `ArchLens.Mcp` | all layers | Thin MCP tool/prompt/resource wiring, compact JSON formatting, DI setup. |
 | `ArchLens.Cli` | all layers | Thin CLI for local checks, debugging, reports, and CI/CD. |

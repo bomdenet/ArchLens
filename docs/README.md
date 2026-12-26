@@ -12,7 +12,7 @@ This directory contains the canonical user and contributor documentation. The ro
 | [architecture.md](architecture.md) | Layering, canonical `CodeGraph`, extension points, and caching. |
 | [plugins.md](plugins.md) | Plugin authoring, packaging, security, and guardrails. |
 | [agent-workflow.md](agent-workflow.md) | Recommended MCP workflow for coding agents. |
-| [audit-backlog.md](audit-backlog.md) | Architecture and code-quality audit findings and remediation backlog. |
+| [../benchmarks/ArchLens.Benchmarks/README.md](../benchmarks/ArchLens.Benchmarks/README.md) | Running the BenchmarkDotNet performance suite. |
 | [../CONTRIBUTING.md](../CONTRIBUTING.md) | Build, test, docs, versioning, and PR checklist. |
 | [../SECURITY.md](../SECURITY.md) | Vulnerability reporting and plugin trust model. |
 | [../CHANGELOG.md](../CHANGELOG.md) | Release notes and the documentation restructure. |

@@ -75,12 +75,14 @@ Then point the client at the built DLL instead of using `dotnet run` inside the 
     "archlens": {
       "command": "dotnet",
       "args": [
-        "C:\\path\\to\\ArchLens\\src\\ArchLens.Mcp\\bin\\Release\\net11.0\\ArchLens.Mcp.dll"
+        "/path/to/ArchLens/src/ArchLens.Mcp/bin/Release/net11.0/ArchLens.Mcp.dll"
       ]
     }
   }
 }
 ```
+
+On Windows, replace the DLL path with `C:\\path\\to\\ArchLens\\src\\ArchLens.Mcp\\bin\\Release\\net11.0\\ArchLens.Mcp.dll`.
 
 > **Why not `dotnet run`?** The MCP server speaks JSON-RPC over stdout. `dotnet run` can write build/MSBuild output to stdout before the server starts, which corrupts the protocol stream. Build first, then run the DLL, or use `dotnet run --no-build` only after a successful build.
 
@@ -88,20 +90,7 @@ Then point the client at the built DLL instead of using `dotnet run` inside the 
 
 ### Plugins
 
-Repository plugins are disabled by default. Enable them only for trusted code:
-
-```json
-{
-  "mcpServers": {
-    "archlens": {
-      "command": "archlens-mcp",
-      "args": ["--allow-plugins"]
-    }
-  }
-}
-```
-
-You can also use `--plugins <dir>` or set `ARCHLENS_ALLOW_PLUGINS=1`. The collectible `AssemblyLoadContext` is not a sandbox. See [docs/plugins.md](plugins.md#security-and-trust-model).
+Repository plugins are disabled by default and are **not sandboxed**. Pass `--allow-plugins` (or `--plugins <dir>` / `ARCHLENS_ALLOW_PLUGINS=1`) only for trusted code. See [docs/plugins.md](plugins.md#security-and-trust-model).
 
 ## First Useful Calls
 

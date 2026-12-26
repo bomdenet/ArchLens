@@ -311,7 +311,7 @@ Checks whether a type's short name matches a glob pattern.
 
 ### `no_captive_dependencies`
 
-Forbids DI captive dependencies: `Singleton -> Scoped`, directly or through a `Transient` chain. The rule has no fields.
+Forbids DI captive dependencies: `Singleton -> Scoped`, directly or through a `Transient` chain across `Microsoft.Extensions.DependencyInjection`, Scrutor, Autofac, Lamar, Pure.DI, and Jab registrations. The rule has no fields.
 
 ```yaml
 - id: ARCH-006
@@ -333,7 +333,7 @@ Flags unreachable types or methods relative to built-in and plugin entry-point d
 | `exclude` | empty | Type/method exclusions; list only. |
 | `acknowledge` | empty | Rule-level dead-code acknowledgements. |
 
-When tests are not included, ArchLens scans test projects for references and separates **test-only** symbols from genuinely unreferenced candidates. Built-in detectors cover `Program.Main`, Blazor `@page`/layouts, WPF/XAML/Avalonia/MAUI, ASP.NET controllers and Minimal APIs, EF Core model/snapshot types, MediatR/MassTransit handlers, test frameworks, DI registrations, and public library APIs.
+When tests are not included, ArchLens scans test projects for references and separates **test-only** symbols from genuinely unreferenced candidates. Built-in detectors cover `Program.Main`, Blazor `@page`/layouts, compiled Razor and source-generator trees/contracts (`System.Text.Json`, `Riok.Mapperly`, `Refit`, `Mediator`, `Pure.DI`), WPF/XAML/Avalonia/MAUI, ASP.NET controllers and Minimal APIs, EF Core model/snapshot types, MediatR/MassTransit handlers, test frameworks, multi-container DI registrations, and public library APIs.
 
 ```yaml
 - id: ARCH-007

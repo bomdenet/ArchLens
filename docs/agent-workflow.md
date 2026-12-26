@@ -14,7 +14,7 @@ The server also sends these triggers in the MCP `initialize` instructions. Run `
 
 - Call `check_rules` with the discovered or selected policy.
 - Call `analyzers` with `profile: "architectural"` for curated Roslyn diagnostics.
-- Call `hotspots` with `sortBy: "god_class"`, `"cognitive"`, and `"lcom4"` to find high-value refactoring targets.
+- Call `hotspots` with `sortBy: "god_class"`, `"cognitive"`, `"lcom4"`, `"churn_complexity"` (git risk), or `"low_coverage"` (with `coverageFile`) to find high-value refactoring targets.
 - Call `di_analysis` on source targets to find captive dependencies and unnecessary single-implementation interfaces.
 - Call `dead_code` with `scope: "type"` and `scope: "method"` to find unreachable code; review `testOnlyCandidates` before deleting anything.
 
@@ -33,6 +33,7 @@ After edits, call `diff` (optionally with `gitRef: "HEAD"` or `"main"`) and chec
 - `diff.cycleCountDelta <= 0`
 - `diff.violationCountDelta <= 0`
 - `diff.newViolations` is empty
+- `diff.totalBreakingChanges == 0` when public API compatibility matters (pass `includeMethods: true` for member-level checks)
 - `diff.loadStatus.degraded` is absent or false; a partial comparison is not a clean result
 
 If the change is a refactoring with an expected cycle reduction, `cycleCountDelta < 0` is the success criterion for that cycle.

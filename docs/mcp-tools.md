@@ -4,7 +4,7 @@ ArchLens exposes **13 coarse-grained MCP tools**. Tool names omit the redundant 
 
 During the MCP `initialize` handshake the server sends short `instructions` that position ArchLens for C#/.NET work: start with `overview`, use `impact`/`inspect_symbol` before refactors, verify with `check_rules`/`diff`, and treat `degraded`/`partial` results as incomplete. Tool descriptions are trigger-oriented for the same reason. For repositories without an agent instruction file, `archlens init . --agent` writes the matching workflow into `AGENTS.md`; see [docs/cli.md](cli.md#agent-bootstrap).
 
-> Repository plugins are disabled by default and loaded only when explicitly opted in at host startup (`archlens-mcp --allow-plugins`, `--plugins <dir>`, `ARCHLENS_PLUGINS_DIR`, or `ARCHLENS_ALLOW_PLUGINS=1`). The collectible `AssemblyLoadContext` is not a sandbox. See [docs/plugins.md](plugins.md#security-and-trust-model).
+> Repository plugins are disabled by default and are **not sandboxed**. See [docs/plugins.md](plugins.md#security-and-trust-model) for opt-in flags and environment variables.
 
 ---
 
@@ -155,12 +155,12 @@ Finds potentially dead types or methods via reachability BFS.
 
 - When tests are not included, ArchLens scans test projects for references and separates **test-only** symbols from genuinely unreferenced candidates.
 - `includeTestOnly: true` includes test-only symbols in the candidate list.
-- Built-in detectors cover `Program.Main`, Blazor `@page`/layouts, WPF/XAML/Avalonia/MAUI, ASP.NET controllers and Minimal APIs, EF Core model/snapshot types, MediatR/MassTransit handlers, test frameworks, DI registrations, and public library APIs.
+- Built-in detectors cover `Program.Main`, Blazor `@page`/layouts, compiled Razor and source-generator trees/contracts (`System.Text.Json`, `Riok.Mapperly`, `Refit`, `Mediator`, `Pure.DI`), WPF/XAML/Avalonia/MAUI, ASP.NET controllers and Minimal APIs, EF Core model/snapshot types, MediatR/MassTransit handlers, test frameworks, DI registrations, and public library APIs.
 - `.archlens.yaml` acknowledgements are applied automatically.
 
 ### di_analysis
 
-Analyzes `IServiceCollection` registrations: lifetimes, filters, captive dependencies, and single-implementation interfaces.
+Analyzes DI registrations across `Microsoft.Extensions.DependencyInjection`, Scrutor (`Scan`), Autofac, Lamar, Pure.DI, and Jab: lifetimes, filters, captive dependencies, and single-implementation interfaces.
 
 **Parameters:** `path`; `includeRegistrations` (default `false`); `summaryOnly`; `lifetime` (`singleton|scoped|transient`); `project`; `serviceType`; `onlyCaptive`; `onlyUnregistered`; `offset`; `limit` (1–200, default `25`); `includeTests`; `refresh`; `targetFramework`; `sameProjectOnly`.
 

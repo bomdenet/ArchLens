@@ -57,29 +57,7 @@ Presets adapt to explicit layer mappings. For example, a two-tier layout that in
 
 ## YAML Example
 
-```yaml
-version: 1
-preset: clean-architecture
-root_namespace: "MyApp"
-
-layers:
-  domain: ["MyApp.Core.*", "MyApp.Models.*"]
-  application: ["MyApp.UseCases.*", "MyApp.Services.*"]
-  infrastructure: ["MyApp.Data.*", "MyApp.Adapters.*"]
-  presentation: ["MyApp.Web.*", "MyApp.Host.*"]
-
-exclude:
-  - "*.Generated.*"
-
-rules:
-  - id: ORG-001
-    name: Keep handlers concrete
-    severity: warning
-    type: naming_convention
-    target: "MyApp.UseCases.*"
-    type_kind: class
-    pattern: "*Handler"
-```
+See the [minimal configuration example](rules-format.md#minimal-configuration) in `rules-format.md` for a complete `.archlens.yaml` combining `preset`, `layers`, `exclude`, `acknowledge`, and custom `rules`.
 
 ---
 

@@ -6,6 +6,87 @@ Earlier releases are available in the git history.
 
 ## [Unreleased]
 
+### Changed
+
+- Consolidated documentation to remove duplication, updated references through `0.27.0`, and removed the closed `docs/audit-backlog.md`.
+
+## [0.27.0] - 2026-12-26
+
+### Added
+
+- Added DI registration extraction for Scrutor (`Scan`), Autofac (`ContainerBuilder`), Lamar (`ServiceRegistry`), Pure.DI (`DI.Setup`), and Jab (`[ServiceProvider]` / lifetime attributes), orchestrated by `ExternalDiContainerExtractor` with deduplication and container-scope isolation for Pure.DI and Jab.
+
+## [0.26.0] - 2026-12-26
+
+### Added
+
+- Added `SourceGeneratorTreeExtractor` for semantic extraction from compiled source-generator output (including Razor `.razor.g.cs`/`.cshtml.g.cs` with `#line`-tracked coverage skipping regex fallback for covered files) and `SourceGeneratorContractAnalyzer` for `System.Text.Json`, `Riok.Mapperly`, `Refit`, `Mediator`, and `Pure.DI`.
+
+### Removed
+
+- Removed the obsolete legacy `CollectUserTargetsCalledFromGeneratedTrees` helper from `SymbolDependencyExtractor`.
+
+## [0.25.0] - 2026-12-26
+
+### Added
+
+- Added git churn × complexity risk and Cobertura/OpenCover XML coverage hotspots (`GitChurnAnalyzer`, `CoverageReportParser`, `HotspotSignalLoader`, `HotspotSignalEnricher`), CLI `--git-days`/`--coverage`, and MCP `gitDays`/`coverageFile`.
+
+## [0.24.0] - 2026-12-26
+
+### Added
+
+- Added public API breaking-change detection in `diff` (`PublicApiDiffAnalyzer`, `MetadataKeys.ReturnType`, CLI `--fail-on-breaking`, SARIF `ARCHLENS-API-BREAKING`, MCP `totalBreakingChanges` / paged `breakingChanges`).
+- Added transient phase-timing telemetry (`ExtractionTimingBreakdown`, `ExtractionTimingStore`, CLI `--verbose` on `stderr`) and the standalone `benchmarks/ArchLens.Benchmarks` (`BenchmarkDotNet`) suite.
+
+## [0.23.1] - 2026-12-25
+
+### Changed
+
+- Wired `ArchLensDiagnostics` into meaningful best-effort `catch` blocks across `src/`, centralized remaining `MetadataKeys` constants, and renamed version/milestone test files to domain-oriented names.
+
+## [0.23.0] - 2026-12-23
+
+### Added
+
+- Added the opt-in `ArchLensDiagnostics` sink, reduced `CliContext` coupling, and tightened baseline version checking.
+
+## [0.22.0] - 2026-12-23
+
+### Changed
+
+- Replaced overloaded positional `ArchLens.Model` records (`CodeNode`, `NodeMetrics`, `SnapshotDiffResult`) with init-property records and introduced `CodeGraphOptions`.
+
+## [0.21.0] - 2026-12-23
+
+### Changed
+
+- Added the shared `ArchLens.Application` layer (enforced by `ARCH-012` / `ARCH-013`), introduced `IConfigurableRuleSetProvider`, and split `IPersistentGraphCache` into focused cache/store interfaces.
+
+## [0.20.0] - 2026-12-23
+
+### Changed
+
+- Extracted `ArchLens.Runtime` (removing SQLite from `ArchLens.Extraction.Roslyn`, enforced by `ARCH-010` / `ARCH-011`) and unified snapshot serialization into `SnapshotSerializationDocument`.
+
+## [0.19.3] - 2026-12-23
+
+### Changed
+
+- Split `EvaluationFixesTests.cs` into domain-oriented test files and upgraded `Microsoft.NET.Test.Sdk` to `18.13.0`.
+
+## [0.19.2] - 2026-12-23
+
+### Fixed
+
+- Eliminated remaining type-level cycles, reduced `ARCH-005` warnings to zero, and upgraded `YamlDotNet` to `18.1.2`.
+
+## [0.19.1] - 2026-12-23
+
+### Changed
+
+- Decomposed god classes across extraction, analysis, YAML rules, MCP, and CLI into focused internal collaborators.
+
 ## [0.19.0] - 2026-12-22
 
 ### Added
