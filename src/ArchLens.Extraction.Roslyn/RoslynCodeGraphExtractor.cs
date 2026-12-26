@@ -834,9 +834,12 @@ internal static class RoslynFullExtractionPipeline
         RoslynWarmSessionCache warmCache,
         CancellationToken cancellationToken)
     {
+        var totalStart = System.Diagnostics.Stopwatch.GetTimestamp();
         MsBuildBootstrapper.EnsureRegistered();
         var diagnostics = new List<ExtractionDiagnostic>();
+        var resolveStart = System.Diagnostics.Stopwatch.GetTimestamp();
         var resolvedTarget = RoslynTargetResolver.ResolveTargetFile(targetPath, diagnostics);
+        var resolveMs = System.Diagnostics.Stopwatch.GetElapsedTime(resolveStart).TotalMilliseconds;
         var rootDir = Directory.Exists(resolvedTarget)
             ? resolvedTarget
             : Path.GetDirectoryName(resolvedTarget) ?? Directory.GetCurrentDirectory();
@@ -846,7 +849,7 @@ internal static class RoslynFullExtractionPipeline
         try
         {
             var (snapshot, keepAlive) = await ExtractCoreAsync(
-                resolvedTarget, rootDir, options, diagnostics, workspaces, warmCache, cancellationToken);
+                resolvedTarget, rootDir, options, diagnostics, workspaces, warmCache, resolveMs, totalStart, cancellationToken);
             keepWorkspacesAlive = keepAlive;
             return snapshot;
         }
@@ -869,25 +872,35 @@ internal static class RoslynFullExtractionPipeline
         List<ExtractionDiagnostic> diagnostics,
         List<MSBuildWorkspace> workspaces,
         RoslynWarmSessionCache warmCache,
+        double targetResolveMs,
+        long totalStart,
         CancellationToken cancellationToken)
     {
+        var loadStart = System.Diagnostics.Stopwatch.GetTimestamp();
         var (projects, allWorkspaceProjects) = await RoslynWorkspaceProjectLoader.LoadTargetProjectsAsync(
             resolvedTarget, options, diagnostics, workspaces, cancellationToken);
         var projectMetaByPath = RoslynWorkspaceProjectLoader.ReadAllCsprojMetadata(allWorkspaceProjects);
         var (selectedProjects, excludedTestCount, testProjectsSet, testSupportProjectsSet, excludedTestProjects, excludedAuxiliaryProjects) =
             RoslynWorkspaceProjectLoader.SelectProjects(projects, projectMetaByPath, options, diagnostics, rootDir);
+        var workspaceLoadMs = System.Diagnostics.Stopwatch.GetElapsedTime(loadStart).TotalMilliseconds;
 
         ValidateRequestedAnalyzerCategories(options, selectedProjects);
 
         var knownTypeIds = new HashSet<string>(StringComparer.Ordinal);
         var knownMethodIds = new HashSet<string>(StringComparer.Ordinal);
+        var compileStart = System.Diagnostics.Stopwatch.GetTimestamp();
         var compiled = await RoslynGraphBuilder.CompileAndCollectSymbolsAsync(
             selectedProjects, options, diagnostics, knownTypeIds, knownMethodIds, cancellationToken);
+        var compileMs = System.Diagnostics.Stopwatch.GetElapsedTime(compileStart).TotalMilliseconds;
 
+        var extractStart = System.Diagnostics.Stopwatch.GetTimestamp();
         var accumulation = await RoslynGraphAccumulationHelper.ExtractFullAsync(
             compiled, projectMetaByPath, testProjectsSet, testSupportProjectsSet, options, rootDir,
             knownTypeIds, knownMethodIds, diagnostics, cancellationToken,
             excludedTestProjects: excludedTestProjects);
+        var extractionMs = System.Diagnostics.Stopwatch.GetElapsedTime(extractStart).TotalMilliseconds;
+
+        var finalizeStart = System.Diagnostics.Stopwatch.GetTimestamp();
         var loadStatus = RoslynGraphDiagnosticsHelper.BuildFullLoadStatus(
             resolvedTarget, options, selectedProjects, compiled, diagnostics, accumulation.RazorComponentCount,
             projectMetaByPath, excludedTestProjects, excludedAuxiliaryProjects);
@@ -895,6 +908,19 @@ internal static class RoslynFullExtractionPipeline
             resolvedTarget, rootDir, options, diagnostics, accumulation, loadStatus, excludedTestCount);
         var keepWorkspacesAlive = TryKeepWarmWorkspaces(
             resolvedTarget, options, projectMetaByPath, workspaces, warmCache);
+        var finalizeMs = System.Diagnostics.Stopwatch.GetElapsedTime(finalizeStart).TotalMilliseconds;
+
+        ExtractionTimingStore.Attach(snapshot.Graph, new ExtractionTimingBreakdown
+        {
+            Backend = "Roslyn",
+            CacheStatus = "cold",
+            TotalMs = System.Diagnostics.Stopwatch.GetElapsedTime(totalStart).TotalMilliseconds,
+            TargetResolveMs = targetResolveMs,
+            WorkspaceLoadMs = workspaceLoadMs,
+            CompileMs = compileMs,
+            ExtractionMs = extractionMs,
+            FinalizeMs = finalizeMs
+        });
         return (snapshot, keepWorkspacesAlive);
     }
 

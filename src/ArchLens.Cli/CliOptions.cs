@@ -49,11 +49,11 @@ internal static class CliOptionsParser
     private static readonly HashSet<string> BooleanFlags = new(StringComparer.OrdinalIgnoreCase)
     {
         "json", "sarif", "include-tests", "include-methods", "include-analyzers",
-        "fail-on-captive", "fail-on-new-errors", "fail-on-new-warnings", "fail-on-warning",
+        "fail-on-captive", "fail-on-new-errors", "fail-on-new-warnings", "fail-on-breaking", "fail-on-warning",
         "no-public-api-entry-points", "force", "help", "allow-plugins", "summary-only",
         "schema", "no-cache", "refresh", "elevate-warnings", "include-registrations",
         "only-captive", "only-unregistered", "strict", "include-degraded", "include-generated",
-        "template-only", "stdout", "dry-run", "agent", "include-test-only", "same-project-only"
+        "template-only", "stdout", "dry-run", "agent", "include-test-only", "same-project-only", "verbose"
     };
 
     private static readonly HashSet<string> ValueFlags = new(StringComparer.OrdinalIgnoreCase)
@@ -833,20 +833,20 @@ internal static class CliOptionsValidator
     {
         if (command == "presets")
         {
-            return new(StringComparer.OrdinalIgnoreCase) { "output", "format", "json" };
+            return new(StringComparer.OrdinalIgnoreCase) { "output", "format", "json", "verbose" };
         }
         if (command is "init" or "suggest-config")
         {
             return new(StringComparer.OrdinalIgnoreCase)
             {
                 "backend", "tfm", "target-framework", "include-tests", "include-generated",
-                "no-cache", "refresh", "output", "format", "json"
+                "no-cache", "refresh", "output", "format", "json", "verbose"
             };
         }
         return new(StringComparer.OrdinalIgnoreCase)
         {
             "backend", "tfm", "target-framework", "include-tests", "include-generated",
-            "no-cache", "refresh", "allow-plugins", "plugins", "output", "format", "json"
+            "no-cache", "refresh", "allow-plugins", "plugins", "output", "format", "json", "verbose"
         };
     }
 
@@ -874,7 +874,7 @@ internal static class CliOptionsValidator
         "di" => ["lifetime", "project", "service-type", "only-captive", "only-unregistered", "include-registrations", "fail-on-captive", "include-degraded", "same-project-only"],
         "analyzers" => ["categories", "analyzer-categories", "min-severity", "elevate-warnings", "filter", "include-degraded", "sarif", "top", "profile", "max-per-rule", "exclude-rules", "summary-only"],
         "baseline" => ["rules", "preset", "root-namespace", "include-degraded", "include-methods"],
-        "diff" => ["baseline", "baseline-file", "git-ref", "rules", "preset", "root-namespace", "sarif", "fail-on-new-errors", "fail-on-new-warnings", "include-degraded", "include-methods"],
+        "diff" => ["baseline", "baseline-file", "git-ref", "rules", "preset", "root-namespace", "sarif", "fail-on-new-errors", "fail-on-new-warnings", "fail-on-breaking", "include-degraded", "include-methods"],
         _ => null
     };
 
@@ -905,6 +905,7 @@ internal static class CliHelp
 
         Global options:
           --version, -v              Print ArchLens version and exit
+          --verbose                  Print phase timing breakdown (resolve, load, compile, extract, cache, total) to stderr
           --backend auto|roslyn|il   Choose extraction backend ('il' reads compiled .dll+.pdb 5-10x faster)
           --tfm <tfm>                Target framework for multi-targeted projects
           --include-tests            Include test and test-support projects
@@ -931,7 +932,7 @@ internal static class CliHelp
           archlens di             <path> [--lifetime singleton|scoped|transient] [--project <glob>] [--service-type <substr|glob>] [--only-captive] [--only-unregistered] [--same-project-only] [--include-registrations] [--fail-on-captive] [--include-degraded] [--include-tests] [--tfm <tfm>] [--json]  (Roslyn only)
           archlens analyzers      <path> [--profile architectural|project|all] [--categories <list>] [--min-severity warning|info|error] [--elevate-warnings] [--max-per-rule <N>] [--exclude-rules <id1,id2>] [--filter <glob>] [--summary-only] [--include-degraded] [--format text|json|sarif | --json | --sarif] [--output <file>] [--top 100] [--include-tests] [--tfm <tfm>]  (Roslyn only)
           archlens baseline       <path> [--rules <yaml>] [--preset <name>] [--root-namespace <ns>] [--output <file|dir>] [--include-degraded] [--include-tests] [--include-methods] [--tfm <tfm>] [--json]
-          archlens diff           <path> [--baseline|--baseline-file .archlens-baseline.json | --git-ref <ref>] [--rules <yaml>] [--preset <name>] [--root-namespace <ns>] [--format text|json|sarif | --json | --sarif] [--output <file>] [--fail-on-new-errors] [--fail-on-new-warnings] [--include-degraded] [--include-tests] [--include-methods] [--tfm <tfm>]
+          archlens diff           <path> [--baseline|--baseline-file .archlens-baseline.json | --git-ref <ref>] [--rules <yaml>] [--preset <name>] [--root-namespace <ns>] [--format text|json|sarif | --json | --sarif] [--output <file>] [--fail-on-new-errors] [--fail-on-new-warnings] [--fail-on-breaking] [--include-degraded] [--include-tests] [--include-methods] [--tfm <tfm>]
           archlens inspect        <path> <symbol> [--include-methods] [--tfm <tfm>] [--json]
           archlens impact         <path> <symbol> [--depth 4] [--summary-only] [--exclude-registrations true|false] [--strict] [--include-tests] [--include-methods] [--tfm <tfm>] [--json]
         """);

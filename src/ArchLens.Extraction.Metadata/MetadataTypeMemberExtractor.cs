@@ -585,7 +585,8 @@ internal static class MetadataTypeMemberExtractor
 
         var isEmptyConstructor = IsEmptyConstructor(isCtor, ctorParamCount, ilByteLength, localFields, localCalls);
         var mMeta = CreateCoreMethodMetadata(
-            mName, isCtor, isCctor, isDelegateInvoke, typeId, outputKind, mAttrs, md, isEmptyConstructor);
+            mName, isCtor, isCctor, isDelegateInvoke, typeId, outputKind, mAttrs, md, isEmptyConstructor,
+            !isCtor && !isCctor && decodedSig.HasValue ? decodedSig.Value.ReturnType : null);
         var resolvedBaseOverrideMethodId = ApplyBaseOverrideMetadata(
             mMeta, isOverride, mName, methodParamCount, baseTypeFormattedId, methodGenCount, ctx);
         ApplyInterfaceMetadata(
@@ -802,7 +803,8 @@ internal static class MetadataTypeMemberExtractor
         string outputKind,
         List<string> mAttrs,
         MethodDefinition md,
-        bool isEmptyConstructor)
+        bool isEmptyConstructor,
+        string? returnType)
     {
         var mMeta = new Dictionary<string, string>(StringComparer.Ordinal)
         {
@@ -810,6 +812,7 @@ internal static class MetadataTypeMemberExtractor
             [MetadataKeys.MethodKind] = isCctor ? "StaticConstructor" : isCtor ? "Constructor" : "Ordinary",
             [MetadataKeys.OutputKind] = outputKind
         };
+        if (!string.IsNullOrWhiteSpace(returnType)) mMeta[MetadataKeys.ReturnType] = returnType;
         if (isDelegateInvoke) mMeta[MetadataKeys.IsDelegateInvoke] = "true";
         if (mAttrs.Count > 0) mMeta[MetadataKeys.Attributes] = string.Join(",", mAttrs);
         if (IsEntryPointMainMethod(mName, md)) mMeta[MetadataKeys.IsEntryPointMain] = "true";

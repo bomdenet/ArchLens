@@ -105,10 +105,10 @@ Other oversized single-file modules worth splitting further if desired (all now 
    - Leverage Roslyn source-generator trees (Razor, `System.Text.Json`, Mapperly, Mediator, Refit, Pure.DI) instead of maintaining thousands of lines of brittle regex heuristics.
 4. **Broader DI Container Support**
    - `DiRegistrationExtractor` currently supports only `Microsoft.Extensions.DependencyInjection`. Adding Scrutor (`Scan`), Autofac, Lamar, Pure.DI, and Jab would significantly improve `di_analysis` and `dead_code` accuracy on real-world repositories.
-5. **Public API Breaking-Change Diff**
-   - Detecting breaking public API changes (removed/renamed public symbols, changed signatures, narrowed accessibility) in `diff` would be high-value for libraries and modular monoliths.
-6. **Observability & Performance Benchmarks**
-   - Add a `--verbose` / timing breakdown (MSBuild load vs compilation vs extraction vs cache vs analysis) and a `BenchmarkDotNet` suite to catch memory/latency regressions on large (50+ project) solutions.
+5. **Public API Breaking-Change Diff** *(Completed in `0.24.0`)*
+   - `PublicApiDiffAnalyzer` compares baseline and current graphs in `diff` (CLI, SARIF, and MCP) to detect removed public types/members, narrowed accessibility, kind changes, signature/return-type changes (using `MetadataKeys.ReturnType`), and breaking `abstract`/`static` modifier changes, with optional `--fail-on-breaking` CI gating.
+6. **Observability & Performance Benchmarks** *(Completed in `0.24.0`)*
+   - Added transient `ExtractionTimingBreakdown` / `ExtractionTimingStore` telemetry across Roslyn, IL, and `WorkspaceSessionManager`, global CLI `--verbose` timing output on `stderr`, and the standalone `benchmarks/ArchLens.Benchmarks` (`BenchmarkDotNet`) suite.
 
 ---
 
@@ -119,4 +119,4 @@ Other oversized single-file modules worth splitting further if desired (all now 
 3. **Completed in `0.19.x`:** Cache `GraphSqlQueryEngine` in-memory projections per `SnapshotId` (or cache `NodeMetrics` per snapshot).
 4. **Completed in `0.20.0`–`0.21.0`:** Extract `ArchLens.Runtime` (caching/session/git worktree) and a shared Application layer to remove CLI/MCP duplication and drop SQLite from `ArchLens.Extraction.Roslyn`.
 5. **Partially completed in `0.19.1`–`0.22.0`:** Decompose the top monoliths (`RoslynCodeGraphExtractor`, `MetadataCodeGraphExtractor`, `ArchitectureAnalyzerService`, `RazorMetadataScanner`); replacing remaining stringly-typed `CodeNode.Metadata` keys with typed model fields is still open (see §2.2).
-6. **Partially completed:** Add external package/namespace support to `forbid_dependency` (`0.19.0`) and split `EvaluationFixesTests.cs` into domain files (`0.19.3`); broader test reorganization and `CliOptions` replacement remain open (see §3.6 and §4).
+6. **Partially completed:** Add external package/namespace support to `forbid_dependency` (`0.19.0`), split `EvaluationFixesTests.cs` (`0.19.3`), and rename remaining milestone/version test files (`0.23.1`); `CliOptions` replacement remains open (see §3.6 and §4).

@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="BenchmarkDotNet" Version="0.15.8" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\ArchLens.Model\ArchLens.Model.csproj" />
+    <ProjectReference Include="..\..\src\ArchLens.Analysis\ArchLens.Analysis.csproj" />
+    <ProjectReference Include="..\..\src\ArchLens.Extraction.Metadata\ArchLens.Extraction.Metadata.csproj" />
+    <ProjectReference Include="..\..\src\ArchLens.Rules.Yaml\ArchLens.Rules.Yaml.csproj" />
+  </ItemGroup>
+</Project>

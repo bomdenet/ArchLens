@@ -33,6 +33,35 @@ public static class RawAnalyzerBundleStore
         Bundles.TryGetValue(graph, out bundle);
 }
 
+public sealed record ExtractionTimingBreakdown
+{
+    public required string Backend { get; init; }
+    public required string CacheStatus { get; init; }
+    public double TotalMs { get; init; }
+    public double? TargetResolveMs { get; init; }
+    public double? WorkspaceLoadMs { get; init; }
+    public double? CompileMs { get; init; }
+    public double? ExtractionMs { get; init; }
+    public double? FinalizeMs { get; init; }
+    public double? CacheLookupMs { get; init; }
+    public double? CachePersistMs { get; init; }
+}
+
+/// <summary>
+/// Transient ConditionalWeakTable store attaching phase-timing telemetry to a CodeGraph
+/// without altering SnapshotId or persistent snapshot serialization schemas.
+/// </summary>
+public static class ExtractionTimingStore
+{
+    private static readonly ConditionalWeakTable<CodeGraph, ExtractionTimingBreakdown> Timings = new();
+
+    public static void Attach(CodeGraph graph, ExtractionTimingBreakdown timing) =>
+        Timings.AddOrUpdate(graph, timing);
+
+    public static bool TryGet(CodeGraph graph, out ExtractionTimingBreakdown? timing) =>
+        Timings.TryGetValue(graph, out timing);
+}
+
 /// <summary>
 /// Shared JSON serialization shape used by both persistent snapshot caches and baseline files.
 /// Optional fields default cleanly so older baseline JSON documents remain readable.

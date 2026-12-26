@@ -831,6 +831,10 @@ internal static class RoslynTypeGraphExtractor
             [MetadataKeys.MethodKind] = impl.MethodKind.ToString(),
             [MetadataKeys.OutputKind] = outputKind
         };
+        if (impl.MethodKind is not (MethodKind.Constructor or MethodKind.StaticConstructor))
+        {
+            methodMeta[MetadataKeys.ReturnType] = SymbolDependencyExtractor.FormatTypeDisplay(impl.ReturnType);
+        }
         if (isReusableLibrary) methodMeta[MetadataKeys.IsReusableLibrary] = "true";
         if (isDelegateInvoke)
         {

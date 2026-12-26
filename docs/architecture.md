@@ -107,6 +107,12 @@ Opening a C# solution through `MSBuildWorkspace` takes seconds on medium-to-larg
 - Subsequent MCP calls reuse the snapshot and avoid a full reload when no files changed; only `refresh: true` forces re-extraction.
 - In-memory snapshot cache entries and warm Roslyn workspace sessions are bounded by LRU capacity and idle timeout. Implicit session baselines are retained separately (bounded to 64 per process), and persistent SQLite baselines are pruned when the serialization format version changes.
 
+## Observability and Benchmarks
+
+- Extractors and `WorkspaceSessionManager` attach transient phase-timing telemetry (`ExtractionTimingBreakdown`) via `ExtractionTimingStore` (`ConditionalWeakTable`) so snapshot IDs and SQLite cache schemas stay unaffected.
+- CLI `--verbose` prints phase timings to `stderr` without modifying `stdout` payloads.
+- [`benchmarks/ArchLens.Benchmarks`](../benchmarks/ArchLens.Benchmarks/README.md) provides a standalone `BenchmarkDotNet` suite covering a synthetic 60-project graph and IL/metadata extraction.
+
 ## Related Documentation
 
 - [CLI reference](cli.md)

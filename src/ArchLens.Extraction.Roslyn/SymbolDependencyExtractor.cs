@@ -38,6 +38,9 @@ internal static class SymbolDependencyExtractor
         return fileTag is null ? baseId : $"{baseId}@{fileTag}";
     }
 
+    public static string FormatTypeDisplay(ITypeSymbol type) =>
+        type.ToDisplayString(ConstructedTypeIdFormat);
+
     /// <summary>
     /// Formats a type symbol preserving closed generic arguments (e.g. IRepository&lt;Order&gt; vs IRepository&lt;Config&gt;),
     /// while open/unbound generics format via OriginalDefinition (e.g. IRepository&lt;T&gt;).

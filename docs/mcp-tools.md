@@ -205,7 +205,7 @@ Compares the current workspace with a git ref, an explicit baseline file, the se
 
 **Parameters:** `path`; `rulesPath`; `preset`; `rootNamespace`; `resetBaseline`; `baselineFile`; `saveBaseline`; `maxViolations` (1–200, default `50`); `offset`; `summaryOnly`; `includeTests`; `includeMethods`; `includeDegraded`; `targetFramework`; `backend`; `gitRef`.
 
-**Returns:** `baselineSource`, `baselineRulesDiffer`, `identicalSnapshot`, `loadStatus`, and a nested `diff` object with cycle/type/edge/violation/complexity/cognitive/dead-code deltas, added/resolved cycles, and paged new/resolved violations.
+**Returns:** `baselineSource`, `baselineRulesDiffer`, `identicalSnapshot`, `loadStatus`, and a nested `diff` object with cycle/type/edge/violation/complexity/cognitive/dead-code deltas, `totalBreakingChanges`, added/resolved cycles, and paged new/resolved violations and `breakingChanges`.
 
 - `gitRef` cannot be combined with `saveBaseline`, `resetBaseline`, or `baselineFile`.
 - `saveBaseline` and `resetBaseline` are mutually exclusive.

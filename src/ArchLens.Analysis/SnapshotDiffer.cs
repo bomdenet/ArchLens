@@ -72,7 +72,7 @@ internal static class SnapshotDiffer
             baseline,
             current);
 
-        return new SnapshotDiffResult
+        var result = new SnapshotDiffResult
         {
             BaselineSnapshotId = baseline.SnapshotId,
             CurrentSnapshotId = current.SnapshotId,
@@ -98,6 +98,8 @@ internal static class SnapshotDiffer
             DeadCodeCountDelta = deadCodeCountDelta,
             BaselineSource = baselineSource
         };
+        return SnapshotDiffGraphComparer.AttachBreakingChanges(
+            result, baseline.Graph, current.Graph, excludeDegradedProjects, emptyBaseline);
     }
 
     private static int? ComputeCognitiveDelta(

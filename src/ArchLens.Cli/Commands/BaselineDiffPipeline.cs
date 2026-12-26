@@ -186,8 +186,10 @@ internal static class BaselineDiffPresenter
         var hasNewErrors = diff.NewViolations.Any(v => v.Severity == RuleSeverity.Error) ||
                            (outcome.UsesDefaultCycleDiff && diff.AddedCycles.Count > 0);
         var hasNewWarningsOrErrors = hasNewErrors || diff.NewViolations.Any(v => v.Severity == RuleSeverity.Warning);
+        var hasBreakingChanges = diff.BreakingChanges is { Count: > 0 };
         return (req.Options.ContainsKey("fail-on-new-errors") && hasNewErrors) ||
-               (req.Options.ContainsKey("fail-on-new-warnings") && hasNewWarningsOrErrors) ? 1 : 0;
+               (req.Options.ContainsKey("fail-on-new-warnings") && hasNewWarningsOrErrors) ||
+               (req.Options.ContainsKey("fail-on-breaking") && hasBreakingChanges) ? 1 : 0;
     }
 }
 

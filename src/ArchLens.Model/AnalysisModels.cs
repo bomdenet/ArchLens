@@ -68,6 +68,30 @@ public sealed record ImpactAnalysisResult(
     string? Note = null,
     IReadOnlyList<ImpactNode>? TopDirectDependents = null);
 
+public enum ApiBreakingChangeKind
+{
+    RemovedType,
+    RemovedMember,
+    AccessibilityNarrowed,
+    SignatureChanged,
+    KindChanged,
+    BecameAbstract,
+    BecameStatic,
+    RemovedStatic
+}
+
+public sealed record PublicApiBreakingChange(
+    ApiBreakingChangeKind Kind,
+    NodeKind Scope,
+    string Symbol,
+    string Message,
+    AccessibilityKind? PreviousAccessibility = null,
+    AccessibilityKind? CurrentAccessibility = null,
+    string? PreviousSignature = null,
+    string? CurrentSignature = null,
+    string? ProjectName = null,
+    SourceLocation? Location = null);
+
 public sealed record SnapshotDiffResult
 {
     public required string BaselineSnapshotId { get; init; }
@@ -90,6 +114,7 @@ public sealed record SnapshotDiffResult
     public int? TotalCognitiveDelta { get; init; }
     public int? DeadCodeCountDelta { get; init; }
     public string? BaselineSource { get; init; }
+    public IReadOnlyList<PublicApiBreakingChange>? BreakingChanges { get; init; }
 }
 
 public sealed record DiRegistration(

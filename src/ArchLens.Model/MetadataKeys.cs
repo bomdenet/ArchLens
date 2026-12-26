@@ -56,6 +56,7 @@ public static class MetadataKeys
     public const string ReferencedByDebuggerDisplay = "referencedByDebuggerDisplay";
     public const string ReferencedByRazorView = "referencedByRazorView";
     public const string ReferencedByTests = "referencedByTests";
+    public const string ReturnType = "returnType";
     public const string SyntheticKind = "syntheticKind";
     public const string TestReferencesScanned = "testReferencesScanned";
     public const string TopMethods = "topMethods";

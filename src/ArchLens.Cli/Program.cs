@@ -15,6 +15,7 @@ internal static class Program
             return parsed.ExitCode;
         }
 
+        var wallStart = System.Diagnostics.Stopwatch.GetTimestamp();
         using var ctx = new CliContext(parsed.Request);
         try
         {
@@ -24,6 +25,13 @@ internal static class Program
         {
             ArchLensDiagnostics.Report("cli", "Unhandled CLI exception.", ex);
             return ctx.HandleUnhandledException(ex);
+        }
+        finally
+        {
+            CliTimingReporter.WriteIfVerbose(
+                parsed.Request,
+                ArchLens.Runtime.SessionTimingRecorder.GetLast(ctx.SessionManager),
+                System.Diagnostics.Stopwatch.GetElapsedTime(wallStart));
         }
     }
 

@@ -68,6 +68,27 @@ internal static class SnapshotDiffGraphComparer
     public static bool ResolveVacuousConfiguration(RuleCheckReport? currReport) =>
         currReport?.VacuousConfiguration ?? false;
 
+    public static SnapshotDiffResult AttachBreakingChanges(
+        SnapshotDiffResult result,
+        CodeGraph baseline,
+        CodeGraph current,
+        bool excludeDegradedProjects,
+        bool emptyBaseline)
+    {
+        var breakingChanges = PublicApiDiffAnalyzer.Diff(baseline, current, excludeDegradedProjects);
+        var note = result.Note;
+        if (!emptyBaseline && baseline.MethodsIncluded != current.MethodsIncluded)
+        {
+            const string skipNote = "Member-level public API breaking-change diff was skipped because only one snapshot includes method nodes (pass --include-methods / includeMethods: true on both snapshots).";
+            note = string.IsNullOrWhiteSpace(note) ? skipNote : $"{note} {skipNote}";
+        }
+        return result with
+        {
+            BreakingChanges = breakingChanges,
+            Note = note
+        };
+    }
+
     private static IReadOnlyList<CycleInfo> FindDiffCycles(
         CodeGraph graph,
         IReadOnlyList<RuleViolation> violations,

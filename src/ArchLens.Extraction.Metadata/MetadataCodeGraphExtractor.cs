@@ -62,10 +62,13 @@ internal static class MetadataCodeGraphPipeline
         ExtractionOptions? options = null,
         CancellationToken cancellationToken = default)
     {
+        var totalStart = System.Diagnostics.Stopwatch.GetTimestamp();
         options ??= new ExtractionOptions();
         var fullTarget = Path.GetFullPath(targetPath);
         var diagnostics = new List<ExtractionDiagnostic>();
+        var resolveStart = System.Diagnostics.Stopwatch.GetTimestamp();
         var discovery = MetadataAssemblyDiscovery.DiscoverAssemblies(fullTarget, options, diagnostics);
+        var resolveMs = System.Diagnostics.Stopwatch.GetElapsedTime(resolveStart).TotalMilliseconds;
         var rootDir = discovery.RootDir;
         var assemblyPaths = discovery.Assemblies;
 
@@ -79,6 +82,7 @@ internal static class MetadataCodeGraphPipeline
         var failedFiles = new List<string>();
         try
         {
+            var loadStart = System.Diagnostics.Stopwatch.GetTimestamp();
             LoadAssemblies(assemblyPaths, discovery, diagnostics, cancellationToken, loaded, nonManagedFiles, failedFiles);
             if (loaded.Count == 0)
             {
@@ -89,11 +93,29 @@ internal static class MetadataCodeGraphPipeline
             {
                 loaded = FilterAssembliesByTargetFramework(loaded, options.TargetFramework, fullTarget);
             }
+            var loadMs = System.Diagnostics.Stopwatch.GetElapsedTime(loadStart).TotalMilliseconds;
 
+            var extractStart = System.Diagnostics.Stopwatch.GetTimestamp();
             var (context, excludedSyntheticCount) = MetadataExtractionIndexer.BuildExtractionContext(loaded, options, discovery, rootDir);
             ExtractAssemblies(loaded, context, cancellationToken);
+            var extractionMs = System.Diagnostics.Stopwatch.GetElapsedTime(extractStart).TotalMilliseconds;
+
+            var finalizeStart = System.Diagnostics.Stopwatch.GetTimestamp();
             MetadataGraphSnapshotBuilder.ApplyPostExtractionMetadata(context);
-            return Task.FromResult(MetadataGraphSnapshotBuilder.BuildSnapshot(fullTarget, rootDir, options, discovery, context, diagnostics, failedFiles, excludedSyntheticCount));
+            var snapshot = MetadataGraphSnapshotBuilder.BuildSnapshot(fullTarget, rootDir, options, discovery, context, diagnostics, failedFiles, excludedSyntheticCount);
+            var finalizeMs = System.Diagnostics.Stopwatch.GetElapsedTime(finalizeStart).TotalMilliseconds;
+
+            ExtractionTimingStore.Attach(snapshot.Graph, new ExtractionTimingBreakdown
+            {
+                Backend = "IL",
+                CacheStatus = "cold",
+                TotalMs = System.Diagnostics.Stopwatch.GetElapsedTime(totalStart).TotalMilliseconds,
+                TargetResolveMs = resolveMs,
+                WorkspaceLoadMs = loadMs,
+                ExtractionMs = extractionMs,
+                FinalizeMs = finalizeMs
+            });
+            return Task.FromResult(snapshot);
         }
         finally
         {

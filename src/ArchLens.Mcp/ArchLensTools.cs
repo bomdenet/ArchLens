@@ -647,7 +647,7 @@ public sealed class ArchLensTools(
         }, cancellationToken);
 
     [McpServerTool(Name = "diff", Title = "Diff Baseline", ReadOnly = false, Destructive = true, Idempotent = false, OpenWorld = false)]
-    [Description("Use before committing or opening a PR: compare C#/.NET cycles, violations, complexity, and dead-code deltas against a git ref, baseline file, session, or local SQLite baseline. Pass saveBaseline or resetBaseline to persist or clear baseline state.")]
+    [Description("Use before committing or opening a PR: compare C#/.NET cycles, violations, complexity, dead-code deltas, and public API breaking changes against a git ref, baseline file, session, or local SQLite baseline. Pass saveBaseline or resetBaseline to persist or clear baseline state.")]
     public Task<CallToolResult> DiffAgainstBaselineAsync(
         [Description("Target .slnx/.sln/.csproj/.dll/.exe or dir.")] string path,
         [Description("Path to .archlens.yaml.")] string? rulesPath = null,

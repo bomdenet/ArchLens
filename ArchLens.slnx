@@ -14,4 +14,7 @@
   <Folder Name="/tests/">
     <Project Path="tests/ArchLens.Tests/ArchLens.Tests.csproj" />
   </Folder>
+  <Folder Name="/benchmarks/">
+    <Project Path="benchmarks/ArchLens.Benchmarks/ArchLens.Benchmarks.csproj" />
+  </Folder>
 </Solution>

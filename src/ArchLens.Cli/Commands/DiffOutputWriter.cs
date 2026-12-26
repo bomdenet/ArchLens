@@ -20,6 +20,10 @@ internal static class DiffOutputWriter
         {
             AddCycleViolations(sarifViolations, diff.AddedCycles);
         }
+        if (diff.BreakingChanges is { Count: > 0 } breakingChanges)
+        {
+            AddBreakingChangeViolations(sarifViolations, breakingChanges, ctx.Request.Options.ContainsKey("fail-on-breaking"));
+        }
 
         if (!string.IsNullOrWhiteSpace(scopeWarning))
         {
@@ -59,6 +63,24 @@ internal static class DiffOutputWriter
                 Message: $"New {c.Scope} cycle detected ({c.Nodes.Count} nodes, {c.InternalEdgeCount} edges): {display}",
                 NodeId: c.Nodes.FirstOrDefault(),
                 Location: c.SampleEdges?.FirstOrDefault()?.Location));
+        }
+    }
+
+    private static void AddBreakingChangeViolations(
+        List<RuleViolation> violations,
+        IReadOnlyList<PublicApiBreakingChange> breakingChanges,
+        bool asError)
+    {
+        var severity = asError ? RuleSeverity.Error : RuleSeverity.Warning;
+        foreach (var change in breakingChanges)
+        {
+            violations.Add(new RuleViolation(
+                RuleId: "ARCHLENS-API-BREAKING",
+                RuleName: "Public API breaking change",
+                Severity: severity,
+                Message: $"[{change.Kind}] {change.Message}",
+                NodeId: change.Symbol,
+                Location: change.Location));
         }
     }
 
@@ -128,13 +150,15 @@ internal static class DiffOutputWriter
 
         w.WriteLine($"  Types delta: {FormatDelta(diff.TypeCountDelta)} | Edges delta: {FormatDelta(diff.EdgeCountDelta)} | Cycles delta: {FormatDelta(diff.CycleCountDelta)} | Violations delta: {FormatDelta(diff.ViolationCountDelta)}");
 
-        var metricDeltas = new List<string>(3);
+        var metricDeltas = new List<string>(4);
         if (diff.TotalComplexityDelta.HasValue)
             metricDeltas.Add($"Total complexity delta: {FormatDelta(diff.TotalComplexityDelta.Value)}");
         if (diff.TotalCognitiveDelta.HasValue)
             metricDeltas.Add($"Total cognitive delta: {FormatDelta(diff.TotalCognitiveDelta.Value)}");
         if (diff.DeadCodeCountDelta.HasValue)
             metricDeltas.Add($"Dead-code delta: {FormatDelta(diff.DeadCodeCountDelta.Value)}");
+        if (diff.BreakingChanges is { Count: > 0 } breaking)
+            metricDeltas.Add($"Breaking changes: {breaking.Count}");
         if (metricDeltas.Count > 0)
             w.WriteLine($"  {string.Join(" | ", metricDeltas)}");
 
@@ -176,6 +200,15 @@ internal static class DiffOutputWriter
             foreach (var v in diff.ResolvedViolations)
             {
                 w.WriteLine($"  - [{v.Severity}] {v.RuleId}: {v.Message}");
+            }
+        }
+        if (diff.BreakingChanges is { Count: > 0 } breakingChanges)
+        {
+            w.WriteLine($"\nPublic API Breaking Changes ({breakingChanges.Count}):");
+            foreach (var change in breakingChanges)
+            {
+                var loc = change.Location is not null ? $" at {change.Location.ToShortString()}" : string.Empty;
+                w.WriteLine($"  ! [{change.Kind}] {change.Message}{loc}");
             }
         }
     }

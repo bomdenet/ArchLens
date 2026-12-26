@@ -53,16 +53,12 @@ public sealed class WorkspaceSessionManager : IDisposable
 
         var extractorList = extractors.ToList();
         _extractors = extractorList;
-        _workspaceHooks = workspaceHooks ?? ResolveWorkspaceHooks(extractorList);
+        _workspaceHooks = workspaceHooks ?? RuntimeWorkspaceHooksResolver.Resolve(extractorList);
         _persistentCache = persistentCache;
         _maxCachedSessions = maxCachedSessions;
         _sessionIdleTimeout = sessionIdleTimeout ?? DefaultSessionIdleTimeout;
         _timeProvider = timeProvider ?? TimeProvider.System;
     }
-
-    private static IRuntimeWorkspaceHooks ResolveWorkspaceHooks(IReadOnlyList<ICodeGraphExtractor> extractors) =>
-        extractors.OfType<IRuntimeWorkspaceHooksProvider>().FirstOrDefault()?.WorkspaceHooks
-        ?? NullRuntimeWorkspaceHooks.Instance;
 
     /// <summary>Number of snapshots currently retained in the in-memory session cache.</summary>
     public int CachedSessionCount => _entries.Count;
@@ -75,6 +71,7 @@ public sealed class WorkspaceSessionManager : IDisposable
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
+        var opStart = System.Diagnostics.Stopwatch.GetTimestamp();
         var extractor = SelectExtractor(targetPath, options);
         var opt = options ?? new ExtractionOptions();
         var key = NormalizeKey(targetPath, opt, extractor.Name, ignoreAnalyzerFilters: true);
@@ -88,7 +85,7 @@ public sealed class WorkspaceSessionManager : IDisposable
         if (existing is not null)
         {
             var cachedResult = await TryServeExistingEntryAsync(
-                key, targetPath, options, opt, existing, extractor, requestedAnalyzerFilterSig, cancellationToken);
+                key, targetPath, options, opt, existing, extractor, requestedAnalyzerFilterSig, opStart, cancellationToken);
             if (cachedResult is not null)
             {
                 return cachedResult;
@@ -96,7 +93,7 @@ public sealed class WorkspaceSessionManager : IDisposable
         }
 
         return await LoadColdAsync(
-            key, targetPath, options, opt, forceRefresh, extractor, requestedAnalyzerFilterSig, cancellationToken);
+            key, targetPath, options, opt, forceRefresh, extractor, requestedAnalyzerFilterSig, opStart, cancellationToken);
     }
 
     private CacheEntry? GetLiveCacheEntry(string key, bool forceRefresh)
@@ -125,6 +122,7 @@ public sealed class WorkspaceSessionManager : IDisposable
         CacheEntry existing,
         ICodeGraphExtractor extractor,
         string requestedAnalyzerFilterSig,
+        long opStart,
         CancellationToken cancellationToken)
     {
         var (changedFiles, forceFull) = existing.Tracker.ConsumeChangedFiles();
@@ -137,6 +135,7 @@ public sealed class WorkspaceSessionManager : IDisposable
             var warmResult = TryServeWarmEntry(existing, targetPath, options, opt, requestedAnalyzerFilterSig);
             if (warmResult is not null)
             {
+                SessionTimingRecorder.RecordCacheHit(this, warmResult.Graph, extractor.Name, "memory-hit", opStart);
                 return warmResult;
             }
             forceFull = true;
@@ -146,7 +145,7 @@ public sealed class WorkspaceSessionManager : IDisposable
         {
             return await ExtractIncrementallyAsync(
                 key, targetPath, options, opt, existing, extractor, incremental,
-                changedFiles, requestedAnalyzerFilterSig, cancellationToken);
+                changedFiles, requestedAnalyzerFilterSig, opStart, cancellationToken);
         }
 
         existing.Tracker.MarkForceFullReload();
@@ -201,6 +200,7 @@ public sealed class WorkspaceSessionManager : IDisposable
         IIncrementalCodeGraphExtractor incremental,
         IReadOnlySet<string> changedFiles,
         string requestedAnalyzerFilterSig,
+        long opStart,
         CancellationToken cancellationToken)
     {
         IDisposable? targetGate = null;
@@ -237,7 +237,10 @@ public sealed class WorkspaceSessionManager : IDisposable
                 }
             }
             Touch(existing);
+            var persistStart = System.Diagnostics.Stopwatch.GetTimestamp();
             PersistToCache(diskKey, existing.Tracker, updated);
+            var persistMs = System.Diagnostics.Stopwatch.GetElapsedTime(persistStart).TotalMilliseconds;
+            SessionTimingRecorder.RecordLoad(this, updated.Graph, extractor.Name, "incremental", opStart, null, persistMs);
             return updated;
         }
         catch
@@ -259,6 +262,7 @@ public sealed class WorkspaceSessionManager : IDisposable
         bool forceRefresh,
         ICodeGraphExtractor extractor,
         string requestedAnalyzerFilterSig,
+        long opStart,
         CancellationToken cancellationToken)
     {
         var watchBinaries = extractor.Name.Equals("IL", StringComparison.OrdinalIgnoreCase);
@@ -276,10 +280,13 @@ public sealed class WorkspaceSessionManager : IDisposable
         try
         {
             // Tier 3: Check persistent disk cache (SQLite) on cold start using stored watched roots
+            var cacheLookupStart = System.Diagnostics.Stopwatch.GetTimestamp();
             var diskSnapshot = TryLoadFromPersistentDiskCache(key, forceRefresh, opt, state);
+            var cacheLookupMs = System.Diagnostics.Stopwatch.GetElapsedTime(cacheLookupStart).TotalMilliseconds;
             if (diskSnapshot is not null)
             {
                 StoreEntry(key, diskSnapshot, state.Tracker, extractor, requestedAnalyzerFilterSig);
+                SessionTimingRecorder.RecordCacheHit(this, diskSnapshot.Graph, extractor.Name, "disk-hit", opStart, cacheLookupMs);
                 return diskSnapshot;
             }
 
@@ -310,7 +317,10 @@ public sealed class WorkspaceSessionManager : IDisposable
                     state.InitialWatchRoot, snapshot, state.Tracker, state.WatchBinaries);
             }
             StoreEntry(key, snapshot, state.Tracker, extractor, requestedAnalyzerFilterSig);
+            var persistStart = System.Diagnostics.Stopwatch.GetTimestamp();
             PersistToCache(key, state.Tracker, snapshot);
+            var persistMs = System.Diagnostics.Stopwatch.GetElapsedTime(persistStart).TotalMilliseconds;
+            SessionTimingRecorder.RecordLoad(this, snapshot.Graph, extractor.Name, "cold", opStart, cacheLookupMs, persistMs);
             return snapshot;
         }
         catch

@@ -108,9 +108,12 @@ internal static class McpRulesAndDiffFormatter
         var safeMax = Math.Clamp(maxViolations, 1, 200);
         var newPaged = summaryOnly ? null : diff.NewViolations.Skip(safeOffset).Take(safeMax).Select(ProjectViolation).ToList();
         var resolvedPaged = summaryOnly ? null : diff.ResolvedViolations.Skip(safeOffset).Take(safeMax).Select(ProjectViolation).ToList();
+        var breakingAll = diff.BreakingChanges ?? [];
+        var breakingPaged = summaryOnly ? null : breakingAll.Skip(safeOffset).Take(safeMax).Select(ProjectBreakingChange).ToList();
         var newTrunc = IsPageTruncated(newPaged, safeOffset, diff.NewViolations.Count);
         var resolvedTrunc = IsPageTruncated(resolvedPaged, safeOffset, diff.ResolvedViolations.Count);
-        var anyTrunc = newTrunc || resolvedTrunc;
+        var breakingTrunc = IsPageTruncated(breakingPaged, safeOffset, breakingAll.Count);
+        var anyTrunc = newTrunc || resolvedTrunc || breakingTrunc;
         var notes = BuildDiffNotes(identicalSnapshot, loadStatus, diff, scopeWarning);
 
         return new
@@ -141,13 +144,15 @@ internal static class McpRulesAndDiffFormatter
                 totalResolvedCycles = diff.ResolvedCycles.Count,
                 totalNewViolations = diff.NewViolations.Count,
                 totalResolvedViolations = diff.ResolvedViolations.Count,
+                totalBreakingChanges = breakingAll.Count,
                 offset = OffsetOrNull(safeOffset),
                 nextOffset = NextOffsetOrNull(anyTrunc, safeOffset, safeMax),
                 truncated = TrueOrNull(anyTrunc),
                 addedCycles = summaryOnly ? null : diff.AddedCycles,
                 resolvedCycles = summaryOnly ? null : diff.ResolvedCycles,
                 newViolations = newPaged,
-                resolvedViolations = resolvedPaged
+                resolvedViolations = resolvedPaged,
+                breakingChanges = breakingPaged
             }
         };
     }
@@ -234,6 +239,20 @@ internal static class McpRulesAndDiffFormatter
         nodeId = v.NodeId,
         targetNodeId = v.TargetNodeId,
         location = v.Location?.ToShortString()
+    };
+
+    private static object ProjectBreakingChange(PublicApiBreakingChange change) => new
+    {
+        kind = change.Kind,
+        scope = change.Scope,
+        symbol = change.Symbol,
+        message = change.Message,
+        previousAccessibility = change.PreviousAccessibility,
+        currentAccessibility = change.CurrentAccessibility,
+        previousSignature = change.PreviousSignature,
+        currentSignature = change.CurrentSignature,
+        project = change.ProjectName,
+        location = change.Location?.ToShortString()
     };
 
     private static bool? ApproximateFlag(RuleViolation v) =>

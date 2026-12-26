@@ -29,6 +29,7 @@ These options are accepted by most commands. Command-specific restrictions are l
 | `--json` | Shorthand for `--format json`. |
 | `--sarif` | Shorthand for `--format sarif`; supported by `check`, `diff`, and `analyzers`. |
 | `--version`, `-v` | Print the ArchLens version and exit. |
+| `--verbose` | Print phase timing breakdown (`cacheLookup`, `resolve`, `load`, `compile`, `extract`, `finalize`, `cachePersist`, `extractTotal`, `wallTotal`) to `stderr`. |
 | `--help`, `-h` | Print the built-in usage text and exit. |
 
 `--format` is restricted per command:
@@ -90,7 +91,7 @@ Use Roslyn (`--backend roslyn`, or a source target with `auto`) for:
 | `suggest-config` | `archlens suggest-config <path> [--output <file>] [--json]` | Infer a tailored `.archlens.yaml` from solution topology, namespace DAG, vendored code, and P95 cognitive complexity. |
 | `init` | `archlens init [dir] [--preset <name>] [--root-namespace <ns>] [--template-only] [--stdout\|--dry-run] [--output <file\|dir>] [--force] [--agent] [--json]` | Generate `.archlens.yaml`. Refuses to overwrite without `--force`, except `--agent` on an existing config updates only `AGENTS.md`. `--agent` adds or refreshes a managed ArchLens section in `AGENTS.md`. |
 | `baseline` | `archlens baseline <path> [--rules <yaml>] [--preset <name>] [--root-namespace <ns>] [--output <file\|dir>] [--include-degraded] [--include-tests] [--include-methods]` | Save a workspace baseline as `.archlens-baseline.json` and in the local SQLite cache. |
-| `diff` | `archlens diff <path> [--baseline\|--baseline-file <json>\|--git-ref <ref>] [--rules <yaml>] [--preset <name>] [--root-namespace <ns>] [--fail-on-new-errors] [--fail-on-new-warnings] [--include-degraded] [--include-tests] [--include-methods] [--format text\|json\|sarif] [--output <file>]` | Compare against a file, persisted SQLite baseline, or an ephemeral git worktree. |
+| `diff` | `archlens diff <path> [--baseline\|--baseline-file <json>\|--git-ref <ref>] [--rules <yaml>] [--preset <name>] [--root-namespace <ns>] [--fail-on-new-errors] [--fail-on-new-warnings] [--fail-on-breaking] [--include-degraded] [--include-tests] [--include-methods] [--format text\|json\|sarif] [--output <file>]` | Compare against a file, persisted SQLite baseline, or an ephemeral git worktree. |
 | `batch` | `archlens batch <path> (--commands "overview;hotspots --top 5;check" \| --file <path>) [--rules <yaml>] [--preset <name>] [--root-namespace <ns>] [--fail-on-warning] [--fail-on-captive] [--include-methods] [--include-analyzers] [--categories <list>] [--elevate-warnings] [--include-degraded] [--output <file>]` | Run several read-only commands against one snapshot. Supported subcommands: `overview`, `hotspots`, `check`, `dead-code`, `di`, `graph`. Output is JSON. |
 
 ### Agent Bootstrap
@@ -129,7 +130,7 @@ Use Roslyn (`--backend roslyn`, or a source target with `auto`) for:
 | Code | Meaning |
 | :--- | :--- |
 | `0` | Success or a clean check. |
-| `1` | Analysis findings triggered a gate: `check` errors, `check --fail-on-warning`, `diff --fail-on-new-errors`, `diff --fail-on-new-warnings`, `di --fail-on-captive`, `analyzers` errors, or a missing symbol in `inspect`/`impact`. |
+| `1` | Analysis findings triggered a gate: `check` errors, `check --fail-on-warning`, `diff --fail-on-new-errors`, `diff --fail-on-new-warnings`, `diff --fail-on-breaking`, `di --fail-on-captive`, `analyzers` errors, or a missing symbol in `inspect`/`impact`. |
 | `2` | Usage, configuration, or input error: unknown/repeated option, invalid value, invalid YAML/glob, vacuous `root_namespace`, missing/empty explicit rules file, missing baseline, invalid `--git-ref`, existing `.archlens.yaml` on `init` without `--force`, malformed ArchLens markers in `AGENTS.md`, ambiguous symbol, zero analyzable projects, or a degraded workspace/baseline without `--include-degraded` where the command requires a complete workspace. |
 
 `batch` returns the highest exit code produced by its subcommands. `report`, `baseline`, `di`, `analyzers`, `check`, and `diff` usually return `2` before printing a misleading “clean” headline when the workspace is degraded.
@@ -151,12 +152,13 @@ archlens diff . --baseline-file .archlens-baseline.json
 # Compare against an ephemeral git worktree
 archlens diff . --git-ref main
 
-# Fail CI on new errors or warnings
+# Fail CI on new errors, warnings, or public API breaking changes
 archlens diff . --git-ref main --fail-on-new-errors
 archlens diff . --git-ref main --fail-on-new-warnings
+archlens diff . --git-ref main --include-methods --fail-on-breaking
 ```
 
-`diff` evaluates both snapshots with the active rules and reports cycle/violation deltas, complexity and cognitive deltas, dead-code deltas, added/resolved cycles, and new/resolved violations. `baselineRulesDiffer` indicates changed YAML, preset selection, or root namespace when the baseline captured those settings. With no `no_cycles` rule configured, cycle deltas track actionable namespace cycles.
+`diff` evaluates both snapshots with the active rules and reports cycle/violation deltas, complexity and cognitive deltas, dead-code deltas, added/resolved cycles, new/resolved violations, and public API breaking changes (removed public types/members, narrowed accessibility, kind changes, signature/return-type changes, and breaking `abstract`/`static` changes). Member-level breaking-change detection runs when both snapshots include method nodes (`--include-methods`). `baselineRulesDiffer` indicates changed YAML, preset selection, or root namespace when the baseline captured those settings. With no `no_cycles` rule configured, cycle deltas track actionable namespace cycles.
 
 `--git-ref` cannot be combined with `--baseline` or `--baseline-file`.
 
