@@ -98,4 +98,6 @@ internal sealed class RoslynGraphExtractionState
     public bool HasUserDefinedConversions { get; set; }
     public Dictionary<string, HashSet<string>> GeneratedCalledMethodProjects { get; } = new(StringComparer.Ordinal);
     public Dictionary<string, HashSet<string>> GeneratedCalledTypeProjects { get; } = new(StringComparer.Ordinal);
+    public Dictionary<string, HashSet<string>> RazorReferencedByGeneratorProjects { get; } = new(StringComparer.Ordinal);
+    public HashSet<string> CoveredRazorSourcePaths { get; } = new(StringComparer.OrdinalIgnoreCase);
 }

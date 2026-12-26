@@ -101,8 +101,8 @@ Other oversized single-file modules worth splitting further if desired (all now 
    - `ForbidDependencyRule` evaluates `CodeGraph.ExternalDependencies` via `CountMatchedExternalTargets(graph)`, supporting rules forbidding internal layers from depending on external packages/namespaces such as `Microsoft.EntityFrameworkCore.*`, `Newtonsoft.Json.*`, or `System.Net.Http.*`.
 2. **Git Churn × Complexity (and Test Coverage) Hotspots** *(Completed in `0.25.0`)*
    - Added `GitChurnAnalyzer`, `CoverageReportParser` (Cobertura and OpenCover XML with DTD disabled), shared `HotspotSignalLoader`, and `HotspotSignalEnricher` powering `churn`/`git_churn`, `churn_complexity`/`risk`/`hotspot`, and `coverage`/`low_coverage` sorting across CLI (`--git-days`, `--coverage`) and MCP (`gitDays`, `coverageFile`).
-3. **Compiler / Source-Generator Output Instead of Regex Scanners**
-   - Leverage Roslyn source-generator trees (Razor, `System.Text.Json`, Mapperly, Mediator, Refit, Pure.DI) instead of maintaining thousands of lines of brittle regex heuristics.
+3. **Compiler / Source-Generator Output Instead of Regex Scanners** *(Completed in `0.26.0`)*
+   - Added `SourceGeneratorTreeExtractor` (semantic extraction from all compiled source-generator trees including Razor `.razor.g.cs`/`.cshtml.g.cs`, `#line`-tracked `CoveredRazorSourcePaths`, `KnownTypeIds` disambiguation, and skipping regex Razor fallback for covered files) and `SourceGeneratorContractAnalyzer` (`System.Text.Json`, `Riok.Mapperly`, `Refit`, `Mediator`, `Pure.DI`).
 4. **Broader DI Container Support**
    - `DiRegistrationExtractor` currently supports only `Microsoft.Extensions.DependencyInjection`. Adding Scrutor (`Scan`), Autofac, Lamar, Pure.DI, and Jab would significantly improve `di_analysis` and `dead_code` accuracy on real-world repositories.
 5. **Public API Breaking-Change Diff** *(Completed in `0.24.0`)*

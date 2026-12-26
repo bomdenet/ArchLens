@@ -28,7 +28,8 @@ internal static class RoslynGraphProvenancePhase
         state.MinimalApiProjectsByTarget.Count > 0 ||
         state.CalledFromMemberBodyByTarget.Count > 0 ||
         state.GeneratedCalledMethodProjects.Count > 0 ||
-        state.GeneratedCalledTypeProjects.Count > 0;
+        state.GeneratedCalledTypeProjects.Count > 0 ||
+        state.RazorReferencedByGeneratorProjects.Count > 0;
 
     private static Dictionary<string, string>? MergeNodeProvenance(
         CodeNode existing,
@@ -69,6 +70,9 @@ internal static class RoslynGraphProvenancePhase
         MergeByProjectFlag(
             node, rawId, state.GeneratedCalledTypeProjects,
             MetadataKeys.CalledByGeneratedCode, "calledByGeneratedCodeBy", ensureMeta);
+        MergeByProjectFlag(
+            node, rawId, state.RazorReferencedByGeneratorProjects,
+            MetadataKeys.ReferencedByRazorView, "referencedByRazorViewBy", ensureMeta);
     }
 
     private static void MergeMethodProvenance(

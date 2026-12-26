@@ -11,13 +11,17 @@ internal static class RoslynGraphRazorReferencePhase
         var projectByTypeId = BuildProjectByTypeId(state.Nodes);
         var allowedProjectsByProject = RoslynTypeGraphExtractor.BuildTransitiveProjectVisibility(state.ProjectInfos);
 
-        // Pass 2d: Record Razor markup / @inject / @layout / @code type references for ALL .razor components
+        var regexComponents = state.CoveredRazorSourcePaths.Count > 0
+            ? state.AllRazorComponents.Where(c => !state.CoveredRazorSourcePaths.Contains(c.RelativePath)).ToList()
+            : state.AllRazorComponents;
+
+        // Pass 2d: Record Razor markup / @inject / @layout / @code type references for .razor components not already covered by Roslyn source-generator trees
         RazorMetadataScanner.ResolveAndRecordReferences(
-            state.AllRazorComponents, state.KnownTypeIds, state.EdgeAggregator, projectByTypeId, allowedProjectsByProject);
+            regexComponents, state.KnownTypeIds, state.EdgeAggregator, projectByTypeId, allowedProjectsByProject);
         if (state.Options.IncludeMethods)
         {
             RazorMetadataScanner.ResolveMethodReferences(
-                state.AllRazorComponents, state.Nodes, state.EdgeAggregator, state.KnownTypeIds);
+                regexComponents, state.Nodes, state.EdgeAggregator, state.KnownTypeIds);
 
             // Wire unqualified @code method calls to methods inherited from @inherits base classes
             // (e.g. CallRequestRefresh() in MainLayout.razor inheriting BlazorLayoutComponent).
