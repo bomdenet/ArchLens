@@ -108,10 +108,10 @@ public sealed class ArchLensTools(
         }, cancellationToken);
 
     [McpServerTool(Name = "hotspots", Title = "Hotspots", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
-    [Description("Use to find high-risk C#/.NET types or methods by complexity, cognitive load, LCOM4, coupling, god-class score, instability, distance, lines, constructor size, or a custom metric.")]
+    [Description("Use to find high-risk C#/.NET types or methods by complexity, cognitive load, LCOM4, coupling, god-class score, instability, distance, lines, constructor size, git churn (churn), churn x complexity risk (churn_complexity/risk), coverage gaps (coverage), or a custom metric.")]
     public Task<CallToolResult> GetHotspotsAsync(
         [Description("Target .slnx/.sln/.csproj/.dll/.exe or dir.")] string path,
-        [Description("Metric: complexity, total_complexity, god_class, cognitive, total_cognitive, lcom4, coupling, afferent, instability, distance, lines, ctor, or custom.")] string sortBy = "complexity",
+        [Description("Metric: complexity, total_complexity, god_class, cognitive, total_cognitive, lcom4, coupling, afferent, instability, distance, lines, ctor, churn, churn_complexity (risk/hotspot), coverage (low_coverage), or custom.")] string sortBy = "complexity",
         string scope = "type",
         [Description("Glob filter.")] string? filter = null,
         [Description("Max items (1-100).")] int topN = 15,
@@ -122,11 +122,14 @@ public sealed class ArchLensTools(
         bool refresh = false,
         string? targetFramework = null,
         string? backend = null,
+        [Description("Git history window in days for churn hotspots (default 90 when sortBy uses churn).")] int? gitDays = null,
+        [Description("Path to Cobertura or OpenCover XML coverage report.")] string? coverageFile = null,
         CancellationToken cancellationToken = default) =>
         McpToolInputParser.ExecuteSafeAsync(path, async () =>
         {
             McpToolInputParser.RequirePositive(topN, "topN");
             McpToolInputParser.RequireNonNegative(offset, "offset");
+            if (gitDays.HasValue) McpToolInputParser.RequirePositive(gitDays.Value, "gitDays");
             var nodeScope = McpToolInputParser.ParseHotspotsScope(scope);
             McpToolInputParser.ValidateFilterGlob(filter);
             var opts = new ExtractionOptions(IncludeTestProjects: includeTests, IncludeMethods: nodeScope == NodeKind.Method, TargetFramework: McpToolInputParser.NormalizeTfm(targetFramework), Backend: backend);
@@ -134,9 +137,35 @@ public sealed class ArchLensTools(
             using var plugins = McpRuleLoader.LoadRepoPlugins(_pluginOptions, snapshot.Graph.RootPath, out _);
             McpResponseFormatter.ValidateHotspotFields(fields, plugins.MetricCalculators.Select(c => c.MetricName));
             var clampedTopN = Math.Clamp(topN, 1, 100);
-            var report = analyzer.GetHotspots(snapshot.Graph, sortBy, filter, nodeScope, int.MaxValue, plugins.MetricCalculators);
+            var resolvedCoverage = ResolveCoveragePath(snapshot.Graph.RootPath, coverageFile);
+            var (signals, signalWarning) = await HotspotSignalLoader.LoadAsync(
+                snapshot.Graph.RootPath, sortBy, gitDays, resolvedCoverage, cancellationToken);
+            var report = analyzer.GetHotspots(snapshot.Graph, sortBy, filter, nodeScope, int.MaxValue, plugins.MetricCalculators, signals);
+            report = AppendSignalWarning(report, signalWarning);
             return McpResponseFormatter.Ok(McpResponseFormatter.FormatHotspots(snapshot.Graph, report, offset, clampedTopN, fields, summaryOnly));
         }, cancellationToken);
+
+    private static string? ResolveCoveragePath(string rootPath, string? coverageFile)
+    {
+        if (string.IsNullOrWhiteSpace(coverageFile)) return null;
+        var root = Path.GetFullPath(rootPath);
+        var resolved = Path.IsPathRooted(coverageFile)
+            ? Path.GetFullPath(coverageFile)
+            : Path.GetFullPath(Path.Combine(root, coverageFile));
+        var relative = Path.GetRelativePath(root, resolved);
+        if (Path.IsPathRooted(relative) || relative.Equals("..", StringComparison.Ordinal) || relative.StartsWith($"..{Path.DirectorySeparatorChar}", StringComparison.Ordinal))
+        {
+            throw new ArgumentException($"coverageFile '{coverageFile}' must reside inside the analyzed workspace '{root}'.");
+        }
+        return resolved;
+    }
+
+    private static HotspotsReport AppendSignalWarning(HotspotsReport report, string? warning)
+    {
+        if (string.IsNullOrWhiteSpace(warning)) return report;
+        var note = string.IsNullOrWhiteSpace(report.Note) ? warning : $"{report.Note} {warning}";
+        return report with { Note = note };
+    }
 
     [McpServerTool(Name = "check_rules", Title = "Check Rules", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
     [Description("Use after code changes to verify C#/.NET architecture rules from .archlens.yaml, a preset, or built-in defaults. Returns violations plus partial/degraded workspace status.")]

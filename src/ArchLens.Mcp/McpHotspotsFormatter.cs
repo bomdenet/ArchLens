@@ -13,7 +13,9 @@ internal static class McpHotspotsFormatter
         "cognitive", "cognitivecomplexity", "maxcognitive", "maxmethodcognitive", "maxmethodcognitivecomplexity",
         "peakcomplexitymethod", "peakcognitivemethod",
         "lcom4", "lines", "loc", "linecount", "ctor", "constructorparams", "constructorparametercount",
-        "location", "custommetrics", "godclassscore"
+        "location", "custommetrics", "godclassscore",
+        "gitcommits", "commits", "gitchurnlines", "churnlines", "churn",
+        "coveragerate", "coverage", "hotspotscore", "risk", "score"
     };
 
     public static object FormatHotspots(
@@ -72,7 +74,7 @@ internal static class McpHotspotsFormatter
                 ? $", or loaded custom metrics: {string.Join(", ", allowedCustom.OrderBy(n => n, StringComparer.OrdinalIgnoreCase))}"
                 : string.Empty;
             throw new ArgumentException(
-                $"Unknown hotspots fields: {string.Join(", ", invalid)}. Supported fields: all, name, nodeId, afferentCoupling (ca), efferentCoupling (ce), instability, abstractness, distanceFromMainSequence (distance), cyclomaticComplexity (cc), maxMethodComplexity (maxCc), cognitiveComplexity (cognitive), maxMethodCognitiveComplexity (maxMethodCognitive), lcom4, lineCount (lines), constructorParameterCount (ctor), godClassScore, location, customMetrics{customSuffix}.");
+                $"Unknown hotspots fields: {string.Join(", ", invalid)}. Supported fields: all, name, nodeId, afferentCoupling (ca), efferentCoupling (ce), instability, abstractness, distanceFromMainSequence (distance), cyclomaticComplexity (cc), maxMethodComplexity (maxCc), cognitiveComplexity (cognitive), maxMethodCognitiveComplexity (maxMethodCognitive), lcom4, lineCount (lines), constructorParameterCount (ctor), godClassScore, gitCommits, gitChurnLines, coverageRate, hotspotScore, location, customMetrics{customSuffix}.");
         }
     }
 
@@ -160,7 +162,65 @@ internal static class McpHotspotsFormatter
         var key = sortBy.ToLowerInvariant();
         if (TryAddComplexitySortMetrics(d, m, key, isApproximate)) return;
         if (TryAddCouplingSortMetrics(d, m, key)) return;
+        if (TryAddSignalSortMetrics(d, m, key)) return;
         AddFallbackSortMetrics(d, m, sortBy);
+    }
+
+    private static bool TryAddSignalSortMetrics(Dictionary<string, object?> d, NodeMetrics m, string key)
+    {
+        switch (key)
+        {
+            case "churn" or "git_churn":
+                AddChurnSortMetrics(d, m);
+                return true;
+            case "churn_complexity" or "risk" or "hotspot":
+                AddChurnComplexitySortMetrics(d, m);
+                return true;
+            case "coverage" or "low_coverage":
+                AddCoverageSortMetrics(d, m);
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private static void AddChurnSortMetrics(Dictionary<string, object?> d, NodeMetrics m)
+    {
+        SetOptionalGitCommits(d, m);
+        SetOptionalGitChurnLines(d, m);
+        SetOptionalHotspotScore(d, m);
+        SetOptionalCoverageRate(d, m);
+        AddComplexityPair(d, m);
+    }
+
+    private static void AddChurnComplexitySortMetrics(Dictionary<string, object?> d, NodeMetrics m)
+    {
+        SetOptionalHotspotScore(d, m);
+        SetOptionalGitCommits(d, m);
+        SetOptionalGitChurnLines(d, m);
+        SetOptionalCoverageRate(d, m);
+        if (m.Kind != NodeKind.Method)
+        {
+            d["lcom4"] = m.Lcom4;
+        }
+        AddComplexityPair(d, m);
+    }
+
+    private static void AddCoverageSortMetrics(Dictionary<string, object?> d, NodeMetrics m)
+    {
+        SetOptionalCoverageRate(d, m);
+        SetOptionalGitCommits(d, m);
+        SetOptionalHotspotScore(d, m);
+        AddComplexityPair(d, m);
+    }
+
+    private static void AddComplexityPair(Dictionary<string, object?> d, NodeMetrics m)
+    {
+        d["cyclomaticComplexity"] = m.CyclomaticComplexity;
+        if (m.Kind != NodeKind.Method)
+        {
+            d[MetadataKeys.MaxMethodComplexity] = m.MaxMethodComplexity;
+        }
     }
 
     private static bool TryAddComplexitySortMetrics(
@@ -370,8 +430,17 @@ internal static class McpHotspotsFormatter
             d["godClassScore"] = ArchitectureAnalyzerService.ComputeGodClassScore(m);
         }
         d["lineCount"] = m.LineCount;
+        AddOptionalSignalFields(d, m);
         if (m.Location is not null) d["location"] = m.Location.ToShortString();
         if (m.CustomMetrics is { Count: > 0 }) d["customMetrics"] = m.CustomMetrics;
+    }
+
+    private static void AddOptionalSignalFields(Dictionary<string, object?> d, NodeMetrics m)
+    {
+        SetOptionalGitCommits(d, m);
+        SetOptionalGitChurnLines(d, m);
+        SetOptionalCoverageRate(d, m);
+        SetOptionalHotspotScore(d, m);
     }
 
     private static void AddRequestedHotspotFields(Dictionary<string, object?> d, NodeMetrics m, HashSet<string> fields, bool isApproximate)
@@ -437,6 +506,8 @@ internal static class McpHotspotsFormatter
         string field,
         string normalized)
     {
+        if (TryAddSignalField(d, m, normalized)) return;
+
         switch (normalized)
         {
             case "lines" or "loc" or "linecount": d["lineCount"] = m.LineCount; return;
@@ -445,6 +516,38 @@ internal static class McpHotspotsFormatter
             case "custommetrics": SetCustomMetrics(d, m); return;
             default: SetMatchingCustomMetric(d, m, field); return;
         }
+    }
+
+    private static bool TryAddSignalField(Dictionary<string, object?> d, NodeMetrics m, string normalized)
+    {
+        switch (normalized)
+        {
+            case "gitcommits" or "commits": SetOptionalGitCommits(d, m); return true;
+            case "gitchurnlines" or "churnlines" or "churn": SetOptionalGitChurnLines(d, m); return true;
+            case "coveragerate" or "coverage": SetOptionalCoverageRate(d, m); return true;
+            case "hotspotscore" or "risk" or "score": SetOptionalHotspotScore(d, m); return true;
+            default: return false;
+        }
+    }
+
+    private static void SetOptionalGitCommits(Dictionary<string, object?> d, NodeMetrics m)
+    {
+        if (m.GitCommits.HasValue) d["gitCommits"] = m.GitCommits.Value;
+    }
+
+    private static void SetOptionalGitChurnLines(Dictionary<string, object?> d, NodeMetrics m)
+    {
+        if (m.GitChurnLines.HasValue) d["gitChurnLines"] = m.GitChurnLines.Value;
+    }
+
+    private static void SetOptionalCoverageRate(Dictionary<string, object?> d, NodeMetrics m)
+    {
+        if (m.CoverageRate.HasValue) d["coverageRate"] = m.CoverageRate.Value;
+    }
+
+    private static void SetOptionalHotspotScore(Dictionary<string, object?> d, NodeMetrics m)
+    {
+        if (m.HotspotScore.HasValue) d["hotspotScore"] = m.HotspotScore.Value;
     }
 
     private static void SetOptionalAbstractness(Dictionary<string, object?> d, NodeMetrics m)

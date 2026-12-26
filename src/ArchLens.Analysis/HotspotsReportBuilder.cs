@@ -54,7 +54,14 @@ internal static class HotspotsReportBuilder
         "cyclomatic",
         "cyclomatic_complexity",
         "total_complexity",
-        "total_cyclomatic"
+        "total_cyclomatic",
+        "churn",
+        "git_churn",
+        "churn_complexity",
+        "risk",
+        "hotspot",
+        "coverage",
+        "low_coverage"
     };
 
     private static readonly HashSet<string> GodClassSortKeys = new(StringComparer.Ordinal) { "god_class", "godclass" };
@@ -66,6 +73,9 @@ internal static class HotspotsReportBuilder
     private static readonly HashSet<string> CtorSortKeys = new(StringComparer.Ordinal) { "ctor", "constructor_params" };
     private static readonly HashSet<string> TotalComplexitySortKeys = new(StringComparer.Ordinal) { "total_complexity", "total_cyclomatic" };
     private static readonly HashSet<string> ComplexitySortKeys = new(StringComparer.Ordinal) { "complexity", "cyclomatic", "cyclomatic_complexity" };
+    private static readonly HashSet<string> ChurnSortKeys = new(StringComparer.Ordinal) { "churn", "git_churn" };
+    private static readonly HashSet<string> ChurnComplexitySortKeys = new(StringComparer.Ordinal) { "churn_complexity", "risk", "hotspot" };
+    private static readonly HashSet<string> CoverageSortKeys = new(StringComparer.Ordinal) { "coverage", "low_coverage" };
 
     public static HotspotsReport GetHotspots(
         MetricsEngine metricsEngine,
@@ -74,10 +84,11 @@ internal static class HotspotsReportBuilder
         string? filterPattern = null,
         NodeKind scope = NodeKind.Type,
         int topN = 15,
-        IEnumerable<ICustomMetricCalculator>? extraMetricCalculators = null)
+        IEnumerable<ICustomMetricCalculator>? extraMetricCalculators = null,
+        HotspotSignalSet? signals = null)
     {
         var key = (sortBy ?? string.Empty).Trim().ToLowerInvariant();
-        ValidateArguments(graph, scope, key, sortBy);
+        ValidateArguments(graph, scope, key, sortBy, signals);
 
         var metricsMap = CalculateMetricsMap(metricsEngine, graph, scope, extraMetricCalculators);
         var filtered = metricsMap.Values
@@ -88,6 +99,7 @@ internal static class HotspotsReportBuilder
         (filtered, hotspotsNote) = ApplyDefaultMetricExclusions(graph, scope, key, filterPattern, filtered);
 
         ValidateKnownMetricOrThrow(key, sortBy, metricsMap, metricsEngine, extraMetricCalculators);
+        filtered = HotspotSignalEnricher.Enrich(graph, scope, filtered, signals);
 
         var ordered = OrderMetrics(filtered, key, sortBy);
         var items = ordered.Take(Math.Max(1, topN)).ToList();
@@ -97,7 +109,7 @@ internal static class HotspotsReportBuilder
         return new HotspotsReport(scope, sortBy!, metricsMap.Count, items, hotspotsNote, matchedCount);
     }
 
-    private static void ValidateArguments(CodeGraph graph, NodeKind scope, string key, string? sortBy)
+    private static void ValidateArguments(CodeGraph graph, NodeKind scope, string key, string? sortBy, HotspotSignalSet? signals)
     {
         if (key == "distance" && scope != NodeKind.Namespace)
         {
@@ -113,6 +125,23 @@ internal static class HotspotsReportBuilder
         if (graph.LoadStatus?.Approximate == true && CognitiveMetricKeys.Contains(key))
         {
             throw new ArgumentException("Cognitive complexity is unavailable with backend='il'. Use the Roslyn backend instead (--backend roslyn / backend: 'roslyn').");
+        }
+
+        ValidateSignals(key, sortBy, signals);
+    }
+
+    private static void ValidateSignals(string key, string? sortBy, HotspotSignalSet? signals)
+    {
+        if ((ChurnSortKeys.Contains(key) || ChurnComplexitySortKeys.Contains(key)) && signals?.FileChurn is null)
+        {
+            throw new ArgumentException(
+                $"Sorting by '{sortBy}' requires git churn signals. Provide git churn data with --git-days (CLI) or gitDays (MCP).");
+        }
+
+        if (CoverageSortKeys.Contains(key) && signals?.FileCoverage is null)
+        {
+            throw new ArgumentException(
+                $"Sorting by '{sortBy}' requires coverage signals. Provide a coverage XML file with --coverage (CLI) or coverageFile (MCP).");
         }
     }
 
@@ -189,7 +218,7 @@ internal static class HotspotsReportBuilder
             .ToList();
         var customHint = customNames.Count > 0 ? $" Custom metrics: {string.Join(", ", customNames)}." : string.Empty;
         throw new ArgumentException(
-            $"Unknown hotspots sortBy '{sortBy}'. Supported values: complexity, total_complexity, god_class, cognitive, total_cognitive, lcom4, coupling, afferent, instability, distance (namespace scope), lines, ctor.{customHint}");
+            $"Unknown hotspots sortBy '{sortBy}'. Supported values: complexity, total_complexity, god_class, cognitive, total_cognitive, lcom4, coupling, afferent, instability, distance (namespace scope), lines, ctor, churn, churn_complexity, coverage.{customHint}");
     }
 
     private static IOrderedEnumerable<NodeMetrics> OrderMetrics(
@@ -197,6 +226,10 @@ internal static class HotspotsReportBuilder
         string key,
         string? sortBy)
     {
+        if (IsSignalSortKey(key))
+        {
+            return OrderBySignalMetric(filtered, key);
+        }
         if (GodClassSortKeys.Contains(key))
         {
             return filtered
@@ -271,6 +304,35 @@ internal static class HotspotsReportBuilder
         return filtered
             .OrderByDescending(m => HasValidCustomMetric(m, sortBy!))
             .ThenByDescending(m => GetValidCustomMetric(m, sortBy!));
+    }
+
+    private static bool IsSignalSortKey(string key) =>
+        ChurnSortKeys.Contains(key) ||
+        ChurnComplexitySortKeys.Contains(key) ||
+        CoverageSortKeys.Contains(key);
+
+    private static IOrderedEnumerable<NodeMetrics> OrderBySignalMetric(
+        List<NodeMetrics> filtered,
+        string key)
+    {
+        if (ChurnSortKeys.Contains(key))
+        {
+            return filtered
+                .OrderByDescending(m => m.GitCommits ?? 0)
+                .ThenByDescending(m => m.GitChurnLines ?? 0)
+                .ThenByDescending(m => m.MaxMethodComplexity);
+        }
+        if (ChurnComplexitySortKeys.Contains(key))
+        {
+            return filtered
+                .OrderByDescending(m => m.HotspotScore ?? 0)
+                .ThenByDescending(m => m.GitCommits ?? 0)
+                .ThenByDescending(m => m.MaxMethodComplexity);
+        }
+        return filtered
+            .OrderBy(m => m.CoverageRate.HasValue ? 0 : 1)
+            .ThenBy(m => m.CoverageRate ?? 1.0)
+            .ThenByDescending(m => m.MaxMethodComplexity);
     }
 
     public static double ComputeGodClassScore(NodeMetrics m) =>

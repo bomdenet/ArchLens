@@ -620,7 +620,7 @@ public static partial class GitWorktreeBaselineExtractor
         return null;
     }
 
-    private static async Task<(int ExitCode, string StdOut, string StdErr)> RunProcessAsync(
+    internal static async Task<(int ExitCode, string StdOut, string StdErr)> RunProcessAsync(
         string fileName,
         IReadOnlyList<string> args,
         string workingDirectory,

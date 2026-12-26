@@ -96,13 +96,14 @@ Returns a dependency graph and detected cycles at project, namespace, type, or m
 
 Ranks top-N types, namespaces, or methods by a selected metric.
 
-**Parameters:** `path`; `sortBy` (default `complexity`); `scope` (`type|namespace|method`, default `type`); `filter`; `topN` (1–100, default `15`); `offset`; `fields`; `summaryOnly`; plus common `includeTests`, `refresh`, `targetFramework`, `backend`.
+**Parameters:** `path`; `sortBy` (default `complexity`); `scope` (`type|namespace|method`, default `type`); `filter`; `topN` (1–100, default `15`); `offset`; `fields`; `summaryOnly`; `gitDays` (positive integer; defaults to `90` when `sortBy` uses churn); `coverageFile` (path to Cobertura or OpenCover XML report); plus common `includeTests`, `refresh`, `targetFramework`, `backend`.
 
-**`sortBy` values:** `complexity`, `total_complexity`, `god_class`, `cognitive`, `total_cognitive`, `lcom4`, `coupling`, `afferent`, `instability`, `distance`, `lines`, `ctor`, or a loaded custom metric name.
+**`sortBy` values:** `complexity`, `total_complexity`, `god_class`, `cognitive`, `total_cognitive`, `lcom4`, `coupling`, `afferent`, `instability`, `distance`, `lines`, `ctor`, `churn` (`git_churn`), `churn_complexity` (`risk`, `hotspot`), `coverage` (`low_coverage`), or a loaded custom metric name.
 
 - `god_class`, `lcom4`, and `ctor` require `scope: "type"`.
 - `distance` requires `scope: "namespace"`.
-- `fields` accepts: `all`, `name`, `nodeId`, `afferentCoupling`, `efferentCoupling`, `instability`, `abstractness`, `distanceFromMainSequence`, `cyclomaticComplexity`, `maxMethodComplexity`, `cognitiveComplexity`, `maxMethodCognitiveComplexity`, `lcom4`, `lineCount`, `constructorParameterCount`, `godClassScore`, `location`, `customMetrics`, `peakComplexityMethod`, `peakCognitiveMethod`.
+- `coverage` / `low_coverage` require `coverageFile`.
+- `fields` accepts: `all`, `name`, `nodeId`, `afferentCoupling`, `efferentCoupling`, `instability`, `abstractness`, `distanceFromMainSequence`, `cyclomaticComplexity`, `maxMethodComplexity`, `cognitiveComplexity`, `maxMethodCognitiveComplexity`, `lcom4`, `lineCount`, `constructorParameterCount`, `godClassScore`, `gitCommits`, `gitChurnLines`, `coverageRate`, `hotspotScore`, `location`, `customMetrics`, `peakComplexityMethod`, `peakCognitiveMethod`.
 
 Peak method attribution uses `peakComplexityMethod` and `peakCognitiveMethod` in hotspot JSON. `inspect_symbol` instead returns a projected `metrics` object with `maxMethodComplexity`, `totalCyclomaticComplexity`, `maxMethodCognitive`, and `totalCognitiveComplexity`; it does not include peak method names.
 

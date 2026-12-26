@@ -44,8 +44,9 @@ public sealed class ArchitectureAnalyzerService
         string? filterPattern = null,
         NodeKind scope = NodeKind.Type,
         int topN = 15,
-        IEnumerable<ICustomMetricCalculator>? extraMetricCalculators = null) =>
-        HotspotsReportBuilder.GetHotspots(_metricsEngine, graph, sortBy, filterPattern, scope, topN, extraMetricCalculators);
+        IEnumerable<ICustomMetricCalculator>? extraMetricCalculators = null,
+        HotspotSignalSet? signals = null) =>
+        HotspotsReportBuilder.GetHotspots(_metricsEngine, graph, sortBy, filterPattern, scope, topN, extraMetricCalculators, signals);
 
     public static double ComputeGodClassScore(NodeMetrics m) =>
         HotspotsReportBuilder.ComputeGodClassScore(m);

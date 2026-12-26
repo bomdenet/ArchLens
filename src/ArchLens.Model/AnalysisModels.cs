@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace ArchLens.Model;
 
 public sealed record NodeMetrics
@@ -21,6 +23,14 @@ public sealed record NodeMetrics
     public IReadOnlyDictionary<string, double>? CustomMetrics { get; init; }
     public string? PeakComplexityMethodName { get; init; }
     public string? PeakCognitiveMethodName { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? GitCommits { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? GitChurnLines { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? CoverageRate { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? HotspotScore { get; init; }
 }
 
 public sealed record RuleViolation(

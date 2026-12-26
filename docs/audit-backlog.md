@@ -99,8 +99,8 @@ Other oversized single-file modules worth splitting further if desired (all now 
 
 1. **External NuGet Package & BCL Namespace Rules in `forbid_dependency`** *(Completed in `5b946e5` / `0.19.0`)*
    - `ForbidDependencyRule` evaluates `CodeGraph.ExternalDependencies` via `CountMatchedExternalTargets(graph)`, supporting rules forbidding internal layers from depending on external packages/namespaces such as `Microsoft.EntityFrameworkCore.*`, `Newtonsoft.Json.*`, or `System.Net.Http.*`.
-2. **Git Churn × Complexity (and Test Coverage) Hotspots**
-   - Raw complexity flags stable legacy code that rarely changes. Combining complexity/LCOM4 with git commit churn (and optional Cobertura/OpenCover coverage) would dramatically improve refactoring prioritization.
+2. **Git Churn × Complexity (and Test Coverage) Hotspots** *(Completed in `0.25.0`)*
+   - Added `GitChurnAnalyzer`, `CoverageReportParser` (Cobertura and OpenCover XML with DTD disabled), shared `HotspotSignalLoader`, and `HotspotSignalEnricher` powering `churn`/`git_churn`, `churn_complexity`/`risk`/`hotspot`, and `coverage`/`low_coverage` sorting across CLI (`--git-days`, `--coverage`) and MCP (`gitDays`, `coverageFile`).
 3. **Compiler / Source-Generator Output Instead of Regex Scanners**
    - Leverage Roslyn source-generator trees (Razor, `System.Text.Json`, Mapperly, Mediator, Refit, Pure.DI) instead of maintaining thousands of lines of brittle regex heuristics.
 4. **Broader DI Container Support**

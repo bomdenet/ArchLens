@@ -63,7 +63,7 @@ internal static class CliOptionsParser
         "tfm", "target-framework", "backend", "plugins", "baseline", "baseline-file",
         "git-ref", "max-rows", "depth", "public-api-entry-points", "profile",
         "min-severity", "lifetime", "project", "service-type", "exclude-registrations",
-        "commands", "file", "max-per-rule", "exclude-rules"
+        "commands", "file", "max-per-rule", "exclude-rules", "git-days", "coverage"
     };
 
     public static CliParseOutcome Parse(string[] args)
@@ -596,6 +596,7 @@ internal static class CliOptionsValidator
     private static void ValidateNumericAndBoolOptions(Dictionary<string, string> options)
     {
         RequirePositiveInt(options, "top");
+        RequirePositiveInt(options, "git-days");
         RequirePositiveInt(options, "max-nodes");
         RequirePositiveInt(options, "max-rows");
         RequirePositiveInt(options, "depth");
@@ -863,7 +864,7 @@ internal static class CliOptionsValidator
         "suggest-config" => [],
         "overview" => ["summary-only", "include-methods"],
         "graph" => ["scope", "filter", "max-nodes", "include-methods"],
-        "hotspots" => ["by", "scope", "filter", "top", "include-methods"],
+        "hotspots" => ["by", "scope", "filter", "top", "include-methods", "git-days", "coverage"],
         _ => null
     };
 
@@ -918,7 +919,7 @@ internal static class CliHelp
         Usage:
           archlens overview       <path> [--summary-only] [--include-tests] [--include-methods] [--tfm <tfm>] [--json]
           archlens graph          <path> [--scope project|namespace|type|method] [--filter <glob>] [--max-nodes 60] [--include-tests] [--tfm <tfm>] [--json]
-          archlens hotspots       <path> [--by complexity|total_complexity|god_class|cognitive|total_cognitive|lcom4|coupling|afferent|instability|distance|lines|ctor|<custom>] [--scope type|namespace|method] [--filter <glob>] [--top 15] [--include-tests] [--tfm <tfm>] [--json]  (god_class/lcom4/ctor require --scope type; distance requires --scope namespace)
+          archlens hotspots       <path> [--by complexity|total_complexity|god_class|cognitive|total_cognitive|lcom4|coupling|afferent|instability|distance|lines|ctor|churn|churn_complexity|risk|coverage|<custom>] [--scope type|namespace|method] [--filter <glob>] [--top 15] [--git-days <N>] [--coverage <xml>] [--include-tests] [--tfm <tfm>] [--json]  (god_class/lcom4/ctor require --scope type; distance requires --scope namespace)
           archlens check          <path> [--rules <yaml>] [--preset <name>] [--root-namespace <ns>] [--fail-on-warning] [--summary-only] [--include-analyzers] [--analyzer-categories Design,Maintainability,Performance] [--elevate-warnings] [--include-degraded] [--format text|json|sarif | --json | --sarif] [--output <file>] [--include-tests] [--include-methods] [--tfm <tfm>]
           archlens query          <path> "<sql>" [--max-rows 100 (capped at 500)] [--include-methods] [--include-analyzers] [--categories <list>] [--elevate-warnings] [--json]
           archlens query          --schema [--json]

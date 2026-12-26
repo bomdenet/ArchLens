@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text.Json;
 using ArchLens.Analysis;
+using ArchLens.Application;
 using ArchLens.Model;
 
 namespace ArchLens.Cli;
@@ -49,9 +50,32 @@ internal static class HotspotsCommand
         };
         var filter = options.GetValueOrDefault("filter");
         var top = int.TryParse(options.GetValueOrDefault("top"), NumberStyles.Integer, CultureInfo.InvariantCulture, out var t) ? t : 15;
-        var report = ctx.Analyzer.GetHotspots(graph, sortBy, filter, scope, top, plugins.MetricCalculators);
+        var gitDays = ParseOptionalInt(options.GetValueOrDefault("git-days"));
+        var coverageFile = options.GetValueOrDefault("coverage");
+        var (signals, signalWarning) = HotspotSignalLoader
+            .LoadAsync(graph.RootPath, sortBy, gitDays, coverageFile)
+            .GetAwaiter()
+            .GetResult();
+        var report = ctx.Analyzer.GetHotspots(graph, sortBy, filter, scope, top, plugins.MetricCalculators, signals);
+        if (!string.IsNullOrWhiteSpace(signalWarning))
+        {
+            report = report with { Note = CombineNotes(report.Note, signalWarning) };
+        }
         return (sortBy, report);
     }
+
+    private static int? ParseOptionalInt(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        if (int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out var value) && value >= 1)
+        {
+            return value;
+        }
+        throw new ArgumentException($"Invalid value '{raw}' for '--git-days'. Expected a positive integer.");
+    }
+
+    private static string CombineNotes(string? existing, string warning) =>
+        string.IsNullOrWhiteSpace(existing) ? warning : $"{existing} {warning}";
 
     private static object BuildJsonPayload(CodeGraph graph, string sortBy, HotspotsReport report, bool includeLoadStatus)
     {
@@ -107,7 +131,11 @@ internal static class HotspotsCommand
             item.CustomMetrics,
             item.PeakComplexityMethodName,
             item.PeakCognitiveMethodName,
-            godClassScore = isGodClassSort ? (double?)ArchitectureAnalyzerService.ComputeGodClassScore(item) : null
+            godClassScore = isGodClassSort ? (double?)ArchitectureAnalyzerService.ComputeGodClassScore(item) : null,
+            item.GitCommits,
+            item.GitChurnLines,
+            item.CoverageRate,
+            item.HotspotScore
         }).ToList();
     }
 
@@ -165,15 +193,38 @@ internal static class HotspotsCommand
         var maxCogPart = isApprox
             ? string.Empty
             : $", maxCog={item.MaxMethodCognitiveComplexity}";
+        var signalPart = FormatSignalSuffix(item);
 
         if (scope == NodeKind.Method)
         {
             var cogLabel = isApprox ? string.Empty : $", Cog={item.CognitiveComplexity}";
-            return $"  - {displayName}: {extraMetricPart}CC={item.CyclomaticComplexity}{cogLabel}, Ce={item.EfferentCoupling}, Ca={item.AfferentCoupling}, I={item.Instability.ToString("0.00", CultureInfo.InvariantCulture)}, LOC={item.LineCount}{customPart}{loc}";
+            return $"  - {displayName}: {extraMetricPart}CC={item.CyclomaticComplexity}{cogLabel}, Ce={item.EfferentCoupling}, Ca={item.AfferentCoupling}, I={item.Instability.ToString("0.00", CultureInfo.InvariantCulture)}, LOC={item.LineCount}{customPart}{signalPart}{loc}";
         }
 
         var peakPart = FormatPeakMethodSuffix(item, sortKey, isApprox);
-        return $"  - {displayName}: {extraMetricPart}maxCC={item.MaxMethodComplexity}{maxCogPart}, LCOM4={item.Lcom4}, Ce={item.EfferentCoupling}, Ca={item.AfferentCoupling}, I={item.Instability.ToString("0.00", CultureInfo.InvariantCulture)}, LOC={item.LineCount}, ctor={item.ConstructorParameterCount}{peakPart}{customPart}{loc}";
+        return $"  - {displayName}: {extraMetricPart}maxCC={item.MaxMethodComplexity}{maxCogPart}, LCOM4={item.Lcom4}, Ce={item.EfferentCoupling}, Ca={item.AfferentCoupling}, I={item.Instability.ToString("0.00", CultureInfo.InvariantCulture)}, LOC={item.LineCount}, ctor={item.ConstructorParameterCount}{peakPart}{customPart}{signalPart}{loc}";
+    }
+
+    private static string FormatSignalSuffix(NodeMetrics item)
+    {
+        var parts = new List<string>(4);
+        if (item.HotspotScore.HasValue)
+        {
+            parts.Add($"risk={item.HotspotScore.Value.ToString("0.00", CultureInfo.InvariantCulture)}");
+        }
+        if (item.GitCommits.HasValue)
+        {
+            parts.Add($"commits={item.GitCommits.Value}");
+        }
+        if (item.GitChurnLines.HasValue)
+        {
+            parts.Add($"churn={item.GitChurnLines.Value}");
+        }
+        if (item.CoverageRate.HasValue)
+        {
+            parts.Add($"cov={(item.CoverageRate.Value * 100.0).ToString("0.0", CultureInfo.InvariantCulture)}%");
+        }
+        return parts.Count > 0 ? $", {string.Join(", ", parts)}" : string.Empty;
     }
 
     private static string FormatPeakMethodSuffix(NodeMetrics item, string sortKey, bool isApprox)
