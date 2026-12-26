@@ -87,6 +87,8 @@ internal static class DiRegistrationExtractor
         EmitRootOwners(state);
         EmitUnvisitedOwners(state);
 
+        ExternalDiContainerExtractor.AppendAll(compilation, projectName, rootDir, getSemanticModel, includeGenerated, state.Registrations);
+
         return (state.Registrations, state.MinimalApiHandlers, state.WiringServicesByRegistrar);
     }
 
